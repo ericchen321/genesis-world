@@ -111,13 +111,13 @@ class SolverConfig:
 
     fem_floor_contact_type: str = "tet"
     max_rigid_fem_snap_constraints: int = 0
-    enable_rigid_fem_snap_coarse_preconditioner: bool = True
-    enable_rigid_fem_snap_coarse_all_materials: bool = True
+    enable_rigid_fem_snap_coarse_preconditioner: bool = False
+    enable_rigid_fem_snap_coarse_all_materials: bool = False
     enable_qualification_post_final_sap_health: bool = False
     enable_qualification_safety_extrema: bool = False
     enable_fem_self_tet_contact: bool = False
-    enable_fem_rigid_mode_deflation: bool = True
-    enable_fem_material_coarse_preconditioner: bool = True
+    enable_fem_rigid_mode_deflation: bool = False
+    enable_fem_material_coarse_preconditioner: bool = False
     enable_rigid_fem_contact_patch_preconditioner: bool = False
     enable_rigid_fem_contact_tet_schwarz_preconditioner: bool = False
     true_residual_probe_global_substep: int | None = None
@@ -128,7 +128,7 @@ class SolverConfig:
     fem_pcg_rtol: float = 0.0
     fem_damping_alpha: float = 0.5
     fem_damping_beta: float = 5e-4
-    sap_linear_solver: str = "contact_schur"
+    sap_linear_solver: str = "sparse_direct"
     sap_n_sap_iterations: int = 4
     sap_n_pcg_iterations: int = 100
     sap_n_linesearch_iterations: int = 10

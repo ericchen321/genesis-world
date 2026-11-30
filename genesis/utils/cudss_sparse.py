@@ -1,10 +1,26 @@
 """Minimal FP64 SPD cuDSS factor used by the implicit FEM runtime."""
 
 import importlib.metadata as metadata
+from importlib.util import find_spec
 from pathlib import Path
 import time
 
 import numpy as np
+
+import genesis as gs
+
+_CUDSS_THREADING_LAYER = "nvidia/cu12/lib/libcudss_mtlayer_gomp.so.0"
+
+
+def is_cudss_available() -> bool:
+    """Return whether the current CUDA backend has the cuDSS runtime."""
+    if gs.backend != gs.cuda or find_spec("cupy") is None or find_spec("nvmath") is None:
+        return False
+    try:
+        distribution = metadata.distribution("nvidia-cudss-cu12")
+    except metadata.PackageNotFoundError:
+        return False
+    return Path(distribution.locate_file(_CUDSS_THREADING_LAYER)).is_file()
 
 
 def _set_config(cudss, config, param, value):
@@ -45,7 +61,7 @@ class CudssSpdFactor:
         self._stream = cp.cuda.get_current_stream()
         cudss.set_stream(self._handle, self._stream.ptr)
         distribution_root = Path(metadata.distribution("nvidia-cudss-cu12").locate_file(""))
-        threading_layer = distribution_root / "nvidia/cu12/lib/libcudss_mtlayer_gomp.so.0"
+        threading_layer = distribution_root / _CUDSS_THREADING_LAYER
         cudss.set_threading_layer(self._handle, str(threading_layer.resolve()))
         _set_config(cudss, self._config, cudss.ConfigParam.IR_N_STEPS, 0)
         _set_config(cudss, self._config, cudss.ConfigParam.HOST_NTHREADS, 4)
@@ -306,7 +322,7 @@ class CudssDeviceSpdFactor(CudssSpdFactor):
         self._stream = cp.cuda.get_current_stream()
         cudss.set_stream(self._handle, self._stream.ptr)
         distribution_root = Path(metadata.distribution("nvidia-cudss-cu12").locate_file(""))
-        threading_layer = distribution_root / "nvidia/cu12/lib/libcudss_mtlayer_gomp.so.0"
+        threading_layer = distribution_root / _CUDSS_THREADING_LAYER
         cudss.set_threading_layer(self._handle, str(threading_layer.resolve()))
         _set_config(cudss, self._config, cudss.ConfigParam.IR_N_STEPS, 0)
         _set_config(cudss, self._config, cudss.ConfigParam.HOST_NTHREADS, 4)

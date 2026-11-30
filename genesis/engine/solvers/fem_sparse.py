@@ -8,7 +8,7 @@ import torch
 from scipy.sparse.linalg import splu
 
 import genesis as gs
-from genesis.utils.cudss_sparse import CudssDeviceSpdFactor
+from genesis.utils.cudss_sparse import CudssDeviceSpdFactor, is_cudss_available
 from genesis.utils.misc import tensor_to_array
 
 
@@ -72,11 +72,14 @@ class FEMSparseMatrices:
     """Fixed sparse topology and reusable numerical factors of the environments."""
 
     def __init__(self, elements_idx, el2v, n_vertices: int, n_envs: int):
-        backend = os.environ.get("GENESIS_FEM_SPARSE_DIRECT_BACKEND", "scipy")
+        backend = os.environ.get("GENESIS_FEM_SPARSE_DIRECT_BACKEND")
+        if backend is None:
+            backend = "cudss" if is_cudss_available() else "scipy"
         if backend not in ("scipy", "cudss"):
             gs.raise_exception("GENESIS_FEM_SPARSE_DIRECT_BACKEND must be 'scipy' or 'cudss'.")
         if backend == "cudss" and gs.backend != gs.cuda:
             gs.raise_exception("FEM sparse direct cuDSS requires the CUDA backend.")
+        gs.logger.info(f"FEM sparse direct backend: {backend}.")
 
         n_dofs = 3 * n_vertices
         element_dofs = (3 * el2v[..., None] + np.arange(3)).reshape((len(el2v), 12))

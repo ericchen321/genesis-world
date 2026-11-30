@@ -78,6 +78,7 @@ dependencies = [
 
 [project.optional-dependencies]
 control = ["PyYAML==6.0.3", "imageio[ffmpeg]>=2"]
+cudss = ["cupy-cuda12x>=13.6.0", "nvidia-cudss-cu12==0.8.0.10", "nvmath-python>=1.0.0"]
 dev = [
     # FIXME: Remove this cap once pytest-forked becomes compatible with newer versions (pytest-forked#112)
     "pytest>=8.2,<9.2.0",

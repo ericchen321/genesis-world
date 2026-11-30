@@ -17,12 +17,6 @@ ik:
   rot_tol: 0.005
   max_step_size: 0.05
 scene:
-  fem_linear_solver: pcg
-  sap_linear_solver: pcg
-  enable_fem_rigid_mode_deflation: true
-  enable_fem_material_coarse_preconditioner: true
-  enable_rigid_fem_snap_coarse_preconditioner: true
-  enable_rigid_fem_snap_coarse_all_materials: true
   # This array is only the IK warm start; each rollout saves its solved step-zero configuration.
   initial_arm_position_rad: [0.252268380449589, -1.303055077844181, 0.9670470816953356, 1.5587807720268727, -1.2553085499354506, -0.5045738682032922]
   initial_aperture_m: 0.016

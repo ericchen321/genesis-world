@@ -569,6 +569,10 @@ def build_genesis_scene(
             max_rigid_fem_snap_constraints=snap_capacity,
             enable_rigid_fem_snap_coarse_preconditioner=config.enable_rigid_fem_snap_coarse_preconditioner,
             enable_rigid_fem_snap_coarse_all_materials=config.enable_rigid_fem_snap_coarse_all_materials,
+            enable_rigid_fem_contact_patch_preconditioner=config.enable_rigid_fem_contact_patch_preconditioner,
+            enable_rigid_fem_contact_tet_schwarz_preconditioner=(
+                config.enable_rigid_fem_contact_tet_schwarz_preconditioner
+            ),
             rigid_rigid_contact_type="none",
             enable_rigid_floor_contact=False,
             enable_completed_solver_health=config.enable_completed_solver_health,

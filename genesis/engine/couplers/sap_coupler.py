@@ -101,6 +101,7 @@ from genesis.engine.solvers.rigid.data import (
 )
 from genesis.options.solvers import SAPCouplerOptions
 from genesis.repr_base import RBC
+from genesis.utils.cudss_sparse import is_cudss_available
 from genesis.utils.data import (
     ENVS,
     Config,
@@ -1748,11 +1749,15 @@ class SAPCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
                 gs.raise_exception(f"SAP {options.linear_solver} requires an active sparse direct FEM solver.")
             if options.linear_solver == "contact_schur" and self.n_envs_ != 1:
                 gs.raise_exception("SAP contact_schur requires one environment.")
-            full_hessian = options.linear_solver not in ("pcg", "enriched_pcg") and os.environ.get(
-                "GENESIS_CONTACT_FULL_H_CUDSS"
-            ) == "1"
+            cudss_override = os.environ.get("GENESIS_CONTACT_FULL_H_CUDSS")
+            if cudss_override is None:
+                full_hessian = options.linear_solver == "sparse_direct" and is_cudss_available()
+            else:
+                full_hessian = options.linear_solver in ("sparse_direct", "contact_schur") and cudss_override == "1"
             if full_hessian and gs.backend != gs.cuda:
                 gs.raise_exception("The cuDSS full Hessian path requires the CUDA backend.")
+            if options.linear_solver == "sparse_direct" or full_hessian:
+                gs.logger.info(f"SAP sparse direct backend: {'cudss' if full_hessian else 'scipy'}.")
             schur_settings = None
             if options.linear_solver == "contact_schur":
                 schur_settings = ContactSchurSettings(
@@ -4635,7 +4640,7 @@ def func_pack_sap_link_jacobian(
     """Pack a link's nonzero Jacobian columns along its kinematic chain."""
     link = i_l
     slot = i_slot
-    for _ in range(links_info.parent_idx.shape[0]):
+    for _i_ancestor in range(links_info.parent_idx.shape[0]):
         if link >= 0:
             I_l = [link, i_b] if qd.static(sap_config.batch_links_info) else link
             shift = point - links_state.root_COM[link, i_b]
@@ -4798,7 +4803,7 @@ def kernel_export_sap_rigid_link_twists(
     for i_b, i_l in qd.ndrange(link_twists.shape[0], link_twists.shape[1]):
         origin = links_state.pos[i_l, i_b]
         link = i_l
-        for _ in range(link_twists.shape[1]):
+        for _i_ancestor in range(link_twists.shape[1]):
             if link >= 0:
                 I_l = [link, i_b] if qd.static(sap_config.batch_links_info) else link
                 shift = origin - links_state.root_COM[link, i_b]

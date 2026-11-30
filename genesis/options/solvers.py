@@ -105,6 +105,9 @@ class SAPCouplerOptions(BaseCouplerOptions):
     Paper reference: https://arxiv.org/abs/2110.10107
     Drake reference: https://drake.mit.edu/release_notes/v1.5.0.html
 
+    Sparse direct solving uses cuDSS when its CUDA runtime is available and SciPy otherwise.
+    Set GENESIS_CONTACT_FULL_H_CUDSS to 1 or 0 to choose the backend explicitly.
+
     Parameters
     ----------
     enable_completed_solver_health : bool, optional
@@ -1157,8 +1160,8 @@ class FEMOptions(GravityMixin, TimeBasedMixin):
         Linear solver of the implicit FEM Newton step. PCG avoids sparse factor storage and scales to large scenes.
         Sparse direct solving factors the current tangent each substep, which can help when stiff materials need many
         PCG iterations or a coupling solve reuses the factor. It costs additional memory for the sparse factor and
-        uses SciPy on the host by default. Set GENESIS_FEM_SPARSE_DIRECT_BACKEND=cudss to factor on NVIDIA GPUs with
-        cuDSS, CuPy and nvmath installed. Defaults to "pcg".
+        uses cuDSS when its CUDA runtime is available and SciPy otherwise. Set GENESIS_FEM_SPARSE_DIRECT_BACKEND
+        to choose "cudss" or "scipy" explicitly. Defaults to "pcg".
     n_newton_iterations : int, optional
         Maximum number of Newton iterations. Defaults to 1. Only used when `use_implicit_solver` is True.
     n_pcg_iterations : int, optional
