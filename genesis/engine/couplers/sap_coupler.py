@@ -6463,24 +6463,23 @@ class JointLimitHandler(RBC):
 
     @qd.func
     def compute_regularization(self, rigid_info: RigidInfo, sap_info: SAPInfo):
-        limits = self.limits
         dt2 = sap_info.dt2[None]
-        beta_factor = limits.beta[None] ** 2 / (4.0 * qd.math.pi**2)
-        for i_c in range(limits.n_rows[None]):
-            i_b = limits.rows.batch_idx[i_c]
-            i_dof = limits.rows.dof_idx[i_c]
-            i_start = limits.rows.tree_dof_start[i_c]
+        beta_factor = self.limits.beta[None] ** 2 / (4.0 * qd.math.pi**2)
+        for i_c in range(self.limits.n_rows[None]):
+            i_b = self.limits.rows.batch_idx[i_c]
+            i_dof = self.limits.rows.dof_idx[i_c]
+            i_start = self.limits.rows.tree_dof_start[i_c]
             W = gs.qd_float(0.0)
             for i_k in range(i_dof - i_start + 1):
                 i_d = i_dof - i_k
                 w = gs.qd_float(i_k == 0)
                 for j_d in range(i_d + 1, i_dof + 1):
-                    w = w - rigid_info.mass_mat_L[j_d, i_d, i_b] * limits.inverse_factor_rows[i_c, j_d]
-                limits.inverse_factor_rows[i_c, i_d] = w
+                    w = w - rigid_info.mass_mat_L[j_d, i_d, i_b] * self.limits.inverse_factor_rows[i_c, j_d]
+                self.limits.inverse_factor_rows[i_c, i_d] = w
                 W = W + rigid_info.mass_mat_D_inv[i_d, i_b] * w**2
-            R = qd.max(beta_factor * W, 1.0 / (2.0 * dt2 * limits.stiffness[None]))
-            limits.rows.constraint_info.R[i_c] = R
-            limits.rows.constraint_info.R_inv[i_c] = 1.0 / R
+            R = qd.max(beta_factor * W, 1.0 / (2.0 * dt2 * self.limits.stiffness[None]))
+            self.limits.rows.constraint_info.R[i_c] = R
+            self.limits.rows.constraint_info.R_inv[i_c] = 1.0 / R
 
     @qd.func
     def gather_dof(self, i_d: int, i_b: int, op: qd.template()):
@@ -6509,29 +6508,28 @@ class JointLimitHandler(RBC):
         sap_config: qd.template(),
         op: qd.template(),
     ):
-        row = self.limits.rows
-        info = row.constraint_info
-        i_d, i_b = row.dof_idx[i_c], row.batch_idx[i_c]
-        sign = -1.0 if row.is_upper[i_c] else 1.0
+        i_d, i_b = self.limits.rows.dof_idx[i_c], self.limits.rows.batch_idx[i_c]
+        sign = -1.0 if self.limits.rows.is_upper[i_c] else 1.0
         dell = gs.qd_float(0.0)
         d2ell = gs.qd_float(0.0)
         energy = gs.qd_float(0.0)
         if qd.static(op == ConstraintOp.MATRIX_VECTOR_PRODUCT):
-            info.GJp[i_c] = info.G[i_c] * sign * sap_state.rigid_dofs.p[i_d, i_b]
+            tangent = self.limits.rows.constraint_info.G[i_c]
+            self.limits.rows.constraint_info.GJp[i_c] = tangent * sign * sap_state.rigid_dofs.p[i_d, i_b]
         elif qd.static(op == ConstraintOp.SEARCH_DIRECTION):
-            info.dvc[i_c] = sign * sap_state.rigid_dofs.x[i_d, i_b]
+            self.limits.rows.constraint_info.dvc[i_c] = sign * sap_state.rigid_dofs.x[i_d, i_b]
         else:
             vc = sign * sap_state.rigid_dofs.v[i_d, i_b]
-            error = info.v_hat[i_c] - vc
-            gamma = qd.max(error, 0.0) * info.R_inv[i_c]
-            G = info.R_inv[i_c] if error > 0.0 else 0.0
+            error = self.limits.rows.constraint_info.v_hat[i_c] - vc
+            gamma = qd.max(error, 0.0) * self.limits.rows.constraint_info.R_inv[i_c]
+            G = self.limits.rows.constraint_info.R_inv[i_c] if error > 0.0 else 0.0
             if qd.static(op == ConstraintOp.ENERGY):
-                energy = 0.5 * gamma**2 * info.R[i_c]
+                energy = 0.5 * gamma**2 * self.limits.rows.constraint_info.R[i_c]
             else:
-                info.gamma[i_c] = gamma
-                info.G[i_c] = G
+                self.limits.rows.constraint_info.gamma[i_c] = gamma
+                self.limits.rows.constraint_info.G[i_c] = G
                 if qd.static(op == ConstraintOp.LINE_DERIVATIVES):
-                    dvc = info.dvc[i_c]
+                    dvc = self.limits.rows.constraint_info.dvc[i_c]
                     dell = -dvc * gamma
                     d2ell = dvc**2 * G
         return dell, d2ell, energy
