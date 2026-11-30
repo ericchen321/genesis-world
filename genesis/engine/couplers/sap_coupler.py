@@ -3111,10 +3111,11 @@ def kernel_sum_contact_patches(
         for i_h, handler in qd.static(enumerate(constraint_handlers)):
             if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
                 patch_key = patch_key | (qd.u64(i_h) << handler_shift)
-                if qd.static(isinstance(handler, BaseContactHandler) and not handler.is_bilateral):
-                    i_c = i_q - sap_info.handlers_slot_start[i_h]
-                    i_body0, i_body1 = handler.patch_bodies(i_c, fem_info, rigid_info, sap_info)
-                    patch_key = patch_key | (qd.u64(i_body0) << body_shift) | qd.u64(i_body1)
+                if qd.static(isinstance(handler, BaseContactHandler)):
+                    if qd.static(not handler.is_bilateral):
+                        i_c = i_q - sap_info.handlers_slot_start[i_h]
+                        i_body0, i_body1 = handler.patch_bodies(i_c, fem_info, rigid_info, sap_info)
+                        patch_key = patch_key | (qd.u64(i_body0) << body_shift) | qd.u64(i_body1)
         sap_state.constraint_order.patch_key[i_s] = patch_key
         sap_state.constraint_order.patch_order[i_s] = i_s
     if qd.static(gs.backend == gs.cpu):
@@ -3155,13 +3156,14 @@ def kernel_sum_contact_patches(
                     i_s = sap_state.constraint_order.patch_order[i_m]
                     i_q = sap_state.constraint_order.order[i_s]
                     for i_h, handler in qd.static(enumerate(constraint_handlers)):
-                        if qd.static(isinstance(handler, BaseContactHandler) and not handler.is_bilateral):
-                            if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
-                                i_c = i_q - sap_info.handlers_slot_start[i_h]
-                                if i_pass == 0:
-                                    k_patch = k_patch + handler.contact_pairs.contact_info.k[i_c]
-                                else:
-                                    handler.contact_pairs.contact_info.k_patch[i_c] = k_patch
+                        if qd.static(isinstance(handler, BaseContactHandler)):
+                            if qd.static(not handler.is_bilateral):
+                                if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                                    i_c = i_q - sap_info.handlers_slot_start[i_h]
+                                    if i_pass == 0:
+                                        k_patch = k_patch + handler.contact_pairs.contact_info.k[i_c]
+                                    else:
+                                        handler.contact_pairs.contact_info.k_patch[i_c] = k_patch
 
 
 @qd.kernel(fastcache=True)
