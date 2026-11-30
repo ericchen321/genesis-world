@@ -16,7 +16,7 @@ import genesis.utils.geom as gu
 from genesis.ext import pyrender
 from genesis.ext.pyrender.overlay import ImGuiOverlayPlugin
 from genesis.repr_base import RBC
-from genesis.utils.misc import redirect_libc_stderr, tensor_to_array
+from genesis.utils.misc import BuildableMixin, redirect_libc_stderr, tensor_to_array
 from genesis.utils.tools import Rate
 from genesis.vis.keybindings import Key, KeyAction, Keybind, KeyMod
 from genesis.vis.viewer_plugins import DefaultControlsPlugin
@@ -37,16 +37,16 @@ class ViewerLock:
         self._pyrender_viewer.render_lock.release()
 
 
-class Viewer(RBC):
+class Viewer(BuildableMixin, RBC):
     def __init__(self, options: "ViewerOptions", context):
-        self._is_built = False
         self._res = options.res
         self._run_in_thread = options.run_in_thread
         self._refresh_rate = options.refresh_rate
         self._realtime_factor = options.realtime_factor
-        self._camera_init_pos = np.asarray(options.camera_pos, dtype=gs.np_float)
-        self._camera_init_lookat = np.asarray(options.camera_lookat, dtype=gs.np_float)
-        self._camera_up = np.asarray(options.camera_up, dtype=gs.np_float)
+        self._update_on_setters = options.update_on_setters
+        self._camera_init_pos = np.asarray(options.camera_pos, dtype=np.float64)
+        self._camera_init_lookat = np.asarray(options.camera_lookat, dtype=np.float64)
+        self._camera_up = np.asarray(options.camera_up, dtype=np.float64)
         self._camera_fov = options.camera_fov
 
         self._enable_help_text = options.enable_help_text
@@ -62,6 +62,7 @@ class Viewer(RBC):
 
         self._pyrender_viewer = None
         self.context = context
+        self.context.add_view(self, is_debug=True)
         self.scene = None
 
         self._followed_entity = None
@@ -74,15 +75,16 @@ class Viewer(RBC):
         # background-thread viewer paces its own redraws). Real-time pacing waits until the scene is built so the
         # physics dt is known.
         self._last_refresh_time = None
-        self._realtime_pacer = None
+        self._step_pacer = None
 
+    @gs.assert_unbuilt
     def build(self, scene):
         self.scene = scene
 
         # When the viewer is shown, hold the stepping loop to realtime_factor x wall-clock real time: each step advances
         # dt seconds of simulation, so it should take dt / realtime_factor seconds of wall time. Rate skips sleeping
         # when already behind, so a sim that cannot keep up simply runs as fast as it can.
-        self._realtime_pacer = None if self._realtime_factor is None else Rate(self._realtime_factor / scene.sim.dt)
+        self._step_pacer = None if self._realtime_factor is None else Rate(self._realtime_factor / scene.sim.dt)
 
         # set viewer camera
         self.setup_camera()
@@ -96,25 +98,30 @@ class Viewer(RBC):
             self._is_built = True
             return
 
-        # Try all candidate onscreen OpenGL "platforms" if none is specifically requested
+        # Try all candidate onscreen OpenGL "platforms" if none is specifically requested. OSMesa is ruled out for the
+        # viewer: it binds PyOpenGL to its own private copy of Mesa for the whole process (see OSMesaPlatform), which
+        # the window-system context of the viewer cannot be driven through.
         opengl_platform_orig = os.environ.get("PYOPENGL_PLATFORM")
+        if opengl_platform_orig == "osmesa":
+            gs.raise_exception(
+                "PYOPENGL_PLATFORM='osmesa' only supports offscreen rendering. Unset it or disable the interactive "
+                "viewer."
+            )
         if opengl_platform_orig is None:
             if sys.platform == "win32":
                 all_opengl_platforms = ("wgl",)  # same as "native"
             elif sys.platform == "linux":
                 if pyglet.options.get("headless"):
                     # pyglet's headless windowing creates an EGL pbuffer context, so only the matching PyOpenGL EGL
-                    # platform can share it; native/glx/osmesa query a different context and fail with "no valid
-                    # context", churning GL state on the way out.
+                    # platform can share it; native/glx query a different context and fail with "no valid context",
+                    # churning GL state on the way out.
                     all_opengl_platforms = ("egl",)
                 else:
                     # "native" is platform-specific ("egl" or "glx")
-                    all_opengl_platforms = ("native", "egl", "glx", "osmesa")
+                    all_opengl_platforms = ("native", "egl", "glx")
             else:
                 all_opengl_platforms = ("native",)
         else:
-            if opengl_platform_orig == "osmesa" and sys.platform != "linux":
-                gs.raise_exception("PYOPENGL_PLATFORM='osmesa' is only supported on Linux OS for now.")
             all_opengl_platforms = (opengl_platform_orig,)
 
         for i, platform in enumerate(all_opengl_platforms):
@@ -129,17 +136,14 @@ class Viewer(RBC):
                         context=self.context,
                         viewport_size=self._res,
                         run_in_thread=self._run_in_thread,
-                        auto_start=False,
                         view_center=self._camera_init_lookat,
                         shadow=self.context.shadow,
                         plane_reflection=self.context.plane_reflection,
-                        env_separate_rigid=self.context.env_separate_rigid,
                         enable_help_text=self._enable_help_text,
                         plugins=self._plugins,
-                        viewer_flags={
-                            "window_title": f"Genesis {gs.__version__}",
-                            "refresh_rate": self._refresh_rate,
-                        },
+                        debug_view=True,
+                        window_title=f"Genesis {gs.__version__}",
+                        refresh_rate=self._refresh_rate,
                     )
                     if not self._run_in_thread:
                         self._pyrender_viewer.start(auto_refresh=False)
@@ -185,6 +189,11 @@ class Viewer(RBC):
         if self._pyrender_viewer is not None and self._pyrender_viewer.is_active:
             self._pyrender_viewer.close()
 
+    def destroy(self):
+        self.stop()
+        self.context.remove_view(self)
+        self._is_built = False
+
     def is_alive(self):
         if self._pyrender_viewer is None:
             return False
@@ -204,36 +213,71 @@ class Viewer(RBC):
         self._camera_node = self.context.add_node(pyrender.PerspectiveCamera(yfov=yfov), pose=pose)
 
     def update(self, auto_refresh=None, force=False):
+        """Sync the drawn scene with the scene and repaint the window, at most refresh_rate times per second.
+
+        'force' refreshes right away instead of waiting for the next refresh. 'auto_refresh' repaints the window from
+        the calling thread, for a viewer that has no thread of its own. If None, it is True when called from the viewer
+        thread. It raises once the window is closed, which ends the script that shows it at its next step or setter.
+        """
         if not self.is_alive():
             gs.raise_exception("Viewer closed.")
 
         if self._followed_entity is not None:
             self.update_following()
 
-        self._pyrender_viewer.update_on_sim_step()
+        # Sync the drawn scene with the simulation at most refresh_rate times per second, independently of how often
+        # the simulation steps: a redraw is the only consumer of the sync, and stepping runs far more often than the
+        # screen repaints. A camera rendering in between syncs the scene itself.
+        now = time.perf_counter()
+        is_refresh_due = self._last_refresh_time is None or now - self._last_refresh_time >= 1.0 / self._refresh_rate
+        if force or is_refresh_due:
+            self._last_refresh_time = now
+            with self.lock:
+                # The context syncs the scene once a step or a setter made it stale (see 'Visualizer.sync')
+                self.context.update()
 
-        with self.lock:
-            # Update context
-            self.context.update(force)
+                # Refresh viewer by default if and if this is possible
+                if auto_refresh is None:
+                    viewer_thread = self._pyrender_viewer._thread or threading.main_thread()
+                    auto_refresh = viewer_thread == threading.current_thread()
 
-            # Refresh viewer by default if and if this is possible
-            if auto_refresh is None:
-                viewer_thread = self._pyrender_viewer._thread or threading.main_thread()
-                auto_refresh = viewer_thread == threading.current_thread()
-
-            # Redraw at most refresh_rate times per second, independently of how often the simulation steps, so
-            # the refresh rate stays unrelated to the physics timestep.
-            if auto_refresh and not self._pyrender_viewer.run_in_thread:
-                now = time.perf_counter()
-                if self._last_refresh_time is None or now - self._last_refresh_time >= 1.0 / self._refresh_rate:
-                    self._last_refresh_time = now
+                if auto_refresh and not self._pyrender_viewer.run_in_thread:
                     self._pyrender_viewer.refresh()
 
-        # Pace the stepping loop to real time when a factor is set (no effect once the sim falls behind). Read the
-        # pacer once: the realtime_factor setter may swap it from the viewer thread between the check and the call.
-        realtime_pacer = self._realtime_pacer
-        if realtime_pacer is not None:
-            realtime_pacer.sleep()
+    def update_on_sim_step(self, advanced):
+        """Run the per-step callbacks of the viewer, then pace the stepping loop.
+
+        The callbacks of held keys and of plugins run first. If the step 'advanced' the simulation, the loop is then
+        paced to real time scaled by realtime_factor. Otherwise (a paused scene), it waits one refresh period of the
+        viewer, so that a paused loop does not spin. The window stays responsive during the wait (see 'sleep').
+        """
+        self._pyrender_viewer.update_on_sim_step()
+
+        # Read the pacer once, since the realtime_factor setter may swap it from the viewer thread
+        step_pacer = self._step_pacer
+        if not advanced:
+            duration = 1.0 / self._refresh_rate
+        elif step_pacer is not None:
+            duration = step_pacer.advance()
+        else:
+            duration = 0.0
+        self.sleep(duration)
+
+    def sleep(self, duration):
+        """Wait for 'duration' seconds while keeping the window responsive.
+
+        A window without a thread of its own is serviced only by the calling thread, so it is refreshed meanwhile at the
+        refresh rate, which repaints it and handles the user input. A window with a thread of its own is serviced by
+        that thread, and the caller just sleeps.
+        """
+        time_end = time.perf_counter() + duration
+        if not self._pyrender_viewer.run_in_thread:
+            time_refresh = self._last_refresh_time + 1.0 / self._refresh_rate
+            while time_refresh < time_end:
+                time.sleep(max(time_refresh - time.perf_counter(), 0.0))
+                self.update()
+                time_refresh = self._last_refresh_time + 1.0 / self._refresh_rate
+        time.sleep(max(time_end - time.perf_counter(), 0.0))
 
     def close_offscreen(self, render_target):
         return self._pyrender_viewer.close_offscreen(render_target)
@@ -246,8 +290,9 @@ class Viewer(RBC):
         depth=False,
         seg=False,
         normal=False,
-        skip_markers=False,
-        env_separate_rigid=None,
+        split_envs=False,
+        env_idx=None,
+        debug_view=True,
     ):
         return self._pyrender_viewer.render_offscreen(
             camera_node,
@@ -256,8 +301,9 @@ class Viewer(RBC):
             depth,
             seg,
             normal,
-            skip_markers=skip_markers,
-            env_separate_rigid=env_separate_rigid,
+            split_envs=split_envs,
+            env_idx=env_idx,
+            debug_view=debug_view,
         )
 
     def set_camera_pose(self, pose=None, pos=None, lookat=None):
@@ -266,27 +312,28 @@ class Viewer(RBC):
 
         Parameters
         ----------
-        pose : [4,4] float, optional
-            Camera-to-world pose. If provided, `pos` and `lookat` will be ignored.
-        pos : (3,) float, optional
+        pose : array-like, shape (4, 4), optional
+            Camera-to-world pose. If provided, `pos` is ignored.
+        pos : array-like, shape (3,), optional
             Camera position.
-        lookat : (3,) float, optional
-            Camera lookat point.
+        lookat : array-like, shape (3,), optional
+            Camera lookat point, which the camera orbits about. With a pose, defaults to the point along the view axis
+            of the camera, as far from it as the former one.
         """
         if pose is None:
-            if pos is None:
-                pos = self._camera_init_pos
-            if lookat is None:
-                lookat = self._camera_init_lookat
+            pos = self._camera_init_pos if pos is None else tensor_to_array(pos, dtype=np.float64)
+            lookat = self._camera_init_lookat if lookat is None else tensor_to_array(lookat, dtype=np.float64)
             up = self._camera_up
 
             pose = gu.pos_lookat_up_to_T(pos, lookat, up)
-            self._camera_up = pose[:3, 1].copy()
         else:
-            if np.array(pose).shape != (4, 4):
+            pose = tensor_to_array(pose, dtype=np.float64)
+            if pose.shape != (4, 4):
                 gs.raise_exception("pose should be a 4x4 matrix.")
-
-        self._pyrender_viewer._trackball.set_camera_pose(pose)
+            if lookat is not None:
+                lookat = tensor_to_array(lookat, dtype=np.float64)
+        self._camera_up = pose[:3, 1].copy()
+        self._pyrender_viewer.trackball.set_camera_pose(pose, lookat)
 
     def follow_entity(self, entity, fixed_axis=(None, None, None), smoothing=None, fix_orientation=False):
         """
@@ -317,8 +364,8 @@ class Viewer(RBC):
         if entity_pos.ndim > 1:  # check for multiple envs
             entity_pos = entity_pos[0]
         # numpy < 2.0 doesn't support the copy keyword argument in np.asarray()
-        camera_transform = np.array(self._pyrender_viewer._trackball.pose, copy=True)
-        camera_pos = np.array(self._pyrender_viewer._trackball.pose[:3, 3])
+        camera_transform = np.array(self._pyrender_viewer.trackball.pose, copy=True)
+        camera_pos = np.array(self._pyrender_viewer.trackball.pose[:3, 3])
 
         if self._follow_smoothing is not None:
             # Smooth viewer movement with a low-pass filter
@@ -410,7 +457,7 @@ class Viewer(RBC):
         # is only recorded once it has successfully attached. The render lock serializes the attach with the viewer
         # thread when running in a thread; it is reentrant, so this is a no-op when called from a render callback
         # (e.g. the overlay Plugins tab) that already holds it.
-        if self.is_built:
+        if self._is_built:
             with self._pyrender_viewer.render_lock:
                 self._pyrender_viewer.register_plugin(plugin)
         self._plugins.append(plugin)
@@ -427,7 +474,7 @@ class Viewer(RBC):
         """
         if plugin in self._plugins:
             self._plugins.remove(plugin)
-        if self.is_built and plugin in self._pyrender_viewer.plugins:
+        if self._is_built and plugin in self._pyrender_viewer.plugins:
             # Hold the (reentrant) render lock so the detach is serialized with the viewer thread, then drop the
             # plugin via copy-on-write so a dispatch loop already iterating self.plugins finishes on its snapshot.
             with self._pyrender_viewer.render_lock:
@@ -451,16 +498,12 @@ class Viewer(RBC):
     @property
     def recording(self) -> bool:
         """Whether the viewer is currently recording its on-screen output to a video file."""
-        return self._pyrender_viewer.viewer_flags["record"]
+        return self._pyrender_viewer.is_recording
 
     @property
     def plugins(self):
         """The registered viewer plugins, read-only; use ``add_plugin`` to register one."""
         return tuple(self._plugins)
-
-    @property
-    def is_built(self):
-        return self._is_built
 
     @property
     def res(self):
@@ -477,35 +520,38 @@ class Viewer(RBC):
     @realtime_factor.setter
     def realtime_factor(self, value):
         # Rebuild the pacer for the new factor (None -> uncapped). Reassigning the pacer reference is atomic, so
-        # update() reading it on the stepping thread always sees a consistent object.
+        # update_on_sim_step() reading it on the stepping thread always sees a consistent object.
         self._realtime_factor = value
         if value is None or self.scene is None:
-            self._realtime_pacer = None
+            self._step_pacer = None
         else:
-            self._realtime_pacer = Rate(value / self.scene.sim.dt)
+            self._step_pacer = Rate(value / self.scene.sim.dt)
+
+    @property
+    def update_on_setters(self) -> bool:
+        """Whether the viewer shows the changes of a setter right away (see ``ViewerOptions.update_on_setters``)."""
+        return self._update_on_setters
 
     @property
     def camera_pos(self):
         """
         Get the camera's current position.
         """
-        return np.array(self._pyrender_viewer._trackball._n_pose[:3, 3])
+        return np.array(self._pyrender_viewer.trackball.pose[:3, 3])
 
     @property
     def camera_lookat(self):
         """
-        Get the camera's current lookat point.
+        Get the camera's current lookat point, which it orbits about.
         """
-        pos = np.array(self._pyrender_viewer._trackball._n_pose[:3, 3])
-        z = self._pyrender_viewer._trackball._n_pose[:3, 2]
-        return pos - z
+        return self._pyrender_viewer.trackball.target.copy()
 
     @property
     def camera_pose(self):
         """
         Get the camera's current pose represented by a 4x4 matrix.
         """
-        return np.array(self._pyrender_viewer._trackball._n_pose)
+        return np.array(self._pyrender_viewer.trackball.pose)
 
     @property
     def camera_up(self):

@@ -8,15 +8,16 @@ from genesis.utils.terrain import mesh_to_heightfield
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-v", "--vis", action="store_true", default=False)
-    parser.add_argument("-c", "--cpu", action="store_true", default=False)
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
+    parser.add_argument("-g", "--gpu", action="store_true", help="Run on GPU instead of CPU")
     args = parser.parse_args()
 
-    ########################## init ##########################
-    gs.init(backend=gs.cpu if args.cpu else gs.gpu)
+    gs.init(backend=gs.gpu if args.gpu else gs.cpu)
 
-    ########################## create a scene ##########################
     scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0, -50, 0),
             camera_lookat=(0, 0, 0),
@@ -41,7 +42,6 @@ def main():
             height_field=hf_terrain,
             pos=translation,
         ),
-        vis_mode="collision",
     )
 
     ball = scene.add_entity(
@@ -49,7 +49,6 @@ def main():
             pos=(10, 15, 10),
             radius=1,
         ),
-        vis_mode="collision",
     )
 
     scene.build()

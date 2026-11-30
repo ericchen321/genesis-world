@@ -1,3 +1,4 @@
+import ctypes.util
 import os
 import sys
 
@@ -7,11 +8,21 @@ import OpenGL
 
 import genesis as gs
 from genesis.repr_base import RBC
+from genesis.utils.misc import BuildableMixin, has_display
+
+
+# PyOpenGL binds every OpenGL function to the library of the platform selected when pyrender is first imported (see
+# OSMesaPlatform), so the platform must be settled here. Offscreen rendering on Linux goes through EGL, and a headless
+# machine lacking it can still render through OSMesa, a self-contained software rasterizer: select it upfront, leaving
+# an explicit choice untouched. A machine with a display keeps its window-system platform, which the viewer relies on.
+if sys.platform == "linux" and "PYOPENGL_PLATFORM" not in os.environ:
+    if ctypes.util.find_library("EGL") is None and ctypes.util.find_library("OSMesa") and not has_display():
+        os.environ["PYOPENGL_PLATFORM"] = "osmesa"
 from genesis.ext import pyrender
 from genesis.vis.camera import Camera
 
 
-class Rasterizer(RBC):
+class Rasterizer(BuildableMixin, RBC):
     def __init__(self, viewer, context):
         self._viewer = viewer
         self._context = context
@@ -21,73 +32,59 @@ class Rasterizer(RBC):
         self._renderer = None
         self._buffer_updates = None
 
+    @gs.assert_unbuilt
     def build(self):
-        if self._context is None:
-            return
+        if self._context is not None:
+            if self._offscreen:
+                self._renderer = pyrender.OffscreenRenderer(seg_node_map=self._context.seg_node_map)
+            self.visualizer = self._context.visualizer
 
-        if self._offscreen:
-            # Select PyOpenGL backend for `pyrender.OffscreenRenderer`.
-            # If env variable is set, use specified platform if supported, otherwise some platform-specific default.
-            platform = os.environ.get("PYOPENGL_PLATFORM", "egl" if sys.platform == "linux" else "pyglet")
-            if platform not in ("osmesa", "pyglet", "egl"):
-                gs.logger.warning(f"PYOPENGL_PLATFORM='{platform}' not supported. Falling back to 'pyglet'.")
-                platform = "pyglet"
-            if sys.platform == "win32" and platform == "osmesa":
-                gs.raise_exception("PYOPENGL_PLATFORM='osmesa' not supported on Windows OS. Falling back to 'pyglet'.")
-                platform = "pyglet"
-
-            # Start the viewer
-            self._renderer = pyrender.OffscreenRenderer(
-                pyopengl_platform=platform, seg_node_map=self._context.seg_node_map
-            )
-
-        self.visualizer = self._context.visualizer
+        self._is_built = True
 
     def add_camera(self, camera):
-        self._camera_nodes[camera.uid] = self._context.add_node(
-            pyrender.PerspectiveCamera(
-                yfov=np.deg2rad(camera.fov),
-                znear=camera.near,
-                zfar=camera.far,
-                aspectRatio=camera.aspect_ratio,
-            ),
-        )
+        if camera.model == "fisheye":
+            (fx, _, cx), (_, fy, cy), _ = camera.lens.intrinsics
+            camera_node = pyrender.FisheyeCamera(
+                (fx, fy, cx, cy), camera.lens.distortion, znear=camera.near, zfar=camera.far
+            )
+        else:
+            camera_node = pyrender.PerspectiveCamera(
+                yfov=np.deg2rad(camera.fov), znear=camera.near, zfar=camera.far, aspect_ratio=camera.aspect_ratio
+            )
+        self._camera_nodes[camera.uid] = self._context.add_node(camera_node)
         self._camera_targets[camera.uid] = pyrender.Renderer(camera.res[0], camera.res[1], self._context.jit)
+        # A camera sensor shows the scene as it looks, without markers
+        self._context.add_view(camera, is_debug=isinstance(camera, Camera) and camera.debug)
 
     def update_camera(self, camera):
-        self._camera_nodes[camera.uid].camera.yfov = np.deg2rad(camera.fov)
-        self._camera_nodes[camera.uid].camera.znear = camera.near
-        self._camera_nodes[camera.uid].camera.zfar = camera.far
+        if camera.model != "fisheye":
+            self._camera_nodes[camera.uid].camera.yfov = np.deg2rad(camera.fov)
         self._context.set_node_pose(self._camera_nodes[camera.uid], camera.transform)
         self._context.update_camera_frustum(camera)
 
     def remove_camera(self, camera):
         self._context.remove_node(self._camera_nodes[camera.uid])
         del self._camera_nodes[camera.uid]
+        self._context.remove_view(camera)
         if self._offscreen:
             self._camera_targets[camera.uid].delete()
         else:
             self._viewer.close_offscreen(self._camera_targets[camera.uid])
         del self._camera_targets[camera.uid]
 
-    def render_camera(self, camera, rgb=True, depth=False, segmentation=False, normal=False, render_pass="rgb"):
+    @gs.assert_built
+    def render_camera(
+        self, camera, rgb=True, depth=False, segmentation=False, normal=False, *, split_envs, env_idx=None
+    ):
+        """Render a camera. With 'split_envs', the environments are rendered one by one from the pose the camera
+        holds in each, and stacked; otherwise one image is rendered of the environments laid out side by side. With
+        'env_idx', the index of an environment among the rendered ones, that environment alone is rendered."""
         # Update camera
         self.update_camera(camera)
 
         rgb_arr, depth_arr, seg_idxc_arr, normal_arr = None, None, None, None
-        skip_markers = not camera.debug if isinstance(camera, Camera) else True
-        # Force env-separate rendering when the camera has a per-env pose (attached camera in batched scene)
-        camera_node = self._camera_nodes[camera.uid]
-        env_separate_rigid = self._context.env_separate_rigid or camera_node.matrix.ndim == 3
-        if render_pass in {"part_segmentation", "part_segmentation_current"}:
-            active_nodes = frozenset(self._context.segmentation_only_nodes)
-        elif render_pass == "part_shaded":
-            active_nodes = frozenset(
-                set(self._context.part_segmentation_nodes.values()) | self._context.part_shaded_overlay_nodes
-            )
-        else:
-            active_nodes = frozenset(self._context._scene.mesh_nodes - self._context.segmentation_only_nodes)
-        excluded_nodes = frozenset(self._context._scene.mesh_nodes - active_nodes)
+        debug_view = isinstance(camera, Camera) and camera.debug
+        split_envs = split_envs or env_idx is not None
         if self._offscreen:
             # Set the context
             self._renderer.make_current()
@@ -98,17 +95,15 @@ class Rasterizer(RBC):
                         self._context._scene,
                         self._camera_targets[camera.uid],
                         camera_node=self._camera_nodes[camera.uid],
-                        env_separate_rigid=env_separate_rigid,
+                        split_envs=split_envs,
                         rgb=rgb,
                         normal=normal,
                         seg=False,
                         depth=depth,
                         plane_reflection=rgb and self._context.plane_reflection,
                         shadow=rgb and self._context.shadow,
-                        skip_markers=skip_markers,
-                        excluded_nodes=excluded_nodes,
-                        active_nodes=active_nodes,
-                        render_pass=render_pass,
+                        env_idx=env_idx,
+                        debug_view=debug_view,
                     )
 
                 if segmentation:
@@ -116,17 +111,15 @@ class Rasterizer(RBC):
                         self._context._scene,
                         self._camera_targets[camera.uid],
                         camera_node=self._camera_nodes[camera.uid],
-                        env_separate_rigid=env_separate_rigid,
+                        split_envs=split_envs,
                         rgb=False,
                         normal=False,
                         seg=True,
                         depth=False,
                         plane_reflection=False,
                         shadow=False,
-                        skip_markers=skip_markers,
-                        excluded_nodes=excluded_nodes,
-                        active_nodes=active_nodes,
-                        render_pass=render_pass,
+                        env_idx=env_idx,
+                        debug_view=debug_view,
                     )
             finally:
                 # Unset the context
@@ -141,8 +134,9 @@ class Rasterizer(RBC):
                     depth=depth,
                     normal=normal,
                     seg=False,
-                    skip_markers=skip_markers,
-                    env_separate_rigid=env_separate_rigid,
+                    split_envs=split_envs,
+                    env_idx=env_idx,
+                    debug_view=debug_view,
                 )
 
             if segmentation:
@@ -153,8 +147,9 @@ class Rasterizer(RBC):
                     depth=False,
                     normal=False,
                     seg=True,
-                    skip_markers=skip_markers,
-                    env_separate_rigid=env_separate_rigid,
+                    split_envs=split_envs,
+                    env_idx=env_idx,
+                    debug_view=debug_view,
                 )
 
         if segmentation:
@@ -168,8 +163,8 @@ class Rasterizer(RBC):
             normal_arr = retval[int(rgb + depth)]
         return rgb_arr, depth_arr, seg_idxc_arr, normal_arr
 
-    def update_scene(self, force_render: bool = False, render_pass: str = "rgb"):
-        self._context.update(force_render, render_pass=render_pass)
+    def update_scene(self):
+        self._context.update()
 
     def destroy(self):
         for node in self._camera_nodes.values():
@@ -191,6 +186,7 @@ class Rasterizer(RBC):
                             camera_target.delete()
                         except (OpenGL.error.NullFunctionError, OSError):
                             pass
+                    self._context.jit.delete()
                     self._renderer.delete()
                     if restore_context is not None:
                         restore_context()
@@ -206,6 +202,7 @@ class Rasterizer(RBC):
                 except (OpenGL.error.NullFunctionError, OSError):
                     pass
         self._camera_targets.clear()
+        self._is_built = False
 
     @property
     def viewer(self):

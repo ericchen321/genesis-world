@@ -2,10 +2,8 @@ import os
 
 import genesis as gs
 
-########################## init ##########################
-gs.init()
+gs.init(backend=gs.cpu)
 
-########################## create a scene ##########################
 
 scene = gs.Scene(
     sim_options=gs.options.SimOptions(
@@ -13,13 +11,12 @@ scene = gs.Scene(
         substeps=10,
     ),
     viewer_options=gs.options.ViewerOptions(
-        camera_fov=30,
         res=(1280, 720),
+        camera_fov=30,
     ),
     show_viewer=True,
 )
 
-########################## entities ##########################
 plane = scene.add_entity(
     morph=gs.morphs.Plane(),
 )
@@ -34,25 +31,27 @@ cloth_1 = scene.add_entity(
     ),
     surface=gs.surfaces.Default(
         color=(0.2, 0.4, 0.8, 1.0),
-        vis_mode="visual",
     ),
 )
 
 cloth_2 = scene.add_entity(
-    material=gs.materials.PBD.Cloth(),
-    morph=gs.morphs.Mesh(
-        file="meshes/cloth.obj",
-        scale=2.0,
-        pos=(0, 0, 1.0),
-        euler=(0.0, 0, 0.0),
-    ),
-    surface=gs.surfaces.Default(
-        color=(0.8, 0.4, 0.2, 1.0),
-        vis_mode="particle",
+    spec=gs.entities.PBD(
+        morph=gs.morphs.Mesh(
+            file="meshes/cloth.obj",
+            scale=2.0,
+            pos=(0, 0, 1.0),
+            euler=(0.0, 0, 0.0),
+        ),
+        material=gs.materials.PBD.Cloth(),
+        surface=gs.surfaces.Default(
+            color=(0.8, 0.4, 0.2, 1.0),
+        ),
+        vis=gs.options.EntityVisOptions(
+            debug=True,
+        ),
     ),
 )
 
-########################## build ##########################
 scene.build()
 
 cloth_1.fix_particles(cloth_1.find_closest_particle((-1, -1, 1.0)))

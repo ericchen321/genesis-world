@@ -1,16 +1,17 @@
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import PrivateAttr, StrictBool, model_validator
+from pydantic import Field, PrivateAttr, StrictBool, StrictInt, field_validator, model_validator
 
 import genesis as gs
-from genesis.typing import NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt, UnitVec4FType, Vec3FType
+from genesis.typing import NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt, Vec3FType
 
 from .options import Options
 
 ############################ Top level: simulator and coupler ############################
 """
-Simulator options specifies the global settings for the simulator and the coupler options specifies whether the coupling between pairs of solvers is enabled.
+Simulator options specifies the global settings for the simulator and the coupler options specifies whether the
+coupling between pairs of solvers is enabled.
 """
 
 
@@ -20,22 +21,23 @@ class SimOptions(Options):
 
     Note
     ----
-    1. `SimOptions` specifies the global settings for the simulator. Some parameters exist both in `SimOptions` and `SolverOptions`. In this case, if such parameters are given in `SolverOptions`, it will override the one specified in `SimOptions` for this specific solver. For example, if `dt` is only given in `SimOptions`, it will be shared by all the solvers, but it's also possible to let a solver run at a different temporal speed by setting its own `dt` to be a different value.
-
-    2. In differentiable mode, `substeps_local` must be divisible by `substeps`, as external command is input per `step`, but `substep`. If `requires_grad` is False, we can use arbitrary `substeps_local`.
+    `SimOptions` specifies the global settings for the simulator. Some parameters exist both in `SimOptions` and
+    `SolverOptions`. In this case, if such parameters are given in `SolverOptions`, it will override the one specified
+    in `SimOptions` for this specific solver. For example, if `dt` is only given in `SimOptions`, it will be shared by
+    all the solvers, while a solver given its own `dt` integrates over that interval instead, and the number of
+    substeps of every solver follows from it.
 
     Parameters
     ----------
     dt : float, optional
         Time duration for each simulation step in seconds. Defaults to 1e-2.
     substeps : int, optional
-        Number of substeps per simulation step. Defaults to 1.
-    substeps_local : int, optional
-        Number of substeps stored in GPU memory. Defaults to None. This is used for differentiable mode.
+        Number of substeps per simulation step, i.e. how many times each solver integrates per `scene.step()`. More
+        substeps buy accuracy and stability, at a runtime cost that grows linearly with the count in the worst case
+        though sub-linearly in practice. Setting both this and a solver `dt` that implies a different count raises an
+        exception. Defaults to 1.
     gravity : tuple, optional
         Gravity force in N/kg. Defaults to (0.0, 0.0, -9.81).
-    floor_height : float, optional
-        Height of the floor in meters. Defaults to 0.0.
     requires_grad : bool, optional
         Whether to enable differentiable mode. Defaults to False.
     use_hydroelastic_contact : bool, optional
@@ -44,29 +46,8 @@ class SimOptions(Options):
 
     dt: PositiveFloat = 1e-2
     substeps: PositiveInt = 1
-    substeps_local: PositiveInt | None = None  # number of substeps stored in GPU memory
     gravity: Vec3FType = (0.0, 0.0, -9.81)
-    floor_height: float = 0.0
     requires_grad: StrictBool = False
-
-    _steps_local: int | None = PrivateAttr(default=None)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _resolve_substeps(cls, data: dict) -> dict:
-        if data.get("substeps_local") is None:
-            # use 1 to save gpu memory when not in differentiable mode
-            data["substeps_local"] = data.get("substeps", 1) if data.get("requires_grad", False) else 1
-        return data
-
-    def model_post_init(self, context: Any) -> None:
-        if self.requires_grad:
-            if self.substeps_local % self.substeps != 0:
-                gs.raise_exception("`substeps_local` must be divisible by `substeps` when `requires_grad` is True.")
-            else:
-                self._steps_local = int(self.substeps_local / self.substeps)
-        else:
-            self._steps_local = None
 
 
 class BaseCouplerOptions(Options):
@@ -86,7 +67,9 @@ class LegacyCouplerOptions(BaseCouplerOptions):
     rigid_mpm : bool, optional
         Whether to enable coupling between rigid and MPM solvers. Defaults to True.
     rigid_sph : bool, optional
-        Whether to enable coupling between rigid and SPH solvers. Defaults to True.
+        Whether to enable coupling between rigid and SPH solvers. Defaults to True. The liquid sampled inside a coupled
+        rigid body, or within half a particle size of its surface, is removed when the scene is built, with a warning.
+        Moving liquid inside a coupled body afterwards, for instance by setting its position, is unsupported.
     rigid_pbd : bool, optional
         Whether to enable coupling between rigid and PBD solvers. Defaults to True.
     rigid_fem : bool, optional
@@ -98,7 +81,9 @@ class LegacyCouplerOptions(BaseCouplerOptions):
     fem_mpm : bool, optional
         Whether to enable coupling between FEM and MPM solvers. Defaults to True.
     fem_sph : bool, optional
-        Whether to enable coupling between FEM and SPH solvers. Defaults to True.
+        Whether to enable coupling between FEM and SPH solvers. Defaults to True. The liquid sampled inside a coupled
+        FEM body, or within half a particle size of its surface, is removed when the scene is built, with a warning.
+        Moving liquid inside a coupled body afterwards, for instance by setting its position, is unsupported.
     """
 
     rigid_mpm: StrictBool = True
@@ -122,141 +107,191 @@ class SAPCouplerOptions(BaseCouplerOptions):
 
     Parameters
     ----------
+    enable_completed_solver_health : bool, optional
+        Read solver convergence and contact diagnostics after each completed physical substep. The extra device
+        readback can slow down the simulation. Defaults to False.
     n_sap_iterations : int, optional
-        Number of iterations for the SAP solver. Defaults to 5.
-    linear_solver : {"pcg", "sparse_direct", "enriched_pcg", "contact_schur"}, optional
-        Linear solver used for each SAP Newton system. Defaults to "pcg".
-    contact_schur_max_rows : int, optional
-        Maximum number of scalar constraint rows in the GPU contact Schur system. Defaults to 1024.
-    contact_schur_regularization : float, optional
-        Relative diagonal stabilization of the Schur factor. Defaults to 0.0.
-        The original unregularized Hessian is used for the true-residual check.
-    contact_schur_true_residual_rtol : float, optional
-        Relative tolerance for the original Newton-system residual. Defaults to 1e-8.
-    contact_schur_true_residual_atol : float, optional
-        Absolute tolerance for the original Newton-system residual. Defaults to 1e-12.
-    contact_schur_max_refinement_steps : int, optional
-        Maximum number of true-residual refinement solves per Newton step. Defaults to 2.
-    contact_schur_compliance_cache_substeps : int, optional
-        Reuse a dense GPU FEM compliance for this many physical substeps. Zero disables caching. Defaults to 0.
-    contact_schur_compliance_cache_max_bytes : int, optional
-        Maximum dense FEM compliance storage before falling back to the current sparse factor. Defaults to 2 GiB.
+        Maximum number of Newton iterations of the SAP solver in each substep, which stops earlier once it converges. A
+        smaller value bounds the cost of a substep, at the risk of returning velocities that do not satisfy the contacts
+        and that inject energy into resting contacts. Defaults to 100.
     n_pcg_iterations : int, optional
         Number of iterations for the Preconditioned Conjugate Gradient solver. Defaults to 100.
     n_linesearch_iterations : int, optional
-        Max number of iterations for the line search solver. Defaults to 10.
+        Maximum number of iterations of the exact line search of each Newton iteration, which stops earlier once it
+        meets its tolerance, usually within a few iterations. A smaller value bounds the cost of a Newton iteration, at
+        the risk of taking a step short of the minimum of the cost along the Newton direction, which can stall the
+        Newton iterations. Defaults to 100.
     sap_convergence_atol : float, optional
-        Absolute tolerance for SAP convergence. Defaults to 1e-6.
+        Absolute tolerance of the SAP solve on the norm of the gradient of its cost, in momentum units, added to the
+        relative one. A larger value stops the solves of scenes moving slowly earlier, at the cost of accuracy near
+        rest. Defaults to None, which leaves the relative tolerance alone.
     sap_convergence_rtol : float, optional
-        Relative tolerance for SAP convergence. Defaults to 1e-5.
+        Tolerance of the SAP solve on the norm of the gradient of its cost relative to the momentum of the scene, and on
+        the share of each kinematic tree and FEM entity relative to its own momentum and the impulses it receives. A
+        smaller value solves the contacts more accurately, so that resting contacts slip less within a step, at the cost
+        of more Newton iterations per substep. Defaults to None, which takes 1e-4 in double precision and 1e-3 in single
+        precision: single precision with its default runs fastest, while double precision solves about ten times more
+        accurately for a quarter to two thirds more Newton iterations. A solve also stops once its iterations no longer
+        decrease its cost, which bounds the accuracy any value can reach to the precision of the simulation.
     sap_taud : float, optional
         Dissipation time scale for SAP. Defaults to 0.1.
     sap_beta : float, optional
-        Normal regularization parameter for SAP. Defaults to 1.0.
+        Stiffness of the contacts of rigid bodies, as the time a resting body takes to settle on what it rests on, in
+        substeps. A smaller value makes the contacts stiffer, so that bodies sink less into each other and rock less
+        under a push, at the cost of a less robust solve that may take more iterations. A larger value softens them:
+        the penetration grows with the square of this value. On the floor, the fixed stiffness of the contact of each
+        vertex also bounds how stiff the contact of a heavy body gets. Defaults to 0.125, which keeps resting bodies
+        less than a tenth of a millimeter deep at usual substeps.
     sap_sigma : float, optional
         Friction regularization parameter for SAP. Defaults to 1e-3.
+    enable_lagged_friction : bool, optional
+        Whether the friction of each contact scales with its normal force of the previous substep rather than with the
+        normal force solved within the substep. Lagged friction keeps sliding bodies on the surface they slide on,
+        decelerating at the rate of Coulomb friction, where SAP friction lifts them off it at a speed growing with
+        their sliding speed. In exchange, the friction lags one substep behind changes of the normal force, so that it
+        grips harder on impact, and sticking contacts under load creep at a speed up to `stiction_tolerance`. Defaults
+        to True.
+    stiction_tolerance : float, optional
+        Sliding speed below which lagged friction holds a contact as sticking, in m/s. A smaller value lets sticking
+        contacts creep less, at the cost of more Newton iterations per substep. Ignored without lagged friction.
+        Defaults to 1e-4.
     pcg_threshold : float, optional
-        Threshold for the Preconditioned Conjugate Gradient solver. Defaults to 1e-6.
+        Threshold of the Preconditioned Conjugate Gradient solver on the squared residual of each Newton step, relative
+        to its initial value. A smaller value takes fewer and more accurate Newton steps, each costing more conjugate
+        gradient iterations, for the same converged result. A value below the square of the precision of the simulation
+        acts as that square. Defaults to 1e-2.
     linesearch_ftol : float, optional
         Line search sufficient value close to zero for exact linesearch. Defaults to 1e-6.
     linesearch_max_step_size : float, optional
         Maximum step size for exact linesearch. Defaults to 1.5.
     hydroelastic_stiffness : float, optional
-        Stiffness for hydroelastic contact. Defaults to 1e8.
-    point_contact_stiffness : float, optional
-        Stiffness for point contact. Defaults to 1e8.
-    fem_floor_contact_type : str, optional
-        Type of contact against the floor. Defaults to "tet". Can be "tet", "vert", or "none".
-        TET would be the default choice for most cases.
-        VERT would be preferable when the mesh is very coarse, such as a single cube or a tetrahedron.
-    enable_fem_self_tet_contact : bool, optional
-        Whether to use tetrahedral based self-contact. Defaults to True.
-    rigid_rigid_type : str, optional
-        Type of contact between rigid bodies. Defaults to "tet". Can be "tet", "vert", or "none".
-    rigid_floor_contact_type : str, optional
-        Type of contact against the floor. Defaults to "tet". Can be "tet", "vert", or "none".
-        Tet would be the default choice for most cases.
-        Vert would be preferable when the mesh is very coarse, such as a single cube or a tetrahedron.
+        Stiffness for hydroelastic contact. It also bounds the stiffness of the contact of FEM entities with the floor,
+        which otherwise follows the hydroelastic modulus of their material. The floor is the rigid ground plane of the
+        scene, which must be a single fixed plane facing up, and the surface vertices of FEM entities and the vertices
+        of rigid bodies touch it. A scene without one has no floor. Defaults to 1e8.
+    enable_fem_self_collision : bool, optional
+        Whether a FEM entity collides with itself where distant parts of it meet, such as a long soft body folding onto
+        itself. Distinct FEM entities always collide. Disabling it skips the contact search of a lone FEM entity against
+        itself, a cost growing with the resolution of its mesh. With several FEM entities, their contact search still
+        runs, and only the contacts within each entity are dropped. Disable it when FEM entities never fold onto
+        themselves. Defaults to True.
+    linear_solver : {'pcg', 'sparse_direct', 'enriched_pcg', 'contact_schur'}, optional
+        Method for computing each SAP search direction. 'pcg' uses iterative solves. 'sparse_direct' factors the
+        full velocity tangent, using more memory for complex contacts. 'enriched_pcg' uses material motion and
+        contact response modes to accelerate convergence on high-stiffness-contrast FEM meshes. 'contact_schur'
+        uses a direct contact solve with sparse FEM in a single environment and is suited to sparse contact
+        patches. Defaults to 'pcg'.
+    enriched_pcg_rtol : float, optional
+        Relative residual tolerance of the enriched PCG linear solve. Defaults to 1e-8.
+    enriched_pcg_max_iterations : int, optional
+        Maximum iterations in the enriched PCG linear solve. Defaults to 200.
+    enriched_max_partitions_per_component : int, optional
+        Limit on the partitions of each connected FEM material region. Defaults to 8.
+    enriched_target_tets_per_partition : int, optional
+        Approximate partition size. Smaller values give a larger coarse problem. Defaults to 128.
+    enriched_pou_smoothing_steps : int, optional
+        Number of smoothing passes for material partition weights. Defaults to 3.
+    enriched_qr_rtol : float, optional
+        Relative singular-value cutoff for the enriched coarse basis. Defaults to 1e-10.
+    contact_schur_max_rows : int, optional
+        Limit on active contact and equality constraints of a direct SAP solve. Defaults to 4096.
+    contact_schur_regularization : float, optional
+        Relative diagonal stabilization of the contact-space solve. Defaults to 0.
+    contact_schur_true_residual_rtol, contact_schur_true_residual_atol : float, optional
+        Relative and absolute tolerances for the original linear equations. Defaults to 1e-8 and 1e-12.
+    contact_schur_max_refinement_steps : int, optional
+        Limit on correction solves using the residual of the original equations. Defaults to 2.
+    contact_schur_compliance_cache_substeps : int, optional
+        Substeps for which to reuse a dense FEM compliance in contact-space solves. Reuse saves repeated
+        inverse applications at the cost of memory and possible refinement. Zero disables reuse.
+    contact_schur_compliance_cache_max_bytes : int, optional
+        Maximum storage for the cached dense FEM compliance per environment. Defaults to 2 GiB.
+    enable_rigid_floor_contact : bool, optional
+        Let rigid links contact the ground plane. Disable when only FEM entities interact with that plane.
+        Defaults to True.
     enable_rigid_fem_contact : bool, optional
-        Whether to enable coupling between rigid and FEM solvers. Defaults to True.
+        Whether rigid collision meshes contact FEM entities. Disable it for scenes where these entities move
+        independently to skip their collision search. Defaults to True.
+    max_rigid_fem_snap_constraints : int, optional
+        Maximum number of active FEM vertex attachments to rigid links across all environments. Each attachment
+        is a damped spring evaluated by SAP. Set this to the maximum number of simultaneous attachments needed by
+        a rollout to reserve storage for them. Defaults to 0, which disables runtime attachments.
+    enable_rigid_fem_snap_coarse_preconditioner : bool, optional
+        Augment SAP PCG with six rigid motion modes per FEM material region. Enable for attached deformables
+        whose material stiffness spans several orders of magnitude. The extra regional solves increase the work per
+        substep and can reduce PCG iterations. Defaults to False.
     enable_rigid_fem_snap_coarse_all_materials : bool, optional
-        Whether the rigid--FEM snap coarse preconditioner activates every FEM
-        material group whenever SAP runs. Defaults to False, which retains
-        contact-based material-group activation.
+        Include every material region when snap coarse preconditioning is enabled. This costs more work than using
+        the regions selected by contact and is useful when stiff and compliant regions meet away from contacts.
+        Defaults to False.
     enable_rigid_fem_contact_patch_preconditioner : bool, optional
-        Whether SAP PCG augments its ordinary FEM/rigid block preconditioner
-        with rank-aware six-mode rigid--FEM contact-patch coarse corrections.
+        Use a balanced six-mode coarse correction per ordinary rigid–FEM contact patch in SAP PCG.
+        This experimental preconditioner assembles the native tangent and is mutually exclusive with snap coarse.
         Defaults to False.
     enable_rigid_fem_contact_tet_schwarz_preconditioner : bool, optional
-        Whether the balanced rigid--FEM contact-patch preconditioner replaces
-        its local FEM level with exact overlapping surface-tetrahedron solves.
-        Requires ``enable_rigid_fem_contact_patch_preconditioner=True`` and
-        defaults to False.
-    enable_qualification_post_final_sap_health : bool, optional
-        Enable a qualification-only recomputation of the SAP convergence
-        diagnostics after the final outer update. This is disabled by default
-        because it synchronizes additional diagnostic state and is not part of
-        the normal solver path.
-    enable_development_positive_j_feasible_step : bool, optional
-        Enable the development-only post-SAP common-alpha positive-J feasible
-        step used by the Clawhauser contact-collapse diagnostic. Defaults to
-        False and is not part of the ordinary SAP path.
-    enable_completed_solver_health : bool, optional
-        Publish the complete per-physical-substep SAP solver-health record.
-        Defaults to True. Development direct replay may disable it to avoid
-        diagnostic host synchronization without changing contact physics.
-    enable_development_positive_j_alpha_one_only : bool, optional
-        Retain the development post-SAP update site but commit its unmodified
-        alpha=1 correction without endpoint backtracking. Defaults to False.
-    enable_development_direct_replay_finger_contact_flags : bool, optional
-        Enable the narrow per-environment two-flag G2 contact observation used
-        by development direct replay instead of exporting full contact rows.
-        Defaults to False.
+        Use overlapping tetrahedron and rigid link solves as the local level of the contact-patch
+        preconditioner. Requires that preconditioner to be enabled. Defaults to False.
+    rigid_rigid_contact_type : {'tet', 'none'}, optional
+        Contact between rigid entities. 'tet' models the compliance of the contact area. 'none' skips rigid–rigid
+        contact while allowing rigid entities to interact with FEM entities. Defaults to 'tet'.
+    enable_fem_neutral_collision : bool, optional
+        Whether the parts of a FEM entity adjacent in its rest shape also collide with each other, when
+        `enable_fem_self_collision` is on. Enable it for a thin body whose faces get pressed together. It multiplies the
+        collision pairs of fine meshes, which then need a much larger `max_collision_pairs`. Defaults to False.
+    max_collision_pairs : int, optional
+        Maximum number of collision pairs of each kind of contact in each environment: the pairs of overlapping bounding
+        boxes the contact detection tests, and the pairs of elements, or of an element and the floor, that may touch. A
+        larger value covers larger or more finely meshed contact patches, at the cost of memory proportional to it and
+        to the number of environments, capped by the most pairs the scene can produce. Exceeding it at runtime halts
+        the simulation with an error naming this option. Defaults to 32768.
+    max_contacts : int, optional
+        Maximum number of contact points of each kind of contact in each environment. A larger value covers larger or
+        more finely meshed contact patches, at the cost of memory proportional to it and to the number of environments,
+        capped by the most contact points the scene can produce. Exceeding it at runtime halts the simulation with an
+        error naming this option. Defaults to 4096.
     """
 
-    n_sap_iterations: PositiveInt = 5
     linear_solver: Literal["pcg", "sparse_direct", "enriched_pcg", "contact_schur"] = "pcg"
-    n_pcg_iterations: PositiveInt = 100
     enriched_pcg_rtol: PositiveFloat = 1e-8
     enriched_pcg_max_iterations: PositiveInt = 200
     enriched_max_partitions_per_component: PositiveInt = 8
     enriched_target_tets_per_partition: PositiveInt = 128
     enriched_pou_smoothing_steps: NonNegativeInt = 3
     enriched_qr_rtol: PositiveFloat = 1e-10
-    contact_schur_max_rows: PositiveInt = 1024
+    enable_rigid_floor_contact: StrictBool = True
+    contact_schur_max_rows: PositiveInt = 4096
     contact_schur_regularization: NonNegativeFloat = 0.0
     contact_schur_true_residual_rtol: PositiveFloat = 1e-8
     contact_schur_true_residual_atol: NonNegativeFloat = 1e-12
     contact_schur_max_refinement_steps: NonNegativeInt = 2
     contact_schur_compliance_cache_substeps: NonNegativeInt = 0
     contact_schur_compliance_cache_max_bytes: PositiveInt = 2 * 1024**3
-    n_linesearch_iterations: PositiveInt = 10
-    sap_convergence_atol: PositiveFloat = 1e-6
-    sap_convergence_rtol: PositiveFloat = 1e-5
+    enable_completed_solver_health: StrictBool = False
+    n_sap_iterations: PositiveInt = 100
+    n_pcg_iterations: PositiveInt = 100
+    n_linesearch_iterations: PositiveInt = 100
+    sap_convergence_atol: PositiveFloat | None = None
+    sap_convergence_rtol: PositiveFloat | None = None
     sap_taud: PositiveFloat = 0.1
-    sap_beta: PositiveFloat = 1.0
+    sap_beta: PositiveFloat = 0.125
     sap_sigma: PositiveFloat = 1e-3
-    pcg_threshold: PositiveFloat = 1e-6
+    enable_lagged_friction: StrictBool = True
+    stiction_tolerance: PositiveFloat = 1e-4
+    pcg_threshold: PositiveFloat = 1e-2
     linesearch_ftol: PositiveFloat = 1e-6
     linesearch_max_step_size: PositiveFloat = 1.5
     hydroelastic_stiffness: PositiveFloat = 1e8
-    point_contact_stiffness: PositiveFloat = 1e8
-    fem_floor_contact_type: Literal["tet", "vert", "none"] = "tet"
-    enable_fem_self_tet_contact: StrictBool = True
-    rigid_floor_contact_type: Literal["tet", "vert", "none"] = "tet"
+    enable_fem_self_collision: StrictBool = True
     enable_rigid_fem_contact: StrictBool = True
-    # Zero leaves finite bilateral vertex/link snap coupling disabled and unallocated.
     max_rigid_fem_snap_constraints: NonNegativeInt = 0
     enable_rigid_fem_snap_coarse_preconditioner: StrictBool = False
     enable_rigid_fem_snap_coarse_all_materials: StrictBool = False
     enable_rigid_fem_contact_patch_preconditioner: StrictBool = False
     enable_rigid_fem_contact_tet_schwarz_preconditioner: StrictBool = False
-    rigid_rigid_contact_type: Literal["tet", "vert", "none"] = "tet"
-    enable_qualification_post_final_sap_health: StrictBool = False
-    enable_development_positive_j_feasible_step: StrictBool = False
-    enable_completed_solver_health: StrictBool = True
-    enable_development_positive_j_alpha_one_only: StrictBool = False
-    enable_development_direct_replay_finger_contact_flags: StrictBool = False
+    rigid_rigid_contact_type: Literal["tet", "none"] = "tet"
+    enable_fem_neutral_collision: StrictBool = False
+    max_collision_pairs: NonNegativeInt = 32768
+    max_contacts: NonNegativeInt = 4096
 
 
 class IPCCouplerOptions(BaseCouplerOptions):
@@ -424,6 +459,168 @@ Parameters in these solver-specific options will override SimOptions if availabl
 """
 
 
+class TimeBasedMixin(Options):
+    """
+    A mixin adding the integration interval `dt` to the options of the solvers that integrate over one.
+
+    Parameters
+    ----------
+    dt : float, optional
+        The interval this solver integrates over, in seconds. It must divide `SimOptions.dt` an integer number of
+        times, and that quotient is the number of substeps this solver runs per scene step. A shorter interval buys
+        accuracy and stability where the motion is stiff or fast, at a runtime cost that grows linearly with the number
+        of substeps in the worst case though sub-linearly in practice. Every active solver advances together, so an
+        interval that disagrees with another solver's, or with `SimOptions.substeps`, raises an exception. If none, this
+        solver integrates over the interval the other options settle on. Defaults to None.
+    """
+
+    dt: PositiveFloat | None = None
+
+
+class GravityMixin(Options):
+    """
+    A mixin adding `gravity` to the options of the solvers that accelerate their bodies under it.
+
+    Parameters
+    ----------
+    gravity : tuple, optional
+        The acceleration applied to the bodies of this solver, in m/s^2. Each solver has its own, so one subsystem
+        can be simulated weightless next to another. If none, the value carried by `SimOptions` is used. Defaults to
+        None.
+    """
+
+    gravity: Vec3FType | None = None
+
+
+class KinematicVisOptions(Options):
+    """
+    Options configuring the markers of the kinematic solver, which the interactive viewer and the debug cameras draw.
+
+    Parameters
+    ----------
+    link_frames : bool, optional
+        Whether to draw the frame of each link. Many frames clutter the view of an articulated robot. Defaults to False.
+    link_frame_size : float, optional
+        The length of the axes of the frames of the links, in meters. Longer axes stay legible from afar but hide the
+        links of a small robot. Defaults to 0.2.
+    """
+
+    link_frames: StrictBool = False
+    link_frame_size: PositiveFloat = 0.2
+
+
+class RigidVisOptions(KinematicVisOptions):
+    """
+    Options configuring the markers of the rigid solver and the colors of its links, which the interactive viewer and
+    the debug cameras draw.
+
+    Parameters
+    ----------
+    link_frames : bool, optional
+        See ``KinematicVisOptions``.
+    link_frame_size : float, optional
+        See ``KinematicVisOptions``.
+    constraints : bool, optional
+        Whether to draw the equality constraints between links and joints, as a line joining the two points each one
+        binds (the anchors of a connect constraint, the origins of the links or of the joints otherwise). Their poses
+        are read back at each frame drawn. Defaults to False.
+    contact_force_scale : float, optional
+        The length of the arrow of a contact force per newton, in meters, e.g. the arrow of a 10 N force is 0.1 m long
+        at 0.01 (see ``gs.options.Geom.visualize_contact``). A larger scale shows small forces at the cost of long
+        arrows crossing the scene under heavy loads. Defaults to 0.01.
+    islands : bool, optional
+        Whether to color each link by its island: the links that contacts, joints and equality constraints couple
+        together, which the solver solves as one group. The links of one island share one hue, which changes only when
+        the island merges into another. Each geom keeps its own brightness, so the pieces of a convex decomposition
+        stay distinct. The links no constraint moves, such as fixed ones, keep their colors. The hues hide the colors
+        of the entities, and are computed at each frame drawn. Defaults to False.
+    hibernation : bool, optional
+        Whether to fade the links that sleep toward grey (see ``RigidOptions.use_hibernation``, which it requires).
+        With ``islands``, a sleeping link keeps a faded version of the hue of its island. Defaults to False.
+    """
+
+    constraints: StrictBool = False
+    contact_force_scale: PositiveFloat = 0.01
+    islands: StrictBool = False
+    hibernation: StrictBool = False
+
+
+class ParticleVisOptions(Options):
+    """
+    Options configuring how the entities of a particle solver (MPM, SPH or PBD) are drawn.
+
+    Parameters
+    ----------
+    boundary : bool, optional
+        Whether to draw the edges of the box confining the particles as a marker, which the interactive viewer and the
+        debug cameras draw. The box of a large domain clutters the view, and its thin edges render unevenly from one
+        renderer to the next. Defaults to False.
+    recon_backend : str, optional
+        How the surface of the entities whose material draws one is reconstructed from their particles. 'splashsurf'
+        extracts a smooth and finely tessellated surface from the density of the particles. 'levelset' wraps the union
+        of the spheres of the particles, which is faster at the cost of a coarser and bumpier surface. 'openvdb' is a
+        deprecated alias of 'levelset'. Defaults to 'splashsurf'.
+    n_support_neighbors : int, optional
+        The number of particles whose positions place each vertex of a visual mesh skinned on the particles of an MPM
+        or PBD entity. More neighbors deform the mesh more smoothly, at the cost of the memory and of the time of
+        skinning it at each frame drawn. At least 4, since fewer particles span a plane at most, off which no vertex
+        can be placed. Defaults to 12.
+    """
+
+    boundary: StrictBool = False
+    recon_backend: Literal["splashsurf", "levelset"] = "splashsurf"
+    n_support_neighbors: StrictInt = Field(default=12, ge=4)
+
+    @field_validator("recon_backend", mode="before")
+    @classmethod
+    def _rename_openvdb_backend(cls, value: Any) -> Any:
+        if value == "openvdb":
+            gs.logger.warning("Surface reconstruction backend 'openvdb' is deprecated. Use 'levelset' instead.")
+            return "levelset"
+        return value
+
+
+class MPMVisOptions(ParticleVisOptions):
+    """
+    Options configuring how the entities of the MPM solver are drawn.
+
+    Parameters
+    ----------
+    boundary : bool, optional
+        See ``ParticleVisOptions``.
+    recon_backend : str, optional
+        See ``ParticleVisOptions``.
+    n_support_neighbors : int, optional
+        See ``ParticleVisOptions``.
+    muscle_groups : bool, optional
+        Whether a muscle holding several muscle groups draws the particles of each group in a color of its own in its
+        debug representation, in place of the color of its surface. The groups are read back from the device at each frame
+        drawn while the scene holds a muscle. Defaults to True.
+    """
+
+    muscle_groups: StrictBool = True
+
+
+class PBDVisOptions(ParticleVisOptions):
+    """
+    Options configuring how the entities of the PBD solver are drawn.
+
+    Parameters
+    ----------
+    boundary : bool, optional
+        See ``ParticleVisOptions``.
+    recon_backend : str, optional
+        See ``ParticleVisOptions``.
+    n_support_neighbors : int, optional
+        See ``ParticleVisOptions``.
+    constraints : bool, optional
+        Whether to draw the particles fixed in place or to a rigid link as markers, which the interactive viewer and
+        the debug cameras draw. Their state is read back at each frame drawn. Defaults to False.
+    """
+
+    constraints: StrictBool = False
+
+
 class KinematicOptions(Options):
     """
     Options configuring the KinematicSolver (visualization-only solver).
@@ -434,50 +631,30 @@ class KinematicOptions(Options):
 
     Parameters
     ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. If none, it will inherit from `SimOptions`. Defaults to None.
     batch_links_info : bool, optional
         Whether to batch link info. Automatically enabled for heterogeneous simulation. Defaults to False.
     batch_dofs_info : bool, optional
-        Whether to batch DOF info. Defaults to False.
+        Whether to batch DOF info. Automatically enabled for heterogeneous simulation. Defaults to False.
+    IK_max_targets : int, optional
+        Maximum number of IK targets. Increasing this doesn't affect IK solving speed, but will increase memory usage.
+        Defaults to 6.
+    vis : gs.options.KinematicVisOptions, optional
+        The markers the solver draws (see ``gs.options.KinematicVisOptions``).
     """
 
-    dt: PositiveFloat | None = None
     batch_links_info: StrictBool = False
     batch_joints_info: StrictBool = False
     batch_dofs_info: StrictBool = False
+    IK_max_targets: PositiveInt = 6
+    vis: KinematicVisOptions = Field(default_factory=KinematicVisOptions)
 
 
-class ToolOptions(Options):
-    """
-    Options configuring the ToolSolver.
-
-    Note
-    ----
-    ToolEntity is a simplified form of RigidEntity. It supports one way tool->other coupling, but has *no* internal dynamics and can only be created from a single mesh. This is a temporal workaround for differentiable rigid-soft interaction. This solver will be removed once differentiable mode is supported by the RigidSolver.
-
-    Parameters
-    ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. Defaults to 1e-2.
-    floor_height : float, optional
-        Height of the floor in meters. Defaults to 0.0.
-    """
-
-    dt: PositiveFloat | None = None
-    floor_height: float | None = None
-
-
-class RigidOptions(Options):
+class RigidOptions(GravityMixin, TimeBasedMixin):
     """
     Options configuring the RigidSolver.
 
     Parameters
     ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. If none, it will inherit from `SimOptions`. Defaults to None.
-    gravity : tuple, optional
-        Gravity force in N/kg. If none, it will inherit from `SimOptions`. Defaults to None.
     enable_collision : bool, optional
         Whether to enable collision detection. Defaults to True.
     enable_joint_limit : bool, optional
@@ -495,7 +672,8 @@ class RigidOptions(Options):
         Maximum number of collision pairs. Defaults to 100.
     max_contacts : int, optional
         Maximum number of simultaneous contact points per environment that the constraint solver can handle, which
-        determines the size of the contact constraint buffers (4 constraints per contact point). Defaults to None.
+        determines the size of the contact constraint buffers (3 to 10 constraint rows per contact point depending on
+        'friction_cone', 'enable_torsional_friction', and 'enable_rolling_friction'). Defaults to None.
 
         This limit applies to the final contact points after pruning, not to the candidate contact points that
         collision detection can emit (see 'max_collision_pairs'). Exceeding it at runtime halts the simulation with
@@ -513,11 +691,27 @@ class RigidOptions(Options):
     IK_max_targets : int, optional
         Maximum number of IK targets. Increasing this doesn't affect IK solving speed, but will increase memory usage.
         Defaults to 6.
+    batch_links_info : bool, optional
+        Whether the model parameters of a link, such as its mass or its inertia, are stored per environment rather
+        than shared by the whole batch. Storing them per environment is what lets each environment carry its own
+        values, which domain randomization needs, and what makes a per-environment write possible at all. It costs one
+        copy of every link parameter per environment, in memory and in the bandwidth to read it, which slows down the
+        memory-bound kernels. Automatically enabled for heterogeneous simulation. Defaults to False.
+    batch_joints_info : bool, optional
+        Whether the model parameters of a joint are stored per environment rather than shared by the whole batch,
+        with the same tradeoff as `batch_links_info`. Automatically enabled for heterogeneous simulation. Defaults to
+        False.
+    batch_dofs_info : bool, optional
+        Whether the model parameters of a degree of freedom are stored per environment rather than shared by the
+        whole batch, with the same tradeoff as `batch_links_info`. Automatically enabled for heterogeneous simulation.
+        Defaults to False.
     constraint_solver : gs.constraint_solver, optional
         Constraint solver type. Current supported constraint solvers are 'gs.constraint_solver.CG' (conjugate gradient)
         and 'gs.constraint_solver.Newton' (Newton's method). Defaults to 'Newton'.
     iterations : int, optional
-        Number of iterations for the constraint solver. Defaults to 50.
+        Maximum number of iterations of the constraint solver, which exits early once its tolerance is met. A batch of
+        parallel environments waits for its slowest one on every step, so raising the bound buys accuracy on the steps
+        whose hardest contacts never converge at the price of every such step. Defaults to 25.
     tolerance : float, optional
         Tolerance for the constraint solver. If None, resolved based on the floating-point precision selected via
         `gs.init(precision=...)`: 1e-5 for single precision ("32") and 1e-8 for double precision ("64"). Defaults
@@ -533,6 +727,39 @@ class RigidOptions(Options):
         This option should only be enabled if necessary because it is experimental and will slow down the simulation.
     noslip_tolerance : float, optional
         Tolerance for the noslip solver. Defaults to 1e-6.
+    friction_cone : gs.friction_cone, optional
+        Contact friction cone model, trading numerical robustness for physical accuracy. 'gs.friction_cone.pyramidal'
+        (default) is robust and easy to solve; 'gs.friction_cone.elliptic' is the exact isotropic cone, harder to solve
+        but paired with a high 'impratio' it holds resting stacks without slow tangential creep. See 'gs.friction_cone'
+        for the description of each model. Unsupported with the noslip solver or differentiable simulation.
+    contact_resolution : gs.contact_resolution, optional
+        How a contact's normal force and friction force are resolved against each other.
+        'gs.contact_resolution.signorini' bounds friction against the normal force the contact has developed, so sliding
+        never inflates it and a body launched horizontally decelerates at mu * g instead of lifting off, at the cost of
+        extra solver iterations. 'gs.contact_resolution.convex' poses the contact as a single convex program, which
+        converges more predictably on stiff scenes but lets fast sliding buy normal force. See 'gs.contact_resolution'
+        for the description of each model. Defaults to None, resolving to 'signorini' with the elliptic cone and the
+        Newton solver, and 'convex' otherwise - the pyramidal cone's rows do not separate, and the conjugate gradient
+        solver does not reach the fixed point. Always 'convex' when 'enable_mujoco_compatibility' is set.
+    enable_torsional_friction : bool, optional
+        Whether contacts also resist relative spin about their normal, with strength set per geometry by the material
+        option 'friction_torsional' (see 'gs.materials.Rigid'). Enable it when spin resistance matters - a grasped
+        object twisting in a gripper, a top spinning in place - motions a point contact transmits no torque against,
+        so they persist indefinitely otherwise. The extra spin resistance slows down the constraint solve on every
+        contact, including those where spin is irrelevant. Defaults to False.
+    enable_rolling_friction : bool, optional
+        Whether contacts also resist rolling, with strength set per geometry by the material option 'friction_rolling'
+        (see 'gs.materials.Rigid'). Enable it when rolling resistance matters - a ball or wheel coasting to rest, a
+        cylinder settling on a slope - motions a point contact otherwise never slows down. The extra rolling
+        resistance slows down the constraint solve on every contact, more so than torsional friction (two extra axes),
+        and requires 'enable_torsional_friction'. Defaults to False.
+    impratio : float, optional
+        Ratio of tangential (friction) to normal constraint impedance at contacts. Raising it above 1 stiffens
+        friction so resting stacks and piles hold their pose under sustained shear, at the cost of a slower solve that
+        turns numerically unstable once pushed too far - a stiffness-versus-stability tradeoff, so use the smallest
+        value that holds the contacts. It matters mainly with the elliptic cone, which stiffens friction alone while
+        leaving the normal contact response at its own impedance. Defaults to None, resolving to 100 with the elliptic
+        cone (1 when 'enable_mujoco_compatibility' is set) and 1 otherwise.
     sparse_solve : bool, optional
         Whether to exploit sparsity (skyline-envelope Cholesky) in the constraint solver.
 
@@ -543,14 +770,13 @@ class RigidOptions(Options):
     contact_resolve_time : float, optional
         Please note that this option will be deprecated in a future version. Use 'constraint_timeconst'
         instead.
-    constraint_timeconst : float
-        Lower-bound of the default time to resolve the constraint (2*dt). The smaller the value, the more stiff the
-        constraint. This parameter is called 'timeconst' in Mujoco
-        (https://mujoco.readthedocs.io/en/latest/modeling.html#solver-parameters). Defaults to 0.01.
-    use_contact_island : bool, optional
-        Whether to partition the constraint solve into independent per-island blocks. It has no effect on a scene that
-        is a single dense-coupled tree (one island) or is differentiable, where the dense whole-scene solve is used
-        regardless. Defaults to True.
+    constraint_timeconst : float | None
+        Time constant of the constraint response, in seconds, used for every geom that does not carry one of its
+        own. The smaller it is, the stiffer the constraint, down to a floor of twice the integration interval, below
+        which the solve becomes unstable. Set it to None to leave those geoms at that floor: as stiff as the timestep
+        allows, and what a model authoring its own values expects, at the cost of contacts that respond more abruptly. This parameter is called
+        'timeconst' in Mujoco (https://mujoco.readthedocs.io/en/latest/modeling.html#solver-parameters). Defaults to
+        0.01.
     use_hibernation : bool, optional
         Whether to put bodies that have come to rest to sleep, so the solver skips them until they are disturbed. It
         quietly has no effect on a body that is differentiable, prunable, or under no-slip friction. Defaults to False.
@@ -561,22 +787,30 @@ class RigidOptions(Options):
         translation and rotation. If None, it is set to 1e-4 when MuJoCo compatibility is enabled (matching MuJoCo's
         default) and 2e-3 otherwise. Defaults to None.
     max_dynamic_constraints : int, optional
-        Maximum number of dynamic constraints (like suction cup). Defaults to 8.
+        Maximum number of dynamic constraints (like suction cup) per environment. Adding one past it raises. Defaults
+        to 8.
     use_gjk_collision: bool, optional
         Whether to use GJK for collision detection instead of MPR. More stable but much slower. Defaults to
         `sim_options.requires_grad`.
+    enable_contact_patch: bool, optional
+        Whether to recover the full contact patch from the touching faces inside GJK, in a single detection pass,
+        instead of through perturbed re-detections. The contact patch is cheaper and reports the exact contact
+        polygon, but it is discouraged: it is less reliable than the perturbation-based detection, which is extremely
+        robust at the cost of extra detection passes. Requires GJK collision detection, and raises otherwise. If
+        None, it is enabled when MuJoCo compatibility is enabled together with GJK and multi-contact, and disabled
+        otherwise. Defaults to None.
     broadphase_traversal : gs.broadphase_traversal, optional
         Broadphase traversal strategy. ``SAP`` (sweep-and-prune) or ``ALL_VS_ALL`` (parallel pair iteration). Defaults
-        to ``None`` (auto: ``SAP`` on CPU or when hibernation/heterogeneous entities are enabled, ``ALL_VS_ALL`` on GPU
-        otherwise). See ``gs.broadphase_traversal`` for details on each strategy.
+        to ``None`` (auto: ``SAP`` on CPU or with heterogeneous entities, ``ALL_VS_ALL`` on GPU otherwise). See
+        ``gs.broadphase_traversal`` for details on each strategy.
+    vis : gs.options.RigidVisOptions, optional
+        The markers the solver draws (see ``gs.options.RigidVisOptions``).
 
     Warning
     -------
     Hibernation hasn't been robustly tested and will be fully supported soon.
     """
 
-    dt: PositiveFloat | None = None
-    gravity: Vec3FType | None = None
     enable_collision: StrictBool = True
     enable_joint_limit: StrictBool = True
     enable_self_collision: StrictBool = True
@@ -584,7 +818,7 @@ class RigidOptions(Options):
     enable_adjacent_collision: StrictBool = False
     disable_constraint: StrictBool = False
     max_collision_pairs: NonNegativeInt = 150
-    max_contacts: PositiveInt | None = None
+    max_contacts: NonNegativeInt | None = None
     multiplier_collision_broad_phase: PositiveInt = 8
     integrator: gs.integrator = gs.integrator.approximate_implicitfast
     IK_max_targets: PositiveInt = 6
@@ -596,16 +830,20 @@ class RigidOptions(Options):
 
     # constraint solver
     constraint_solver: gs.constraint_solver = gs.constraint_solver.Newton
-    iterations: PositiveInt = 50
+    iterations: PositiveInt = 25
     tolerance: PositiveFloat | None = None
     ls_iterations: PositiveInt = 50
     ls_tolerance: PositiveFloat = 1e-2
     noslip_iterations: NonNegativeInt = 0
     noslip_tolerance: PositiveFloat = 1e-6
+    friction_cone: gs.friction_cone = gs.friction_cone.pyramidal
+    contact_resolution: gs.contact_resolution | None = None
+    enable_torsional_friction: StrictBool = False
+    enable_rolling_friction: StrictBool = False
+    impratio: PositiveFloat | None = None
     contact_pruning_tolerance: PositiveFloat | None = 0.02
     sparse_solve: StrictBool | None = None
-    constraint_timeconst: PositiveFloat = 0.01
-    use_contact_island: StrictBool = True
+    constraint_timeconst: PositiveFloat | None = 0.01
     box_box_detection: StrictBool = False
 
     # hibernation threshold
@@ -621,14 +859,24 @@ class RigidOptions(Options):
 
     # GJK collision detection
     use_gjk_collision: StrictBool | None = None
+    enable_contact_patch: StrictBool | None = None
 
     # broadphase configuration
     broadphase_traversal: gs.broadphase_traversal | None = None
 
-    def __init__(self, *, contact_resolve_time: float | None = None, **data):
+    vis: RigidVisOptions = Field(default_factory=RigidVisOptions)
+
+    def __init__(self, *, contact_resolve_time: float | None = None, use_contact_island: bool | None = None, **data):
         super().__init__(**data)
         if contact_resolve_time is not None:
             gs.logger.warning("'contact_resolve_time' is deprecated. Use 'constraint_timeconst' instead.")
+        if use_contact_island is not None:
+            if not use_contact_island:
+                gs.raise_exception(
+                    "'use_contact_island=False' is not supported: the constraint solver always solves the contact "
+                    "islands of the scene."
+                )
+            gs.logger.warning("'use_contact_island' is deprecated and has no effect.")
 
     def model_post_init(self, context):
         super().model_post_init(context)
@@ -639,9 +887,15 @@ class RigidOptions(Options):
                 )
             # User did not explicitly request pruning, silently disable to guarantee mujoco compatibility
             self.contact_pruning_tolerance = None
+        if self.friction_cone == gs.friction_cone.elliptic and self.noslip_iterations > 0:
+            gs.raise_exception("The elliptic friction cone is not supported with the noslip solver.")
+        if self.enable_rolling_friction and not self.enable_torsional_friction:
+            gs.raise_exception("'enable_rolling_friction' requires 'enable_torsional_friction'.")
+        if self.vis.hibernation and not self.use_hibernation:
+            gs.raise_exception("'RigidVisOptions.hibernation' requires 'RigidOptions.use_hibernation'.")
 
 
-class MPMOptions(Options):
+class MPMOptions(GravityMixin, TimeBasedMixin):
     """
     Options configuring the MPMSolver.
 
@@ -651,10 +905,6 @@ class MPMOptions(Options):
 
     Parameters
     ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. If none, it will inherit from `SimOptions`. Defaults to None.
-    gravity : tuple, optional
-        Gravity force in N/kg. If none, it will inherit from `SimOptions`. Defaults to None.
     particle_size : float, optional
         Particle diameter in meters. If not given, we will compute `particle_size` based on `grid_density`, where `particle_size` will be linearly proportional to the grid cell size. A reference value is `particle_size = 0.01` for `grid_density = 64`. Defaults to None.
     grid_density : float, optional
@@ -669,10 +919,10 @@ class MPMOptions(Options):
         This option is deprecated.
     leaf_block_size : int, optional
         This option is deprecated.
+    vis : gs.options.MPMVisOptions, optional
+        How the entities of the solver are drawn and the markers it draws (see ``gs.options.MPMVisOptions``).
     """
 
-    dt: PositiveFloat | None = None
-    gravity: Vec3FType | None = None
     particle_size: PositiveFloat | None = None  # in meters. Will be computed automatically if it's None.
     grid_density: PositiveFloat = 64
     enable_CPIC: StrictBool = False
@@ -680,6 +930,7 @@ class MPMOptions(Options):
     # These will later be converted to discrete grid bound. The actual grid boundary could be slightly tighter.
     lower_bound: Vec3FType = (-1.0, -1.0, 0.0)
     upper_bound: Vec3FType = (1.0, 1.0, 1.0)
+    vis: MPMVisOptions = Field(default_factory=MPMVisOptions)
 
     def __init__(self, *, use_sparse_grid: bool = False, leaf_block_size: int = 8, **data):
         super().__init__(**data)
@@ -700,9 +951,15 @@ class MPMOptions(Options):
             gs.raise_exception("Invalid pair of upper_bound and lower_bound.")
 
 
-class SPHOptions(Options):
+class SPHOptions(GravityMixin, TimeBasedMixin):
     """
-    Options configuring the SPHSolver.
+    Options configuring the SPHSolver, which keeps the liquid incompressible with divergence-free smoothed particle
+    hydrodynamics (DFSPH).
+
+    The liquid is a single incompressible phase, without air to cushion its impacts, so the pressure it exerts on a wall
+    it strikes exceeds measured values: averaged over a few milliseconds, the first impact of a dam break on the
+    opposite wall peaks at about 1.4 to 1.8 times the experimental median, and the instantaneous peak grows sharper as
+    the substep shrinks. Read wall pressures and forces averaged over the timescale of interest.
 
     Note
     ----
@@ -710,14 +967,8 @@ class SPHOptions(Options):
 
     Parameters
     ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. If none, it will inherit from `SimOptions`. Defaults to None.
-    gravity : tuple, optional
-        Gravity force in N/kg. If none, it will inherit from `SimOptions`. Defaults to None.
     particle_size : float, optional
         Particle diameter in meters. Defaults to 0.02.
-    pressure_solver : str, optional
-        Pressure solver type. Current supported pressure solvers are 'WCSPH' and 'DFSPH'. Defaults to 'WCSPH'.
     lower_bound : tuple, shape (3,), optional
         Lower bound of the simulation domain. Defaults to (-100.0, -100.0, 0.0).
     upper_bound : tuple, shape (3,), optional
@@ -729,17 +980,19 @@ class SPHOptions(Options):
     max_divergence_error : float, optional
         Maximum divergence error for DFSPH. Defaults to 0.1.
     max_density_error_percent : float, optional
-        Maximum density error *percent* for DFSPH, so 0.1 means 0.1%. Defaults to 0.05.
+        Average density error that DFSPH allows at the end of a substep, in percent of the rest density, so 0.1 means
+        0.1%. A lower value keeps the liquid closer to incompressible and its pressure steadier from one substep to the
+        next, at the cost of more solver iterations per substep. A larger value saves iterations, but lets the pressure
+        swing between substeps, which can shake a liquid at rest and the bodies it carries. Defaults to 0.01.
     max_divergence_solver_iterations : int, optional
         Maximum number of iterations for the divergence solver. Defaults to 100.
     max_density_solver_iterations : int, optional
         Maximum number of iterations for the density solver. Defaults to 100.
+    vis : gs.options.ParticleVisOptions, optional
+        How the entities of the solver are drawn and the markers it draws (see ``gs.options.ParticleVisOptions``).
     """
 
-    dt: PositiveFloat | None = None
-    gravity: Vec3FType | None = None
     particle_size: PositiveFloat = 0.02
-    pressure_solver: Literal["WCSPH", "DFSPH"] = "WCSPH"
 
     lower_bound: Vec3FType = (-100.0, -100.0, 0.0)
     upper_bound: Vec3FType = (100.0, 100.0, 100.0)
@@ -750,9 +1003,11 @@ class SPHOptions(Options):
 
     # DFSPH parameters
     max_divergence_error: PositiveFloat = 0.1
-    max_density_error_percent: PositiveFloat = 0.05  # This is percent
+    max_density_error_percent: PositiveFloat = 0.01
     max_divergence_solver_iterations: PositiveInt = 100
     max_density_solver_iterations: PositiveInt = 100
+
+    vis: ParticleVisOptions = Field(default_factory=ParticleVisOptions)
 
     _support_radius: float = PrivateAttr(default=0.0)
     _hash_grid_res: np.ndarray = PrivateAttr(default=None)
@@ -778,13 +1033,13 @@ class SPHOptions(Options):
         if self.hash_grid_res is None:
             max_hash_grid_res = np.ceil(
                 (np.array(self.upper_bound) - np.array(self.lower_bound)) / self.hash_grid_cell_size
-            ).astype(gs.np_int)
-            self._hash_grid_res = np.minimum(max_hash_grid_res, np.array([150, 150, 150], dtype=gs.np_int))
+            )
+            self._hash_grid_res = np.minimum(max_hash_grid_res, 150).astype(int).tolist()
         else:
-            self._hash_grid_res = np.ceil(np.array(self.hash_grid_res) / self.hash_grid_cell_size).astype(gs.np_int)
+            self._hash_grid_res = np.ceil(np.array(self.hash_grid_res) / self.hash_grid_cell_size).astype(int).tolist()
 
 
-class PBDOptions(Options):
+class PBDOptions(GravityMixin, TimeBasedMixin):
     """
     Options configuring the PBDSolver.
 
@@ -794,10 +1049,6 @@ class PBDOptions(Options):
 
     Parameters
     ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. If none, it will inherit from `SimOptions`. Defaults to None.
-    gravity : tuple, optional
-        Gravity force in N/kg. If none, it will inherit from `SimOptions`. Defaults to None.
     max_stretch_solver_iterations : int, optional
         Maximum number of iterations for the solving stretch constraints. Defaults to 4.
     max_bending_solver_iterations : int, optional
@@ -818,10 +1069,9 @@ class PBDOptions(Options):
         Lower bound of the simulation domain. Defaults to (-100.0, -100.0, 0.0).
     upper_bound : tuple, shape (3,), optional
         Upper bound of the simulation domain. Defaults to (100.0, 100.0, 100.0).
+    vis : gs.options.PBDVisOptions, optional
+        How the entities of the solver are drawn and the markers it draws (see ``gs.options.PBDVisOptions``).
     """
-
-    dt: PositiveFloat | None = None
-    gravity: Vec3FType | None = None
 
     # constraints solving iterations
     max_stretch_solver_iterations: PositiveInt = 4
@@ -839,6 +1089,8 @@ class PBDOptions(Options):
 
     lower_bound: Vec3FType = (-100.0, -100.0, 0.0)
     upper_bound: Vec3FType = (100.0, 100.0, 100.0)
+
+    vis: PBDVisOptions = Field(default_factory=PBDVisOptions)
 
     _hash_grid_res: np.ndarray = PrivateAttr(default=None)
 
@@ -863,13 +1115,27 @@ class PBDOptions(Options):
         if self.hash_grid_res is None:
             max_hash_grid_res = np.ceil(
                 (np.array(self.upper_bound) - np.array(self.lower_bound)) / self.hash_grid_cell_size
-            ).astype(gs.np_int)
-            self._hash_grid_res = np.minimum(max_hash_grid_res, np.array([150, 150, 150], dtype=gs.np_int))
+            )
+            self._hash_grid_res = np.minimum(max_hash_grid_res, 150).astype(int).tolist()
         else:
-            self._hash_grid_res = np.ceil(np.array(self.hash_grid_res) / self.hash_grid_cell_size).astype(gs.np_int)
+            self._hash_grid_res = np.ceil(np.array(self.hash_grid_res) / self.hash_grid_cell_size).astype(int).tolist()
 
 
-class FEMOptions(Options):
+class FEMVisOptions(Options):
+    """
+    Options configuring the markers of the FEM solver, which the interactive viewer and the debug cameras draw.
+
+    Parameters
+    ----------
+    constraints : bool, optional
+        Whether to draw the vertex constraints, as a point at each constrained vertex and a line to its target. Their
+        state is read back at each frame drawn. Defaults to False.
+    """
+
+    constraints: StrictBool = False
+
+
+class FEMOptions(GravityMixin, TimeBasedMixin):
     """
     Options configuring the FEMSolver.
 
@@ -882,21 +1148,17 @@ class FEMOptions(Options):
 
     Parameters
     ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. If none, it will inherit from `SimOptions`. Defaults to None.
-    gravity : tuple, optional
-        Gravity force in N/kg. If none, it will inherit from `SimOptions`. Defaults to None.
     damping : float, optional
         Damping factor. Defaults to 0.0.
-    floor_height : float, optional
-        Height of the floor in meters. If none, it will inherit from `SimOptions`. Defaults to None.
-    enable_floor : bool, optional
-        Whether to apply the FEM floor boundary. Defaults to True.
     use_implicit_solver : bool, optional
         Whether to use the implicit solver. Defaults to False.
         Implicit solver is a more stable solver for FEM. It can be used with a large time step.
     linear_solver : {"pcg", "sparse_direct"}, optional
-        Linear solver used for the implicit free-FEM Newton system. Defaults to "pcg".
+        Linear solver of the implicit FEM Newton step. PCG avoids sparse factor storage and scales to large scenes.
+        Sparse direct solving factors the current tangent each substep, which can help when stiff materials need many
+        PCG iterations or a coupling solve reuses the factor. It costs additional memory for the sparse factor and
+        uses SciPy on the host by default. Set GENESIS_FEM_SPARSE_DIRECT_BACKEND=cudss to factor on NVIDIA GPUs with
+        cuDSS, CuPy and nvmath installed. Defaults to "pcg".
     n_newton_iterations : int, optional
         Maximum number of Newton iterations. Defaults to 1. Only used when `use_implicit_solver` is True.
     n_pcg_iterations : int, optional
@@ -904,14 +1166,20 @@ class FEMOptions(Options):
     n_linesearch_iterations : int, optional
         Maximum number of line search iterations. Defaults to 0. Only used when `use_implicit_solver` is True.
     newton_dx_threshold : float, optional
-        Threshold for the Newton solver. Defaults to 1e-6. Only used when `use_implicit_solver` is True.
+        Displacement of the vertices over a Newton iteration, in meters and root mean square, below which the Newton
+        iterations of an environment stop. A larger value saves iterations and leaves a larger error in the solve.
+        Defaults to 1e-6. Only used when `use_implicit_solver` is True.
     pcg_threshold : float, optional
-        Squared absolute residual floor for the PCG solver. Defaults to 1e-6.
-        Only used when `use_implicit_solver` is True.
-    pcg_rtol : float, optional
-        Optional relative residual-norm tolerance for the PCG solver. A value
-        of zero preserves the absolute-floor-only stopping semantics. Defaults
-        to 0.0. Only used when `use_implicit_solver` is True.
+        Accuracy of the linear solves of the implicit solver, as the reduction of their squared residual relative to the
+        start of each Newton iteration. A smaller value leaves a smaller error in the positions, which scales with the
+        square root of this value, each tenfold reduction costing a roughly constant number of extra linear iterations.
+        Defaults to None, resolved from the simulation:
+        - 1e-6 in single precision, whose rounding caps the accuracy of stiff bodies below that value anyway;
+        - 1e-9 in double precision, an error of about 1e-7 of the motion of stiff bodies and 1e-5 of soft ones;
+        - the round-off of the simulation precision when `requires_grad` is True, since gradients need the exact
+          solution of each substep.
+        An explicit value applies in every case, a value below the round-off of the simulation precision acting as that
+        round-off. Only used when `use_implicit_solver` is True.
     linesearch_c : float, optional
         Line search sufficient decrease parameter. Defaults to 1e-4. Only used when `use_implicit_solver` is True.
     linesearch_tau : float, optional
@@ -920,94 +1188,44 @@ class FEMOptions(Options):
         Rayleigh Damping factor for the implicit solver. Defaults to 0.5. Only used when `use_implicit_solver` is True.
     damping_beta : float, optional
         Rayleigh Damping factor for the implicit solver. Defaults to 5e-4. Only used when `use_implicit_solver` is True.
+    max_vertex_constraints : int, optional
+        Maximum number of constrained vertices per environment (see `FEMEntity.set_vertex_constraints`), on top of the
+        vertices that the vertex options of the entities fix. Constraining one past it raises. A larger value lets more
+        vertices be pinned, at the cost of 56 bytes of memory per slot and per environment in single precision, 100 in
+        double precision. Defaults to 64.
     enable_rigid_mode_deflation : bool, optional
-        Whether the implicit solver augments the per-vertex 3x3 block-Jacobi
-        preconditioner with six rigid modes per volumetric FEM entity.
-        Defaults to False. Only used when `use_implicit_solver` is True.
+        Use an independent Galerkin correction for the six rest-position rigid modes of each volumetric entity
+        in implicit FEM PCG. Defaults to False.
     enable_material_coarse_preconditioner : bool, optional
-        Whether the implicit solver additionally augments the per-vertex
-        block-Jacobi preconditioner with six current-position motion modes per
-        material region. Material regions are grouped per entity by their
-        Lamé parameters. Defaults to False. Only used when
-        `use_implicit_solver` is True.
-    true_residual_probe_global_substep : int, optional
-        Diagnostic-only global physical substep at which the implicit PCG
-        solver records true residuals after 0, 50, 100, 250, and 500 updates.
-        Defaults to None. Enabling it requires one Newton iteration and exactly
-        500 PCG iterations.
-    enable_vertex_constraints : bool, optional
-        Whether to enable vertex constraints. Defaults to False.
+        Use independent Galerkin corrections for the six current-position rigid modes of each material region in
+        implicit FEM PCG. Each region contains the vertices incident to an entity's elements sharing Lamé
+        coefficients. Defaults to False.
+    enable_sap_free_motion_predictor : bool, optional
+        Run the implicit FEM free motion solve before SAP and use its result to initialize SAP's Newton iterations.
+        Defaults to False.
     enable_qualification_safety_extrema : bool, optional
-        Enable the B=1 implicit-FEM CPU extrema reduction used by an explicit
-        qualification scene. It synchronizes device state after each physical
-        substep and is therefore disabled by default.
-    enable_development_implicit_fem_positive_j_feasible_step : bool, optional
-        Enable the development-only common-alpha positive-J feasible PCG
-        position update used by the Clawhauser contact-collapse diagnostic.
-        Defaults to False and is not part of the ordinary implicit FEM path.
-    enable_development_implicit_fem_positive_j_alpha_one_only : bool, optional
-        Retain the development implicit-FEM update site but commit the full
-        alpha=1 PCG position update without endpoint backtracking. Defaults to
+        Include completed-substep distortion and elastic energy in solver health for single-environment volumetric
+        linear-corotated scenes. This reads geometry and performs a CPU reduction every physical substep. Defaults to
         False.
-    enable_development_direct_replay_min_j_query : bool, optional
-        Enable the narrow one-scalar committed relative-J readback used only
-        by development direct replay. Defaults to False.
+    vis : gs.options.FEMVisOptions, optional
+        The markers the solver draws (see ``gs.options.FEMVisOptions``).
     """
 
-    dt: PositiveFloat | None = None
-    gravity: Vec3FType | None = None
     damping: NonNegativeFloat = 0.0
-    floor_height: float | None = None
-    enable_floor: StrictBool = True
     use_implicit_solver: StrictBool = False
     linear_solver: Literal["pcg", "sparse_direct"] = "pcg"
     n_newton_iterations: PositiveInt = 1
     n_pcg_iterations: PositiveInt = 500
     n_linesearch_iterations: NonNegativeInt = 0
     newton_dx_threshold: PositiveFloat = 1e-6
-    pcg_threshold: PositiveFloat = 1e-6
-    pcg_rtol: NonNegativeFloat = 0.0
+    pcg_threshold: PositiveFloat | None = None
     linesearch_c: PositiveFloat = 1e-4
     linesearch_tau: PositiveFloat = 0.5
     damping_alpha: NonNegativeFloat = 0.5
     damping_beta: NonNegativeFloat = 5e-4
+    max_vertex_constraints: NonNegativeInt = 64
     enable_rigid_mode_deflation: StrictBool = False
     enable_material_coarse_preconditioner: StrictBool = False
-    true_residual_probe_global_substep: NonNegativeInt | None = None
-    enable_vertex_constraints: StrictBool = False
+    enable_sap_free_motion_predictor: StrictBool = False
     enable_qualification_safety_extrema: StrictBool = False
-    enable_development_implicit_fem_positive_j_feasible_step: StrictBool = False
-    enable_development_implicit_fem_positive_j_alpha_one_only: StrictBool = False
-    enable_development_direct_replay_min_j_query: StrictBool = False
-
-    def model_post_init(self, context: Any) -> None:
-        if self.true_residual_probe_global_substep is not None and (
-            not self.use_implicit_solver or self.n_newton_iterations != 1 or self.n_pcg_iterations != 500
-        ):
-            gs.raise_exception(
-                "`true_residual_probe_global_substep` requires implicit FEM with one Newton iteration and PCG500."
-            )
-
-
-class SFOptions(Options):
-    """
-    Options configuring the SFSolver.
-
-    Parameters
-    ----------
-    dt : float, optional
-        Time duration for each simulation step in seconds. If none, it will inherit from `SimOptions`. Defaults to None.
-    """
-
-    dt: PositiveFloat | None = None
-    res: PositiveInt = 128
-    solver_iters: PositiveInt = 500
-    decay: PositiveFloat = 0.99
-
-    T_low: float = 1.0
-    T_high: float = 0.0
-
-    inlet_pos: Vec3FType = (0.6, 0.0, 0.1)
-    inlet_vel: Vec3FType = (0.0, 0.0, 1.0)
-    inlet_quat: UnitVec4FType = (1.0, 0.0, 0.0, 0.0)
-    inlet_s: PositiveFloat = 400.0
+    vis: FEMVisOptions = Field(default_factory=FEMVisOptions)

@@ -107,14 +107,14 @@ class RigidFEMContactOwnershipReceipt:
     whitelist_receipt: RigidFEMWhitelistReceipt
     rigid_fem_contact_enabled: bool
     floor_tet_contact_enabled: bool
-    floor_height_m: float
+    floor_height_m: float | None
 
     def __post_init__(self) -> None:
         if not isinstance(self.whitelist_receipt, RigidFEMWhitelistReceipt):
             raise TypeError("whitelist_receipt must be a RigidFEMWhitelistReceipt")
         if type(self.rigid_fem_contact_enabled) is not bool or type(self.floor_tet_contact_enabled) is not bool:
             raise TypeError("contact ownership flags must be bool")
-        if not np.isfinite(self.floor_height_m):
+        if self.floor_height_m is not None and not np.isfinite(self.floor_height_m):
             raise ValueError("floor_height_m must be finite")
         if not self.rigid_fem_contact_enabled and self.whitelist_receipt.enabled_face_count:
             raise ValueError("disabled rigid--FEM contact cannot expose enabled faces")

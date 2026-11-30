@@ -104,6 +104,8 @@ class CudssSpdFactor:
         if values.shape != self._values.shape or values.dtype != self._cp.float64:
             raise ValueError("cuDSS lower values have the wrong shape or dtype")
         start = time.perf_counter()
+        self._stream = self._cp.cuda.get_current_stream()
+        self._cudss.set_stream(self._handle, self._stream.ptr)
         self._values[...] = values
         self._execute(self._cudss.Phase.FACTORIZATION, 0, 0)
         self._stream.synchronize()
@@ -250,7 +252,40 @@ class CudssSpdMatrix:
 
 
 class CudssDeviceSpdFactor(CudssSpdFactor):
-    """One-shot cuDSS factor constructed directly from a CUDA lower CSR matrix."""
+    """cuDSS factor built directly from a CUDA lower CSR matrix."""
+
+    @classmethod
+    def from_torch(cls, lower):
+        """Factor a CUDA Torch lower-triangular CSR, promoting values to FP64."""
+        import cupy as cp
+        import cupyx.scipy.sparse as cpxs
+        import torch
+
+        device = lower.device.index
+        stream = torch.cuda.current_stream(device)
+        with cp.cuda.Device(device), cp.cuda.ExternalStream(stream.cuda_stream, device_id=device):
+            values = cp.from_dlpack(lower.values().to(dtype=torch.float64))
+            columns = cp.from_dlpack(lower.col_indices().to(dtype=torch.int32))
+            row_ptr = cp.from_dlpack(lower.crow_indices().to(dtype=torch.int32))
+            return cls(cpxs.csr_matrix((values, columns, row_ptr), shape=tuple(lower.shape)))
+
+    def refactor_torch_if_pattern_matches(self, lower, *, check_pattern=True):
+        """Refactor a CUDA Torch lower CSR and reuse matching symbolic analysis."""
+        import torch
+
+        if tuple(lower.shape) != self._shape:
+            return False
+        cp = self._cp
+        device = lower.device.index
+        stream = torch.cuda.current_stream(device)
+        with cp.cuda.Device(device), cp.cuda.ExternalStream(stream.cuda_stream, device_id=device):
+            if check_pattern:
+                columns = cp.from_dlpack(lower.col_indices())
+                row_ptr = cp.from_dlpack(lower.crow_indices())
+                if not (cp.array_equal(columns, self._col_ind) and cp.array_equal(row_ptr, self._row_ptr)):
+                    return False
+            self.refactor_lower_values(lower.values().to(dtype=torch.float64))
+        return True
 
     def __init__(self, lower):
         import cupy as cp

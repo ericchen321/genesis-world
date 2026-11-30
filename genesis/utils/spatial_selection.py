@@ -123,8 +123,8 @@ def select_vertices_in_aabb(
 
 
 def fem_entity_positions(entity, *, env_idx: int = 0, use_current: bool = True) -> np.ndarray:
-    if use_current and getattr(entity, "active", False):
-        positions = tensor_to_array(entity.get_state().pos)
+    if use_current and entity._is_built:
+        positions = tensor_to_array(entity.get_verts_pos())
     else:
         positions = tensor_to_array(entity.init_positions)
 

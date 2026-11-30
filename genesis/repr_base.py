@@ -1,8 +1,38 @@
 import inspect
+from typing import Any
+
+import numpy as np
+import torch
 
 import genesis as gs
-import genesis.utils.repr as ru
 from genesis.styles import colors, formats, styless
+
+
+def get_public_name(cls: type) -> str:
+    """Return the path of a class under ``gs``, such as 'entities.Rigid', unique among the classes of Genesis.
+
+    The path is the shortest alias of the class that ``gs`` exposes, so it follows the public API rather than the module
+    defining the class. A class that ``gs`` does not expose keeps the path of its module, without the 'genesis' prefix.
+    """
+    class_name = cls.__qualname__
+    if getattr(gs, class_name, None) is cls:
+        return class_name
+    _module, *submodule = cls.__module__.split(".")
+    # Greedily strip redundant submodule segments (front first, then back)
+    for strip_end in (False, True):
+        while submodule:
+            shorter = submodule[:-1] if strip_end else submodule[1:]
+            obj = gs
+            try:
+                for seg in shorter:
+                    obj = getattr(obj, seg)
+                if getattr(obj, class_name, None) is cls:
+                    submodule = shorter
+                    continue
+            except AttributeError:
+                pass
+            break
+    return ".".join((*submodule, class_name))
 
 
 class RBC:
@@ -14,24 +44,7 @@ class RBC:
     """
 
     def __repr_name__(self):
-        cls = type(self)
-        class_name = cls.__qualname__
-        _module, *submodule = cls.__module__.split(".")
-        # Greedily strip redundant submodule segments (front first, then back)
-        for strip_end in (False, True):
-            while submodule:
-                shorter = submodule[:-1] if strip_end else submodule[1:]
-                obj = gs
-                try:
-                    for seg in shorter:
-                        obj = getattr(obj, seg)
-                    if getattr(obj, class_name, None) is cls:
-                        submodule = shorter
-                        continue
-                except AttributeError:
-                    pass
-                break
-        return f"<gs.{'.'.join((*submodule, class_name))}>"
+        return f"<gs.{get_public_name(type(self))}>"
 
     def _repr_briefer(self):
         return self.__repr_name__()
@@ -67,7 +80,7 @@ class RBC:
 
             # content example: <gs.List>(len=0, [])
             try:
-                content = ru.brief(getattr(self, attr))
+                content = brief(getattr(self, attr))
             except Exception:
                 continue
             idx = content.find(">")
@@ -106,3 +119,22 @@ class RBC:
 
     def __format__(self, format_spec):
         return self.__repr_name__()
+
+
+def brief(x: Any) -> str:
+    """Describe a value briefly, for the repr of genesis objects."""
+    if isinstance(x, RBC):
+        return x._repr_brief()
+    # The type renders as "<class 'module.name'>", or "<enum 'name'>" for an enumeration
+    repr_name = f"<{str(x if isinstance(x, type) else type(x)).split(' ', 1)[1][1:-2]}>"
+    if isinstance(x, (int, float, dict, bool, list, tuple, np.integer, np.floating)):
+        return f"{repr_name}: {x}"
+    if isinstance(x, str):
+        return f"{repr_name}: '{x}'"
+    if isinstance(x, (np.ndarray, torch.Tensor)):
+        if np.prod(x.shape) <= 20:
+            return f"{repr_name}: {x!r}"
+        return f"{repr_name}, shape: {x.shape}"
+    if x is None:
+        return "None"
+    return repr_name

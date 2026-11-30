@@ -1,816 +1,995 @@
+"""Linear bounding volume hierarchies (LBVH) over sets of axis-aligned boxes: build and box queries.
+
+A set holds one tree per batch over the same number of leaves. The caller writes the box of each leaf into the state,
+builds the set, and traverses the trees it gets back (see BVHTreeState). The build follows
+Karras (2012, "Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees").
+
+A leaf carries two indices: i_a names it by its box, in the order the caller wrote them, and i_leaf by its slot in the
+sorted order the tree is laid out in, the one leaves_idx maps back to i_a.
+"""
+
+import math
+from enum import IntEnum
+from typing import NamedTuple
+
 import numpy as np
+
 import quadrants as qd
+from quadrants.algorithms import sort as radix_sort
+from quadrants.algorithms import sort_scratch_slots
 
 import genesis as gs
-import genesis.utils.array_class as array_class
 import genesis.utils.geom as gu
-from genesis.repr_base import RBC
-
-# A constant stack size should be sufficient for BVH traversal.
-# https://madmann91.github.io/2021/01/06/bvhs-part-2.html
-# https://forums.developer.nvidia.com/t/thinking-parallel-part-ii-tree-traversal-on-the-gpu/148342
-STACK_SIZE = 64
+from genesis.utils.cache import OwnedCache
+from genesis.utils.data import Config, Data, DataKind, Size, field
+from genesis.utils.misc import get_gpu_core_count, qd_to_numpy
 
 
-@qd.data_oriented
-class AABB(RBC):
+class BVH_SORT_KIND(IntEnum):
+    """The sort ordering the leaf keys of a set of BVH trees."""
+
+    # The device-wide radix sort of quadrants over every key of the set (GPU, large trees)
+    DEVICE_RADIX = 0
+    # The rank of each leaf among the keys of its tree (small trees)
+    RANK = 1
+    # A radix sort per tree, its chunks in parallel (CPU, large trees)
+    PER_TREE_RADIX = 2
+
+
+class BVH_FIT_KIND(IntEnum):
+    """The bottom-up fit of the node boxes of a set of BVH trees."""
+
+    # One thread per leaf walking to the root, the arrival counters sequentially consistent (CPU)
+    LEAF_WALK = 0
+    # The leaf walk with a device fence on each side of the relaxed arrival atomic (GPU)
+    FENCED_LEAF_WALK = 1
+    # One block per tree sweeping the nodes level by level, every barrier uniform (Metal, see quadrants#925)
+    BLOCK_SWEEP = 2
+
+
+class BVHConfig(Config):
+    """The compile-time shape of a set of linear bounding volume hierarchies (LBVH).
+
+    A leaf key packs the tree, the morton code and the leaf index in that order, so one flat sort orders every tree.
     """
-    AABB (Axis-Aligned Bounding Box) class for managing collections of bounding boxes in batches.
 
-    This class defines an axis-aligned bounding box (AABB) structure and provides a Quadrants dataclass
-    for efficient computation and intersection testing on the GPU. Each AABB is represented by its
-    minimum and maximum 3D coordinates. The class supports batch processing of multiple AABBs.
+    # The bits of a morton code, three interleaved coordinates of the same width
+    morton_bits: int
+    # The bits a sort must order, a multiple of 16 up to 64
+    end_bit: int
+    # Scan depth of the device-wide radix sort (see quadrants.algorithms.sort), 1 to 8
+    log256_max_n: int
+    # BVH_SORT_KIND
+    sort_kind: int
+    # BVH_FIT_KIND
+    fit_kind: int
+    # SORT_MAX_CHUNKS capped by the CPU threads of quadrants
+    sort_max_chunks: int
 
-    Attributes:
-        n_batches (int): Number of batches of AABBs.
-        n_aabbs (int): Number of AABBs per batch.
-        qd_aabb (quadrants.dataclass): Quadrants dataclass representing an individual AABB with min and max vectors.
-        aabbs (quadrants.field): Quadrants field storing all AABBs in the specified batches.
 
-    Args:
-        n_batches (int): Number of batches to allocate.
-        n_aabbs (int): Number of AABBs per batch.
+# Sizes of a set of linear bounding volume hierarchies (LBVH): its trees, the leaves of each tree, the slots of its
+# device-wide radix sort, the rows of chunk histograms of its host radix sort and the lanes of its extent reduction.
+BVH_TREES = Size("bvh_trees")
+BVH_LEAVES = Size("bvh_leaves")
+# The nodes of each tree, 2 * n_leaves - 1 for a set and the sum of those of its trees for packed trees
+BVH_NODES = Size("bvh_nodes")
+# The trees packed in one row (see BVHPackedTrees), and the instances of packed trees (see PackedInstances)
+BVH_PACKED_TREES = Size("bvh_packed_trees")
+BVH_INSTANCES = Size("bvh_instances")
+SORT_SLOTS = Size("sort_slots")
+SORT_CHUNKS = Size("sort_chunks")
+EXTENT_LANES = Size("extent_lanes")
+# The (tree, leaf, query) triplets a box query of a BVH holds
+QUERY_RESULTS = Size("query_results")
+# The scratch of each sort and fit (see BVH_SORT_KIND and BVH_FIT_KIND)
+DEVICE_RADIX_SORT = "device_radix_sort"
+PER_TREE_RADIX_SORT = "per_tree_radix_sort"
+BLOCK_SWEEP_FIT = "block_sweep_fit"
 
-    Example:
-        aabb_manager = AABB(n_batches=4, n_aabbs=128)
+
+class BVHTreeState(Data, kind=DataKind.SCRATCH, shape=(BVH_TREES, BVH_NODES)):
+    """What a traversal reads of a set of linear bounding volume hierarchies (LBVH).
+
+    A tree of row i_t spans the nodes from its root, its internal nodes first and then its leaves, the leaf node i_n
+    holding the leaf leaves_idx[i_t, i_n - leaf_offset]. A tree of a set roots at node 0 with a leaf offset of
+    n_leaves - 1, and a packed tree at its own root and offset (see BVHPackedTrees). A leaf node holds -1 in nodes_left.
     """
 
-    def __init__(self, n_batches, n_aabbs):
-        self.n_batches = n_batches
-        self.n_aabbs = n_aabbs
+    nodes_left: qd.Tensor = field(int)
+    nodes_right: qd.Tensor = field(int)
+    nodes_min: qd.Tensor = field((float, 3))
+    nodes_max: qd.Tensor = field((float, 3))
+    leaves_idx: qd.Tensor = field(int, shape=(BVH_TREES, BVH_LEAVES))
 
-        @qd.dataclass
-        class qd_aabb:
-            min: gs.qd_vec3
-            max: gs.qd_vec3
 
-            @qd.func
-            def intersects(self, other) -> bool:
-                """
-                Check if this AABB intersects with another AABB.
-                """
-                return (
-                    self.min[0] <= other.max[0]
-                    and self.max[0] >= other.min[0]
-                    and self.min[1] <= other.max[1]
-                    and self.max[1] >= other.min[1]
-                    and self.min[2] <= other.max[2]
-                    and self.max[2] >= other.min[2]
-                )
+class BVHLeaves(Data, kind=DataKind.SCRATCH, shape=(BVH_TREES, BVH_LEAVES)):
+    """The boxes of the leaves of a set of linear bounding volume hierarchies (LBVH), written before a build."""
 
-        self.qd_aabb = qd_aabb
+    aabbs_min: qd.Tensor = field((float, 3))
+    aabbs_max: qd.Tensor = field((float, 3))
 
-        self.aabbs = qd_aabb.field(
-            shape=(n_batches, n_aabbs),
-            needs_grad=False,
-            layout=qd.Layout.SOA,
+
+class BVHState(Data, kind=DataKind.SCRATCH):
+    """The linear bounding volume hierarchies (LBVH) of a set of trees, built by func_build_bvh."""
+
+    tree: BVHTreeState
+    leaves: BVHLeaves
+    leaves_keys: qd.Tensor = field(qd.u64, shape=(BVH_TREES * BVH_LEAVES,))
+    keys_scratch: qd.Tensor = field(qd.u64, shape=(BVH_TREES * BVH_LEAVES,))
+    sort_scratch: qd.Tensor = field(qd.u32, shape=(SORT_SLOTS,), labels=DEVICE_RADIX_SORT)
+    sort_hist: qd.Tensor = field(int, shape=(SORT_CHUNKS, 256), labels=PER_TREE_RADIX_SORT)
+    n_keys: qd.Tensor = field(int, shape=())
+    nodes_parent: qd.Tensor = field(int, shape=(BVH_TREES, BVH_NODES))
+    nodes_fitted: qd.Tensor = field(int, shape=(BVH_TREES, BVH_LEAVES - 1))
+    fit_frontier: qd.Tensor = field(int, shape=(BVH_TREES, 2, BVH_LEAVES - 1), labels=BLOCK_SWEEP_FIT)
+    lanes_min: qd.Tensor = field((float, 3), shape=(BVH_TREES, EXTENT_LANES))
+    lanes_max: qd.Tensor = field((float, 3), shape=(BVH_TREES, EXTENT_LANES))
+    trees_min: qd.Tensor = field((float, 3), shape=(BVH_TREES,))
+    trees_max: qd.Tensor = field((float, 3), shape=(BVH_TREES,))
+
+
+class BVHQueryResults(Data, kind=DataKind.SCRATCH):
+    """The (tree, leaf, query) triplets a box query of a BVH collects, their count, and the count of each tree.
+
+    Each tree holds an equal share of the triplets, and its count grows above that share on overflow (see BoxQuery).
+    """
+
+    triplets: qd.Tensor = field((int, 3), shape=(QUERY_RESULTS,))
+    count: qd.Tensor = field(int, shape=(1,))
+    trees_count: qd.Tensor = field(int, shape=(BVH_TREES,))
+
+
+class BVHPackedTrees(Data, kind=DataKind.CONSTANT):
+    """Trees over different numbers of leaves, built once and packed in the single row of a tree set."""
+
+    tree: BVHTreeState
+    # Root node of each tree
+    trees_root: qd.Tensor = field(int, shape=(BVH_PACKED_TREES,))
+    # Offset from a leaf node of each tree to its slot in leaves_idx
+    trees_leaf_offset: qd.Tensor = field(int, shape=(BVH_PACKED_TREES,))
+
+
+# A subclass rather than a member: a struct is frozen once built, so it cannot take trees built apart at their exact
+# size (see build_packed_bvh).
+class PackedInstances(BVHPackedTrees):
+    """Packed trees and their instances, each tied to the tree of its elements, -1 for none, the instances of one mesh
+    sharing it."""
+
+    instances_tree_idx: qd.Tensor = field(int, shape=(BVH_INSTANCES,))
+    # Offset from a leaf of the tree of each instance to the element of the instance
+    instances_leaf_base: qd.Tensor = field(int, shape=(BVH_INSTANCES,))
+
+
+# Bits of a morton code: three interleaved 10-bit coordinates.
+MORTON_BITS = 30
+# The rank sort, quadratic per tree, beats the radix sort up to a leaf count. On the CPU the trees sort serially, so
+# the bound holds at every tree count. On the GPU the passes of every tree run together and the crossover sits near
+# one leaf per core for one tree, shrinking with the cube root of the tree count: n_trees * n_leaves**3 stays under
+# the cube of this fraction of the core count, set under the crossover of every device measured.
+RANK_SORT_MAX_LEAVES_CPU = 256
+RANK_SORT_LEAVES_PER_CORE = 0.75
+# Lanes reducing the extent of one tree, each over a strided slice of its leaves, folded by one thread per tree.
+TREE_EXTENT_LANES = 64
+# Most chunks of the leaves of one tree the host radix sort counts and scatters in parallel (see func_build_bvh). The
+# chunks bring parallelism to a build of few trees, a build of many trees being parallel over its trees already, and
+# every chunk costs a histogram of 256 bins per pass.
+SORT_MAX_CHUNKS = 64
+
+
+class BVHData(NamedTuple):
+    """A set of linear bounding volume hierarchies (LBVH): its state and the static config of its kernels."""
+
+    state: BVHState
+    config: BVHConfig
+
+
+def is_rank_sort(n_trees_built: int, n_leaves: int) -> bool:
+    """Return whether a build of BVH trees sorts its keys by rank.
+
+    The build covers n_trees_built trees over n_leaves leaves each (see RANK_SORT_LEAVES_PER_CORE for the bound).
+    """
+    if gs.backend == gs.cpu:
+        return n_leaves <= RANK_SORT_MAX_LEAVES_CPU
+    max_leaves = RANK_SORT_LEAVES_PER_CORE * get_gpu_core_count()
+    return n_trees_built * n_leaves**3 <= max_leaves**3
+
+
+def get_bvh_config(n_trees: int, n_leaves: int, n_trees_built: int | None = None) -> BVHConfig:
+    """Return the static config of a build of the first trees of a set of BVH trees.
+
+    The set holds n_trees trees over n_leaves leaves each, and the build covers its first n_trees_built trees. If None,
+    n_trees_built resolves to n_trees. Defaults to None. The bits of the keys and the scan depth of the radix sort cover
+    the whole set, while the sort kind follows the trees built, so the builds of one set differ by their sort alone.
+    """
+    if n_trees_built is None:
+        n_trees_built = n_trees
+    n_keys = n_trees * n_leaves
+    leaf_bits = max(1, (n_leaves - 1).bit_length())
+    tree_bits = (n_trees - 1).bit_length()
+    key_bits = tree_bits + MORTON_BITS + leaf_bits
+    # The key of a leaf packs the tree, the morton code and the leaf in 64 bits
+    if key_bits > 64:
+        gs.raise_exception(f"A BVH set of {n_trees} trees over {n_leaves} leaves needs {key_bits} key bits, above 64.")
+    # The radix sort orders a positive even multiple of 8 bits
+    end_bit = min(64, 16 * math.ceil(key_bits / 16))
+    log256_max_n = 1
+    while 256**log256_max_n < n_keys:
+        log256_max_n += 1
+    # Outside performance mode the radix sort serves every set, with the widest keys and a scan depth reaching any key
+    # count a device holds. The rank sort is still chosen per build, its single pass being much faster on small trees.
+    if gs.use_ndarray:
+        end_bit = 64
+        log256_max_n = max(log256_max_n, 4)
+    if is_rank_sort(n_trees_built, n_leaves):
+        sort_kind = BVH_SORT_KIND.RANK
+    elif gs.backend == gs.cpu:
+        sort_kind = BVH_SORT_KIND.PER_TREE_RADIX
+    else:
+        sort_kind = BVH_SORT_KIND.DEVICE_RADIX
+    # FIXME: quadrants#925 - Metal lowers a fence to a control barrier, so the leaf walk, whose fences sit in divergent
+    # flow, reads stale boxes there. One block per tree sweeps the nodes level by level instead, every barrier uniform.
+    if gs.backend == gs.cpu:
+        fit_kind = BVH_FIT_KIND.LEAF_WALK
+    elif gs.backend == gs.metal:
+        fit_kind = BVH_FIT_KIND.BLOCK_SWEEP
+    else:
+        fit_kind = BVH_FIT_KIND.FENCED_LEAF_WALK
+    return BVHConfig(
+        morton_bits=MORTON_BITS,
+        end_bit=end_bit,
+        log256_max_n=log256_max_n,
+        sort_kind=sort_kind,
+        fit_kind=fit_kind,
+        sort_max_chunks=min(SORT_MAX_CHUNKS, qd.cfg.cpu_max_num_threads),
+    )
+
+
+def get_bvh_data(n_trees: int, n_leaves: int, is_active: bool = True) -> BVHData:
+    """Return a set of trees, one per batch, over the same number of leaves each, and the config building all of them.
+
+    A set switched off holds placeholders alone (see 'unused' in Data), for the tree a kernel argument carries but a
+    static configuration skips. The state serves a build of any number of its first trees, each build taking the config
+    that get_bvh_config returns for the number of trees it covers.
+    """
+    if is_active and n_leaves < 1:
+        gs.raise_exception(f"A BVH set needs at least one leaf per tree, got {n_leaves}.")
+    bvh_config = get_bvh_config(n_trees, n_leaves)
+
+    # The state: the scratch of the device-wide radix sort is sized by quadrants, the histograms of the host radix sort
+    # hold the chunks of every tree built (see func_build_bvh), and the lanes of the extent are fixed.
+    n_sort_scratch = 0
+    if bvh_config.sort_kind == BVH_SORT_KIND.DEVICE_RADIX:
+        n_sort_scratch = sort_scratch_slots(n_trees * n_leaves, bvh_config.log256_max_n)
+    bvh_state = BVHState(
+        sizes=dict(
+            bvh_trees=n_trees,
+            bvh_leaves=n_leaves,
+            bvh_nodes=2 * n_leaves - 1,
+            sort_slots=n_sort_scratch,
+            sort_chunks=n_trees * max(1, bvh_config.sort_max_chunks // n_trees),
+            extent_lanes=TREE_EXTENT_LANES,
+        ),
+        # A set switched off leaves every array unused, else the scratch of the sort and the fit it runs alone
+        unused=dict(
+            device_radix_sort=bvh_config.sort_kind != BVH_SORT_KIND.DEVICE_RADIX,
+            per_tree_radix_sort=bvh_config.sort_kind != BVH_SORT_KIND.PER_TREE_RADIX,
+            block_sweep_fit=bvh_config.fit_kind != BVH_FIT_KIND.BLOCK_SWEEP,
         )
+        if is_active
+        else True,
+    )
+
+    return BVHData(bvh_state, bvh_config)
 
 
-@qd.data_oriented
-class LBVH(RBC):
+@qd.func
+def _func_expand_bits(v: qd.u32) -> qd.u32:
+    """Spread the low 10 bits of a value two bits apart."""
+    v = (v * qd.u32(0x00010001)) & qd.u32(0xFF0000FF)
+    v = (v | ((v & qd.u32(0x00FFFFFF)) << 8)) & qd.u32(0x0F00F00F)
+    v = (v * qd.u32(0x00000011)) & qd.u32(0xC30C30C3)
+    v = (v * qd.u32(0x00000005)) & qd.u32(0x49249249)
+    return v
+
+
+@qd.func
+def _func_delta(i_t: int, i_leaf: int, j_leaf: int, bvh_state: BVHState) -> int:
+    """Return the common prefix length of the keys of two sorted leaves, -1 when the second one is out of range."""
+    n_leaves = bvh_state.leaves.aabbs_min.shape[1]
+    delta = -1
+    if j_leaf >= 0 and j_leaf < n_leaves:
+        key_i = bvh_state.leaves_keys[i_t * n_leaves + i_leaf]
+        key_j = bvh_state.leaves_keys[i_t * n_leaves + j_leaf]
+        # The keys of one tree differ at least in their leaf bits, so the prefix is shorter than the key
+        delta = qd.math.clz(key_i ^ key_j)
+    return delta
+
+
+@qd.func
+def _func_fit_ancestors(i_t: int, i_leaf: int, bvh_state: BVHState, bvh_config: qd.template(), node_fit: qd.template()):
+    """Walk from a sorted leaf to the root, fitting each node whose two children are fitted.
+
+    The leaves of a tree walk at once. The second child to arrive at a node fits it and goes on, the first one stops,
+    so every node is fitted once after both children.
     """
-    Linear BVH is a simple BVH that is used to accelerate collision detection. It supports parallel building and
-    querying of the BVH tree. Only supports axis-aligned bounding boxes (AABBs).
+    n_leaves = bvh_state.leaves.aabbs_min.shape[1]
+    i_n = n_leaves - 1 + i_leaf
+    i_a = bvh_state.tree.leaves_idx[i_t, i_leaf]
+    bvh_state.tree.nodes_min[i_t, i_n] = bvh_state.leaves.aabbs_min[i_t, i_a]
+    bvh_state.tree.nodes_max[i_t, i_n] = bvh_state.leaves.aabbs_max[i_t, i_a]
+    if qd.static(bool(node_fit)):
+        node_fit.fit_leaf(i_t, i_n, i_a)
+    for _ in range(n_leaves):
+        i_parent = bvh_state.nodes_parent[i_t, i_n]
+        if i_parent < 0:
+            break
+        # The box of this node must be visible to the sibling's thread before the arrival it may win: a device fence
+        # on each side of the relaxed atomic of the GPU, the sequentially consistent atomic alone on the CPU
+        if qd.static(bvh_config.fit_kind == BVH_FIT_KIND.FENCED_LEAF_WALK):
+            qd.simt.grid.mem_fence()
+        n_arrived = qd.atomic_add(bvh_state.nodes_fitted[i_t, i_parent], 1)
+        if qd.static(bvh_config.fit_kind == BVH_FIT_KIND.FENCED_LEAF_WALK):
+            qd.simt.grid.mem_fence()
+        if n_arrived == 0:
+            break
+        i_left = bvh_state.tree.nodes_left[i_t, i_parent]
+        i_right = bvh_state.tree.nodes_right[i_t, i_parent]
+        bvh_state.tree.nodes_min[i_t, i_parent] = qd.min(
+            bvh_state.tree.nodes_min[i_t, i_left], bvh_state.tree.nodes_min[i_t, i_right]
+        )
+        bvh_state.tree.nodes_max[i_t, i_parent] = qd.max(
+            bvh_state.tree.nodes_max[i_t, i_left], bvh_state.tree.nodes_max[i_t, i_right]
+        )
+        if qd.static(bool(node_fit)):
+            node_fit.fit_node(i_t, i_parent, i_left, i_right)
+        i_n = i_parent
+
+
+@qd.func
+def _func_push_fit_parent(i_t: int, i_n: int, i_next: int, is_active: bool, sh_frontier_count, bvh_state: BVHState):
+    """Count the arrival of a node at its parent, and push the parent into the next frontier on the second arrival.
+
+    An inactive lane takes part with a zero increment, so that every lane of the block runs the same atomics.
+    """
+    # FIXME: quadrants#925 - an atomic carries a memory barrier that Metal lowers to a control barrier, so the atomics
+    # stay in uniform control flow: an inactive lane adds 0 to a valid slot instead of skipping the call.
+    i_parent = -1
+    if is_active:
+        i_parent = bvh_state.nodes_parent[i_t, i_n]
+    n_arrival = qd.i32(i_parent >= 0)
+    n_arrived = qd.atomic_add(bvh_state.nodes_fitted[i_t, qd.max(i_parent, 0)], n_arrival)
+    n_push = qd.i32(n_arrival == 1 and n_arrived == 1)
+    i_slot = qd.atomic_add(sh_frontier_count[i_next], n_push)
+    if n_push == 1:
+        bvh_state.fit_frontier[i_t, i_next, i_slot] = i_parent
+
+
+@qd.func
+def _func_fit_tree_block(i_t: int, i_lane: int, bvh_state: BVHState, block_dim: int, node_fit: qd.template()):
+    """Fit the node boxes of a tree by one block of threads, sweeping a frontier of ready nodes up the tree.
+
+    A round fits the nodes both children of which were fitted by earlier rounds and pushes their parents, on their
+    second child, into the frontier of the next round. The block synchronizes between rounds, so every box a round
+    reads was written before a barrier and the sweep depends on no memory ordering across threads.
+    """
+    # The block barrier of the SPIR-V backends orders shared memory alone, so a device-scope fence precedes each one
+    # to publish the boxes, the arrival counters and the frontier, which live in device memory
+    n_leaves = bvh_state.leaves.aabbs_min.shape[1]
+    sh_frontier_count = qd.simt.block.SharedArray((2,), gs.qd_int)
+    if i_lane == 0:
+        sh_frontier_count[0] = 0
+        sh_frontier_count[1] = 0
+    qd.simt.block.sync()
+    for i_chunk in range((n_leaves + block_dim - 1) // block_dim):
+        i_leaf = i_chunk * block_dim + i_lane
+        is_active = i_leaf < n_leaves
+        i_n = n_leaves - 1 + i_leaf
+        if is_active:
+            i_a = bvh_state.tree.leaves_idx[i_t, i_leaf]
+            bvh_state.tree.nodes_min[i_t, i_n] = bvh_state.leaves.aabbs_min[i_t, i_a]
+            bvh_state.tree.nodes_max[i_t, i_n] = bvh_state.leaves.aabbs_max[i_t, i_a]
+            if qd.static(bool(node_fit)):
+                node_fit.fit_leaf(i_t, i_n, i_a)
+        _func_push_fit_parent(i_t, i_n, 0, is_active, sh_frontier_count, bvh_state)
+    qd.simt.grid.mem_fence()
+    qd.simt.block.sync()
+    for i_round in range(n_leaves):
+        i_cur = i_round % 2
+        n_frontier = sh_frontier_count[i_cur]
+        if n_frontier == 0:
+            break
+        for i_chunk in range((n_frontier + block_dim - 1) // block_dim):
+            i_slot = i_chunk * block_dim + i_lane
+            is_active = i_slot < n_frontier
+            i_n = bvh_state.fit_frontier[i_t, i_cur, qd.min(i_slot, n_frontier - 1)]
+            if is_active:
+                i_left = bvh_state.tree.nodes_left[i_t, i_n]
+                i_right = bvh_state.tree.nodes_right[i_t, i_n]
+                bvh_state.tree.nodes_min[i_t, i_n] = qd.min(
+                    bvh_state.tree.nodes_min[i_t, i_left], bvh_state.tree.nodes_min[i_t, i_right]
+                )
+                bvh_state.tree.nodes_max[i_t, i_n] = qd.max(
+                    bvh_state.tree.nodes_max[i_t, i_left], bvh_state.tree.nodes_max[i_t, i_right]
+                )
+                if qd.static(bool(node_fit)):
+                    node_fit.fit_node(i_t, i_n, i_left, i_right)
+            _func_push_fit_parent(i_t, i_n, 1 - i_cur, is_active, sh_frontier_count, bvh_state)
+        qd.simt.grid.mem_fence()
+        qd.simt.block.sync()
+        # The list swept this round takes the pushes of the next one, so its count is cleared behind a barrier
+        if i_lane == 0:
+            sh_frontier_count[i_cur] = 0
+        qd.simt.block.sync()
+
+
+@qd.func
+def func_build_bvh(
+    n_trees: int, bvh_state: BVHState, bvh_config: qd.template(), eps: float, node_fit: qd.template() = None
+):
+    """Build the first trees of the set from the boxes of their leaves, at the top level of a kernel.
+
+    The passes run in order: the extent of each tree, the morton key of each leaf, the sort of the keys, the leaf index
+    of each sorted slot, the radix tree and the node boxes. The build covers n_trees trees, under the config
+    get_bvh_config returns for that number of trees built.
+
+    The closure `node_fit`, if any, fits data of its own per node along the node boxes, which a visitor reads to prune
+    the nodes (see func_bvh_traverse): `fit_leaf(i_t, i_n, i_a)` at the leaf node i_n of leaf i_a, and
+    `fit_node(i_t, i_n, i_left, i_right)` at the internal node i_n once both its children are fitted.
+    """
+    n_leaves = bvh_state.leaves.aabbs_min.shape[1]
+    # The device-wide radix sort reads its key count on the device
+    bvh_state.n_keys[()] = n_trees * n_leaves
+
+    # Extent of each tree over its leaf centers: each lane folds a strided slice of the leaves, then one thread per
+    # tree folds the lanes, so the reduction needs no floating-point atomic
+    n_extent_lanes = bvh_state.lanes_min.shape[1]
+    for i_t, i_lane in qd.ndrange(n_trees, n_extent_lanes):
+        lane_min = (bvh_state.leaves.aabbs_min[i_t, 0] + bvh_state.leaves.aabbs_max[i_t, 0]) * 0.5
+        lane_max = lane_min
+        for i_chunk in range((n_leaves + n_extent_lanes - 1) // n_extent_lanes):
+            i_a = i_chunk * n_extent_lanes + i_lane
+            if i_a < n_leaves:
+                center = (bvh_state.leaves.aabbs_min[i_t, i_a] + bvh_state.leaves.aabbs_max[i_t, i_a]) * 0.5
+                lane_min = qd.min(lane_min, center)
+                lane_max = qd.max(lane_max, center)
+        bvh_state.lanes_min[i_t, i_lane] = lane_min
+        bvh_state.lanes_max[i_t, i_lane] = lane_max
+    for i_t in range(n_trees):
+        tree_min = bvh_state.lanes_min[i_t, 0]
+        tree_max = bvh_state.lanes_max[i_t, 0]
+        for i_lane in range(1, n_extent_lanes):
+            tree_min = qd.min(tree_min, bvh_state.lanes_min[i_t, i_lane])
+            tree_max = qd.max(tree_max, bvh_state.lanes_max[i_t, i_lane])
+        bvh_state.trees_min[i_t] = tree_min
+        bvh_state.trees_max[i_t] = tree_max
+
+    # Key of each leaf: the tree, then the morton code of the leaf center in the extent of its tree scaled to the unit
+    # cube (a flat extent maps to 0), then the leaf index
+    for i_t, i_a in qd.ndrange(n_trees, n_leaves):
+        extent = bvh_state.trees_max[i_t] - bvh_state.trees_min[i_t]
+        tree_scale = qd.Vector.zero(gs.qd_float, 3)
+        for j in qd.static(range(3)):
+            if extent[j] > eps:
+                tree_scale[j] = 1.0 / extent[j]
+        center = (bvh_state.leaves.aabbs_min[i_t, i_a] + bvh_state.leaves.aabbs_max[i_t, i_a]) * 0.5
+        scaled = (center - bvh_state.trees_min[i_t]) * tree_scale
+        code_x = _func_expand_bits(qd.u32(qd.floor(scaled[0] * 1023.0)))
+        code_y = _func_expand_bits(qd.u32(qd.floor(scaled[1] * 1023.0)))
+        code_z = _func_expand_bits(qd.u32(qd.floor(scaled[2] * 1023.0)))
+        code = (code_x << 2) | (code_y << 1) | code_z
+        # The bits a leaf index takes, at least one
+        leaf_bits = qd.max(1, 32 - qd.math.clz(qd.u32(n_leaves - 1)))
+        key = (qd.u64(code) << leaf_bits) | qd.u64(i_a)
+        bvh_state.leaves_keys[i_t * n_leaves + i_a] = (
+            qd.u64(i_t) << (qd.static(bvh_config.morton_bits) + leaf_bits)
+        ) | key
+
+    # Sort of the keys, every key unique through its leaf bits so the order is total
+    if qd.static(bvh_config.sort_kind == BVH_SORT_KIND.DEVICE_RADIX):
+        radix_sort(
+            bvh_state.leaves_keys,
+            bvh_state.keys_scratch,
+            bvh_state.leaves_keys,
+            bvh_state.keys_scratch,
+            bvh_state.sort_scratch,
+            bvh_state.n_keys,
+            key_dtype=qd.u64,
+            has_values=False,
+            end_bit=qd.static(bvh_config.end_bit),
+            log256_max_n=qd.static(bvh_config.log256_max_n),
+        )
+    elif qd.static(bvh_config.sort_kind == BVH_SORT_KIND.RANK):
+        # Each leaf ranks itself among the keys of its tree
+        for i_t, i_a in qd.ndrange(n_trees, n_leaves):
+            key = bvh_state.leaves_keys[i_t * n_leaves + i_a]
+            rank = 0
+            for i_o in range(n_leaves):
+                if bvh_state.leaves_keys[i_t * n_leaves + i_o] < key:
+                    rank += 1
+            bvh_state.keys_scratch[i_t * n_leaves + rank] = key
+        for i_k in range(n_trees * n_leaves):
+            bvh_state.leaves_keys[i_k] = bvh_state.keys_scratch[i_k]
+    else:
+        # A least-significant-digit radix sort of eight bits per pass on the host backend, the leaves of each tree
+        # split over chunks: the chunks count their digits and scatter their keys in parallel, one thread per tree
+        # turning the counts into offsets in between. The passes ping-pong between the keys and the scratch and end
+        # in the keys. The passes unroll statically: a loop of the kernel is parallel at its top level alone, so a
+        # runtime loop over the passes would serialize the chunks. Row i_h of sort_hist holds the histogram of chunk i_c
+        # of tree i_t, and a build of fewer trees than the set splits the same rows into more chunks.
+        n_sort_chunks = qd.max(
+            1, qd.min(qd.static(bvh_config.sort_max_chunks), bvh_state.sort_hist.shape[0] // n_trees)
+        )
+        for i_pass in qd.static(range(qd.static(bvh_config.end_bit) // 8)):
+            shift = 8 * i_pass
+            for i_t, i_c in qd.ndrange(n_trees, n_sort_chunks):
+                i_h = i_t * n_sort_chunks + i_c
+                for i_d in range(256):
+                    bvh_state.sort_hist[i_h, i_d] = 0
+                for i_a in range(i_c * n_leaves // n_sort_chunks, (i_c + 1) * n_leaves // n_sort_chunks):
+                    key = qd.u64(0)
+                    if qd.static(i_pass % 2 == 0):
+                        key = bvh_state.leaves_keys[i_t * n_leaves + i_a]
+                    else:
+                        key = bvh_state.keys_scratch[i_t * n_leaves + i_a]
+                    digit = qd.i32((key >> shift) & qd.u64(0xFF))
+                    bvh_state.sort_hist[i_h, digit] = bvh_state.sort_hist[i_h, digit] + 1
+            for i_t in range(n_trees):
+                total = 0
+                for i_d in range(256):
+                    for i_c in range(n_sort_chunks):
+                        i_h = i_t * n_sort_chunks + i_c
+                        count = bvh_state.sort_hist[i_h, i_d]
+                        bvh_state.sort_hist[i_h, i_d] = total
+                        total += count
+            for i_t, i_c in qd.ndrange(n_trees, n_sort_chunks):
+                i_h = i_t * n_sort_chunks + i_c
+                for i_a in range(i_c * n_leaves // n_sort_chunks, (i_c + 1) * n_leaves // n_sort_chunks):
+                    key = qd.u64(0)
+                    if qd.static(i_pass % 2 == 0):
+                        key = bvh_state.leaves_keys[i_t * n_leaves + i_a]
+                    else:
+                        key = bvh_state.keys_scratch[i_t * n_leaves + i_a]
+                    digit = qd.i32((key >> shift) & qd.u64(0xFF))
+                    slot = bvh_state.sort_hist[i_h, digit]
+                    bvh_state.sort_hist[i_h, digit] = slot + 1
+                    if qd.static(i_pass % 2 == 0):
+                        bvh_state.keys_scratch[i_t * n_leaves + slot] = key
+                    else:
+                        bvh_state.leaves_keys[i_t * n_leaves + slot] = key
+
+    # Leaf of each sorted slot, the links of the leaf nodes and the root, and the arrival counters of the fit
+    for i_t, i_leaf in qd.ndrange(n_trees, n_leaves):
+        leaf_bits = qd.max(1, 32 - qd.math.clz(qd.u32(n_leaves - 1)))
+        leaf_mask = (qd.u64(1) << leaf_bits) - qd.u64(1)
+        bvh_state.tree.leaves_idx[i_t, i_leaf] = qd.i32(bvh_state.leaves_keys[i_t * n_leaves + i_leaf] & leaf_mask)
+        bvh_state.tree.nodes_left[i_t, n_leaves - 1 + i_leaf] = -1
+        bvh_state.tree.nodes_right[i_t, n_leaves - 1 + i_leaf] = -1
+    for i_t, i_n in qd.ndrange(n_trees, bvh_state.nodes_fitted.shape[1]):
+        bvh_state.nodes_fitted[i_t, i_n] = 0
+    for i_t in range(n_trees):
+        bvh_state.nodes_parent[i_t, 0] = -1
+
+    # Radix tree: internal node i covers the sorted leaves sharing the longest key prefix around split i (Karras 2012)
+    # Internal node i_n owns a range of sorted leaves that starts at leaf i_n and extends toward the longer prefix
+    for i_t, i_n in qd.ndrange(n_trees, n_leaves - 1):
+        delta_next = _func_delta(i_t, i_n, i_n + 1, bvh_state)
+        delta_prev = _func_delta(i_t, i_n, i_n - 1, bvh_state)
+        direction = 1 if delta_next > delta_prev else -1
+        delta_min = _func_delta(i_t, i_n, i_n - direction, bvh_state)
+        # The range of the node, by a doubling then a binary search over the leaves sharing more than delta_min,
+        # each bounded by the 64 bits of a key
+        length_max = 2
+        for _ in range(64):
+            if _func_delta(i_t, i_n, i_n + length_max * direction, bvh_state) <= delta_min:
+                break
+            length_max *= 2
+        length = 0
+        step = length_max // 2
+        for _ in range(64):
+            if step == 0:
+                break
+            if _func_delta(i_t, i_n, i_n + (length + step) * direction, bvh_state) > delta_min:
+                length += step
+            step //= 2
+        j_leaf = i_n + length * direction
+        # The split of the range, where the prefix shared by the whole node stops
+        delta_node = _func_delta(i_t, i_n, j_leaf, bvh_state)
+        split = 0
+        step = (length + 1) // 2
+        for _ in range(64):
+            if step == 0:
+                break
+            if _func_delta(i_t, i_n, i_n + (split + step) * direction, bvh_state) > delta_node:
+                split += step
+            step = (step + 1) // 2 if step > 1 else 0
+        gamma = i_n + split * direction + qd.min(direction, 0)
+        i_left = gamma + n_leaves - 1 if qd.min(i_n, j_leaf) == gamma else gamma
+        i_right = gamma + n_leaves if qd.max(i_n, j_leaf) == gamma + 1 else gamma + 1
+        bvh_state.tree.nodes_left[i_t, i_n] = i_left
+        bvh_state.tree.nodes_right[i_t, i_n] = i_right
+        bvh_state.nodes_parent[i_t, i_left] = i_n
+        bvh_state.nodes_parent[i_t, i_right] = i_n
+
+    # Node boxes, bottom-up from the leaves (see BVH_FIT_KIND for the regimes)
+    if qd.static(bvh_config.fit_kind == BVH_FIT_KIND.BLOCK_SWEEP):
+        FIT_BLOCK_DIM = qd.static(128)
+        qd.loop_config(block_dim=FIT_BLOCK_DIM)
+        for i_flat in range(n_trees * FIT_BLOCK_DIM):
+            _func_fit_tree_block(i_flat // FIT_BLOCK_DIM, i_flat % FIT_BLOCK_DIM, bvh_state, FIT_BLOCK_DIM, node_fit)
+    else:
+        for i_t, i_leaf in qd.ndrange(n_trees, n_leaves):
+            _func_fit_ancestors(i_t, i_leaf, bvh_state, bvh_config, node_fit)
+
+
+@qd.kernel(fastcache=True)
+def build_bvh(bvh_state: BVHState, bvh_config: qd.template(), eps: float, node_fit: qd.template()):
+    """Build every tree of the set from the boxes of its leaves, and the data of its nodes that `node_fit` fits.
+
+    The kernel runs func_build_bvh for a caller outside a kernel.
+    """
+    func_build_bvh(bvh_state.leaves.aabbs_min.shape[0], bvh_state, bvh_config, eps, node_fit)
+
+
+def build_packed_bvh(
+    trees_aabb_min: list[np.ndarray],
+    trees_aabb_max: list[np.ndarray],
+    packed_cls: type[BVHPackedTrees] = BVHPackedTrees,
+    **sizes: int,
+) -> BVHPackedTrees:
+    """Build one tree over each set of boxes, once, and pack the trees in one row.
+
+    Tree i_t spans the boxes [trees_aabb_min[i_t], trees_aabb_max[i_t]], at least one, and its leaves hold the indices
+    of its boxes among the boxes of every tree in order. The trees of one leaf count are built together, each at its
+    exact size. Without tree, the trees are placeholders, which no query reaches. The packed set is an instance of
+    `packed_cls`, a subclass whose other sizes `sizes` gives.
+    """
+    trees_n_leaves = np.array([len(aabb_min) for aabb_min in trees_aabb_min], dtype=gs.np_int)
+    n_trees, n_leaves = len(trees_n_leaves), trees_n_leaves.sum()
+    if n_trees == 0:
+        return packed_cls(
+            sizes=dict(bvh_trees=1, bvh_nodes=0, bvh_leaves=0, bvh_packed_trees=0, **sizes),
+            unused={(BVHPackedTrees.tree, BVHPackedTrees.trees_root, BVHPackedTrees.trees_leaf_offset): True},
+        )
+    trees_leaf_start = np.cumsum(trees_n_leaves) - trees_n_leaves
+    trees_root = np.cumsum(2 * trees_n_leaves - 1) - (2 * trees_n_leaves - 1)
+    trees_leaf_offset = trees_root + trees_n_leaves - 1 - trees_leaf_start
+    nodes_left = np.empty(2 * n_leaves - n_trees, dtype=gs.np_int)
+    nodes_right = np.empty_like(nodes_left)
+    nodes_min = np.empty((len(nodes_left), 3), dtype=gs.np_float)
+    nodes_max = np.empty_like(nodes_min)
+    leaves_idx = np.empty(n_leaves, dtype=gs.np_int)
+    for n_tree_leaves in np.unique(trees_n_leaves).tolist():
+        trees_idx = np.flatnonzero(trees_n_leaves == n_tree_leaves)
+        bvh_state, bvh_config = get_bvh_data(len(trees_idx), n_tree_leaves)
+        # The boxes come in the dtype of their source, which a device without double precision cannot copy from
+        bvh_state.leaves.aabbs_min.from_numpy(np.stack([trees_aabb_min[i_t] for i_t in trees_idx], dtype=gs.np_float))
+        bvh_state.leaves.aabbs_max.from_numpy(np.stack([trees_aabb_max[i_t] for i_t in trees_idx], dtype=gs.np_float))
+        build_bvh(bvh_state, bvh_config, eps=gs.EPS, node_fit=None)
+        # The nodes and the leaves of each tree, its rows first, the children of a packed node being absolute
+        tree_left = qd_to_numpy(bvh_state.tree.nodes_left, transpose=True).T
+        tree_right = qd_to_numpy(bvh_state.tree.nodes_right, transpose=True).T
+        tree_min = qd_to_numpy(bvh_state.tree.nodes_min, transpose=True).swapaxes(0, 1)
+        tree_max = qd_to_numpy(bvh_state.tree.nodes_max, transpose=True).swapaxes(0, 1)
+        tree_leaves_idx = qd_to_numpy(bvh_state.tree.leaves_idx, transpose=True).T
+        nodes_idx = trees_root[trees_idx, None] + np.arange(2 * n_tree_leaves - 1)
+        nodes_left[nodes_idx] = np.where(tree_left >= 0, tree_left + trees_root[trees_idx, None], -1)
+        nodes_right[nodes_idx] = np.where(tree_right >= 0, tree_right + trees_root[trees_idx, None], -1)
+        nodes_min[nodes_idx] = tree_min
+        nodes_max[nodes_idx] = tree_max
+        leaves_idx[trees_leaf_start[trees_idx, None] + np.arange(n_tree_leaves)] = (
+            tree_leaves_idx + trees_leaf_start[trees_idx, None]
+        )
+    packed_trees = packed_cls(
+        sizes=dict(bvh_trees=1, bvh_nodes=len(nodes_left), bvh_leaves=n_leaves, bvh_packed_trees=n_trees, **sizes)
+    )
+    packed_trees.tree.nodes_left.from_numpy(nodes_left[None])
+    packed_trees.tree.nodes_right.from_numpy(nodes_right[None])
+    packed_trees.tree.nodes_min.from_numpy(nodes_min[None])
+    packed_trees.tree.nodes_max.from_numpy(nodes_max[None])
+    packed_trees.tree.leaves_idx.from_numpy(leaves_idx[None])
+    packed_trees.trees_root.from_numpy(trees_root)
+    packed_trees.trees_leaf_offset.from_numpy(trees_leaf_offset)
+    return packed_trees
+
+
+def build_packed_instances(
+    instances_elem_start: list[int], instances_aabb_min: list[np.ndarray], instances_aabb_max: list[np.ndarray]
+) -> PackedInstances:
+    """Build the trees of the elements of a set of instances once, the instances of identical elements sharing one.
+
+    The elements of instance i_k are numbered from instances_elem_start[i_k] and span the boxes
+    [instances_aabb_min[i_k], instances_aabb_max[i_k]] in the frame of the instance, an instance without element
+    getting no tree.
+    """
+    trees_key, trees_aabb_min, trees_aabb_max, trees_leaf_start = {}, [], [], [0]
+    instances_tree_idx, instances_leaf_base = [], []
+    for elem_start, aabb_min, aabb_max in zip(instances_elem_start, instances_aabb_min, instances_aabb_max):
+        if len(aabb_min) == 0:
+            instances_tree_idx.append(-1)
+            instances_leaf_base.append(0)
+            continue
+        key = aabb_min.tobytes() + aabb_max.tobytes()
+        if key not in trees_key:
+            trees_key[key] = len(trees_aabb_min)
+            trees_aabb_min.append(aabb_min)
+            trees_aabb_max.append(aabb_max)
+            trees_leaf_start.append(trees_leaf_start[-1] + len(aabb_min))
+        instances_tree_idx.append(trees_key[key])
+        instances_leaf_base.append(elem_start - trees_leaf_start[trees_key[key]])
+    packed_instances = build_packed_bvh(
+        trees_aabb_min, trees_aabb_max, PackedInstances, bvh_instances=len(instances_tree_idx)
+    )
+    packed_instances.instances_tree_idx.from_numpy(np.array(instances_tree_idx, dtype=gs.np_int))
+    packed_instances.instances_leaf_base.from_numpy(np.array(instances_leaf_base, dtype=gs.np_int))
+    return packed_instances
+
+
+_MESHES_TREES_CACHE = OwnedCache()
+
+
+def get_meshes_trees(
+    owner: object, verts: qd.Tensor, faces: qd.Tensor, faces_range: tuple[tuple[int, int], ...]
+) -> PackedInstances:
+    """Return the trees of the faces of meshes, in the frame of each, built once and shared by every user of the same
+    meshes of an owner.
+
+    The meshes of identical faces share one tree.
 
     Parameters
-    -----
-    aabbs : qd.field
-        The input AABBs to be organized in the BVH, shape (n_batches, n_aabbs).
-    max_n_query_result_per_aabb : int
-        Maximum number of query results per AABB per batch (n_batches * n_aabbs * max_n_query_result_per_aabb).
-        Defaults to 0, which means the max number of query results is 1 regardless of n_batches or n_aabbs.
-    n_radix_sort_groups : int
-        Number of groups to use for radix sort. More groups may improve performance but will use more memory.
-    max_stack_depth : int
-        Maximum stack depth for BVH traversal. Defaults to STACK_SIZE.
-    max_query_results : int, optional
-        Explicit global query-result capacity.  When omitted, the capacity is
-        ``n_batches * n_aabbs * max_n_query_result_per_aabb``.  The explicit
-        form is useful when the query side contains a smaller active subset
-        than the BVH side.
-
-    Attributes
-    -----
-    aabbs : qd.field
-        The input AABBs to be organized in the BVH, shape (n_batches, n_aabbs).
-    n_aabbs : int
-        Number of AABBs per batch.
-    n_batches : int
-        Number of batches.
-    max_query_results : int
-        Maximum number of query results allowed.
-    max_stack_depth : int
-        Maximum stack depth for BVH traversal.
-    aabb_centers : qd.field
-        Centers of the AABBs, shape (n_batches, n_aabbs).
-    aabb_min : qd.field
-        Minimum coordinates of AABB centers per batch, shape (n_batches).
-    aabb_max : qd.field
-        Maximum coordinates of AABB centers per batch, shape (n_batches).
-    scale : qd.field
-        Scaling factors for normalizing AABB centers, shape (n_batches).
-    morton_codes : qd.field
-        Morton codes for each AABB, shape (n_batches, n_aabbs).
-    hist : qd.field
-        Histogram for radix sort, shape (n_batches, 256).
-    prefix_sum : qd.field
-        Prefix sum for histogram, shape (n_batches, 256).
-    offset : qd.field
-        Offset for radix sort, shape (n_batches, n_aabbs).
-    tmp_morton_codes : qd.field
-        Temporary storage for radix sort, shape (n_batches, n_aabbs).
-    Node : qd.dataclass
-        Node structure for the BVH tree, containing left, right, parent indices and bounding box.
-    nodes : qd.field
-        BVH nodes, shape (n_batches, n_aabbs * 2 - 1).
-    internal_node_visited : qd.field
-        Flags indicating if an internal node has been visited during traversal, shape (n_batches, n_aabbs - 1).
-    query_result : qd.field
-        Query results as a vector of (batch id, self id, query id), shape (max_query_results).
-    query_result_count : qd.field
-        Counter for the number of query results.
-
-    Notes
-    ------
-        For algorithmic details, see:
-        https://research.nvidia.com/sites/default/files/pubs/2012-06_Maximizing-Parallelism-in/karras2012hpg_paper.pdf
+    ----------
+    owner : object
+        The owner of the meshes, as long as which the trees live.
+    verts : qd.Tensor
+        The vertices of the meshes.
+    faces : qd.Tensor
+        The triangles of the meshes, as indices of `verts`.
+    faces_range : tuple[tuple[int, int], ...]
+        The range of `faces` holding the triangles of each mesh, empty for a mesh without face.
     """
 
-    def __init__(
-        self,
-        aabb: AABB,
-        max_n_query_result_per_aabb: int = 8,
-        n_radix_sort_groups: int = 256,
-        max_stack_depth: int = STACK_SIZE,
-        max_query_results: int | None = None,
-    ):
-        if aabb.n_aabbs < 1:
-            gs.raise_exception("The number of AABBs must be at least 1.")
-        n_radix_sort_groups = min(aabb.n_aabbs, n_radix_sort_groups)
+    def compute() -> PackedInstances:
+        verts_pos = qd_to_numpy(verts, transpose=True)
+        faces_verts_idx = qd_to_numpy(faces, transpose=True)
+        meshes_aabb_min, meshes_aabb_max = [], []
+        for i_f_start, i_f_end in faces_range:
+            tris = verts_pos[faces_verts_idx[i_f_start:i_f_end]]
+            meshes_aabb_min.append(tris.min(axis=1))
+            meshes_aabb_max.append(tris.max(axis=1))
+        return build_packed_instances([i_f_start for i_f_start, _ in faces_range], meshes_aabb_min, meshes_aabb_max)
 
-        self.aabbs = aabb.aabbs
-        self.n_aabbs = aabb.n_aabbs
-        self.n_batches = aabb.n_batches
+    return _MESHES_TREES_CACHE.get(owner, (faces, faces_range), compute)
 
-        default_max_query_results = self.n_aabbs * max_n_query_result_per_aabb * self.n_batches
-        if max_query_results is None:
-            max_query_results = max(1, min(default_max_query_results, 0x7FFFFFFF))
-        if type(max_query_results) is not int or max_query_results < 1 or max_query_results > 0x7FFFFFFF:
-            gs.raise_exception("LBVH max_query_results must be a positive int32-sized value.")
-        self.max_query_results = int(max_query_results)
-        self.max_stack_depth = max_stack_depth
 
-        self.aabb_centers = qd.field(gs.qd_vec3, shape=(self.n_batches, self.n_aabbs))
-        self.aabb_min = qd.field(gs.qd_vec3, shape=(self.n_batches,))
-        self.aabb_max = qd.field(gs.qd_vec3, shape=(self.n_batches,))
-        self.scale = qd.field(gs.qd_vec3, shape=(self.n_batches,))
-        self.morton_codes = qd.field(qd.types.vector(2, qd.u32), shape=(self.n_batches, self.n_aabbs))
+@qd.kernel(fastcache=True)
+def kernel_build_instances_tree(
+    i_k_excluded: int,
+    instances_aabb_min: qd.Tensor,
+    instances_aabb_max: qd.Tensor,
+    bvh_state: BVHState,
+    packed_instances: PackedInstances,
+    bvh_config: qd.template(),
+    eps: float,
+):
+    """Build the tree of the instances of each environment from their boxes in the world, an instance without tree and
+    instance i_k_excluded getting an empty box, which no query reaches."""
+    for i_k, i_b in qd.ndrange(bvh_state.leaves.aabbs_min.shape[1], bvh_state.leaves.aabbs_min.shape[0]):
+        aabb_min = qd.Vector([qd.math.inf, qd.math.inf, qd.math.inf], dt=gs.qd_float)
+        aabb_max = -aabb_min
+        if packed_instances.instances_tree_idx[i_k] >= 0 and i_k != i_k_excluded:
+            aabb_min = instances_aabb_min[i_k, i_b]
+            aabb_max = instances_aabb_max[i_k, i_b]
+        bvh_state.leaves.aabbs_min[i_b, i_k] = aabb_min
+        bvh_state.leaves.aabbs_max[i_b, i_k] = aabb_max
+    func_build_bvh(bvh_state.leaves.aabbs_min.shape[0], bvh_state, bvh_config, eps)
 
-        # Histogram for radix sort
-        self.hist = qd.field(qd.u32, shape=(self.n_batches, 256))
-        # Prefix sum for histogram
-        self.prefix_sum = qd.field(qd.u32, shape=(self.n_batches, 256 + 1))
-        # Offset for radix sort
-        self.offset = qd.field(qd.u32, shape=(self.n_batches, self.n_aabbs))
-        # Temporary storage for radix sort
-        self.tmp_morton_codes = qd.field(qd.types.vector(2, qd.u32), shape=(self.n_batches, self.n_aabbs))
 
-        self.n_radix_sort_groups = n_radix_sort_groups
-        self.hist_group = qd.field(qd.u32, shape=(self.n_batches, self.n_radix_sort_groups, 256 + 1))
-        self.prefix_sum_group = qd.field(qd.u32, shape=(self.n_batches, self.n_radix_sort_groups + 1, 256))
-        self.group_size = self.n_aabbs // self.n_radix_sort_groups
-        self.visited = qd.field(qd.u8, shape=(self.n_aabbs,))
+@qd.func
+def func_bvh_traverse(
+    i_t: int,
+    i_q: int,
+    i_root: int,
+    leaf_offset: int,
+    leaf_base: int,
+    query,
+    bound: float,
+    tree: BVHTreeState,
+    visitor: qd.template(),
+) -> float:
+    """Visit the elements of a tree that a query of environment i_t reaches, depth first, and return the bound the
+    visits leave.
 
-        @qd.dataclass
-        class Node:
-            """
-            Node structure for the BVH tree.
+    The tree is row i_t of a tree set, or the single row of a set of one row, from node i_root, the leaf node i_n
+    holding the leaf leaves_idx[row, i_n - leaf_offset], visited as the element leaf_base + leaf (see BVHTreeState).
+    The visitor is a closure over the arrays it reads and writes, its funcs handed the environment i_t, the query
+    index i_q, the query, a value of the struct type `visitor.Query`, and the bound: `is_node_hit(i_t, i_q, i_n,
+    node_min, node_max, query, bound)` accepts the nodes to descend into, i_n indexing the node in its tree, and
+    `visit_leaf(i_t, i_q, i_k, i_a, query, bound)` visits element i_a and returns the bound, which a closest-hit search
+    lowers to prune the nodes beyond its best hit. A visitor writes its other results into its own arrays.
 
-            Attributes:
-                left (int): Index of the left child node.
-                right (int): Index of the right child node.
-                parent (int): Index of the parent node.
-                bound (qd_aabb): Bounding box of the node, represented as an AABB.
-            """
-
-            left: qd.i32
-            right: qd.i32
-            parent: qd.i32
-            bound: aabb.qd_aabb
-
-        self.Node = Node
-
-        # Nodes of the BVH, first n_aabbs - 1 are internal nodes, last n_aabbs are leaf nodes
-        self.nodes = self.Node.field(shape=(self.n_batches, self.n_aabbs * 2 - 1))
-        # Whether an internal node has been visited during traversal. A single-leaf tree (n_aabbs == 1) has no
-        # internal nodes; allocate at least one slot so the field is never zero-sized. The build and bounds kernels
-        # range over n_aabbs - 1, so the padding slot stays unused.
-        n_internal_nodes = max(1, self.n_aabbs - 1)
-        self.internal_node_active = qd.field(gs.qd_bool, shape=(self.n_batches, n_internal_nodes))
-        self.internal_node_ready = qd.field(gs.qd_bool, shape=(self.n_batches, n_internal_nodes))
-
-        # Query results, vec3 of batch id, self id, query id
-        self.query_result = qd.field(gs.qd_ivec3, shape=(self.max_query_results,))
-        # Count of query results
-        self.query_result_count = qd.field(qd.i32, shape=())
-
-    def build(self):
-        """
-        Build the BVH from the axis-aligned bounding boxes (AABBs).
-        """
-        self.compute_aabb_centers_and_scales()
-        self.compute_morton_codes()
-        self.radix_sort_morton_codes()
-        self.build_radix_tree()
-        self.compute_bounds()
-
-    @qd.func
-    def filter(self, i_a, i_q):
-        """
-        Filter function that always returns False.
-
-        This function does not filter out any AABB by default.
-        It can be overridden in subclasses to implement custom filtering logic.
-
-        i_a: index of the found AABB
-        i_q: index of the query AABB
-        """
-        return False
-
-    @qd.kernel
-    def compute_aabb_centers_and_scales(self):
-        for i_b, i_a in qd.ndrange(self.n_batches, self.n_aabbs):
-            self.aabb_centers[i_b, i_a] = (self.aabbs[i_b, i_a].min + self.aabbs[i_b, i_a].max) / 2
-
-        for i_b in qd.ndrange(self.n_batches):
-            self.aabb_min[i_b] = self.aabb_centers[i_b, 0]
-            self.aabb_max[i_b] = self.aabb_centers[i_b, 0]
-
-        for i_b, i_a in qd.ndrange(self.n_batches, self.n_aabbs):
-            qd.atomic_min(self.aabb_min[i_b], self.aabbs[i_b, i_a].min)
-            qd.atomic_max(self.aabb_max[i_b], self.aabbs[i_b, i_a].max)
-
-        for i_b in qd.ndrange(self.n_batches):
-            scale = self.aabb_max[i_b] - self.aabb_min[i_b]
-            for i in qd.static(range(3)):
-                self.scale[i_b][i] = qd.select(scale[i] > gs.EPS, 1.0 / scale[i], 1.0)
-
-    @qd.kernel
-    def compute_morton_codes(self):
-        """
-        Compute the Morton codes for each AABB.
-
-        The first 32 bits is the Morton code for the x, y, z coordinates, and the last 32 bits is the index of the AABB
-        in the original array. The x, y, z coordinates are scaled to a 10-bit integer range [0, 1024) and interleaved to
-        form the Morton code.
-        """
-        for i_b, i_a in qd.ndrange(self.n_batches, self.n_aabbs):
-            center = self.aabb_centers[i_b, i_a] - self.aabb_min[i_b]
-            scaled_center = center * self.scale[i_b]
-            morton_code_x = qd.floor(scaled_center[0] * 1023.0, dtype=qd.u32)
-            morton_code_y = qd.floor(scaled_center[1] * 1023.0, dtype=qd.u32)
-            morton_code_z = qd.floor(scaled_center[2] * 1023.0, dtype=qd.u32)
-            morton_code_x = self.expand_bits(morton_code_x)
-            morton_code_y = self.expand_bits(morton_code_y)
-            morton_code_z = self.expand_bits(morton_code_z)
-            morton_code = (morton_code_x << 2) | (morton_code_y << 1) | (morton_code_z)
-            self.morton_codes[i_b, i_a] = qd.Vector([morton_code, i_a], dt=qd.u32)
-
-    @qd.func
-    def expand_bits(self, v: qd.u32) -> qd.u32:
-        """
-        Expands a 10-bit integer into 30 bits by inserting 2 zeros before each bit.
-        """
-        v = (v * qd.u32(0x00010001)) & qd.u32(0xFF0000FF)
-        # This is to silence Quadrants debug warning of overflow
-        # Has the same result as v = (v * qd.u32(0x00000101)) & qd.u32(0x0F00F00F)
-        # Performance difference is negligible
-        # See https://github.com/Genesis-Embodied-AI/Genesis/pull/1560 for details
-        v = (v | ((v & 0x00FFFFFF) << 8)) & 0x0F00F00F
-        v = (v * qd.u32(0x00000011)) & qd.u32(0xC30C30C3)
-        v = (v * qd.u32(0x00000005)) & qd.u32(0x49249249)
-        return v
-
-    def radix_sort_morton_codes(self):
-        """
-        Radix sort the morton codes, using 8 bits at a time.
-        """
-        # The last 32 bits are the index of the AABB which are already sorted, no need to sort
-        for i in range(4, 8):
-            if self.n_radix_sort_groups == 1:
-                self._kernel_radix_sort_morton_codes_one_round(i)
-            else:
-                self._kernel_radix_sort_morton_codes_one_round_group(i)
-
-    @qd.kernel
-    def _kernel_radix_sort_morton_codes_one_round(self, i: int):
-        # Clear histogram
-        self.hist.fill(0)
-
-        # Fill histogram
-        for i_b in range(self.n_batches):
-            # This is now sequential
-            # TODO Parallelize, need to use groups to handle data to remain stable, could be not worth it
-            for i_a in range(self.n_aabbs):
-                code = (self.morton_codes[i_b, i_a][1 - (i // 4)] >> ((i % 4) * 8)) & 0xFF
-                self.offset[i_b, i_a] = qd.atomic_add(self.hist[i_b, qd.i32(code)], 1)
-
-        # Compute prefix sum
-        for i_b in qd.ndrange(self.n_batches):
-            self.prefix_sum[i_b, 0] = 0
-            for j in range(1, 256):  # sequential prefix sum
-                self.prefix_sum[i_b, j] = self.prefix_sum[i_b, j - 1] + self.hist[i_b, j - 1]
-
-        # Reorder morton codes
-        for i_b, i_a in qd.ndrange(self.n_batches, self.n_aabbs):
-            code = qd.i32((self.morton_codes[i_b, i_a][1 - (i // 4)] >> ((i % 4) * 8)) & 0xFF)
-            idx = qd.i32(self.offset[i_b, i_a] + self.prefix_sum[i_b, code])
-            self.tmp_morton_codes[i_b, idx] = self.morton_codes[i_b, i_a]
-
-        # Swap the temporary and original morton codes
-        for i_b, i_a in qd.ndrange(self.n_batches, self.n_aabbs):
-            self.morton_codes[i_b, i_a] = self.tmp_morton_codes[i_b, i_a]
-
-    @qd.kernel
-    def _kernel_radix_sort_morton_codes_one_round_group(self, i: int):
-        # Clear histogram
-        self.hist_group.fill(0)
-
-        # Fill histogram
-        for i_b, i_g in qd.ndrange(self.n_batches, self.n_radix_sort_groups):
-            start = i_g * self.group_size
-            end = qd.select(i_g == self.n_radix_sort_groups - 1, self.n_aabbs, (i_g + 1) * self.group_size)
-            for i_a in range(start, end):
-                code = qd.i32((self.morton_codes[i_b, i_a][1 - (i // 4)] >> ((i % 4) * 8)) & 0xFF)
-                self.offset[i_b, i_a] = self.hist_group[i_b, i_g, code]
-                self.hist_group[i_b, i_g, code] = self.hist_group[i_b, i_g, code] + 1
-
-        # Compute prefix sum
-        for i_b, i_c in qd.ndrange(self.n_batches, 256):
-            self.prefix_sum_group[i_b, 0, i_c] = 0
-            for i_g in range(1, self.n_radix_sort_groups + 1):  # sequential prefix sum
-                self.prefix_sum_group[i_b, i_g, i_c] = (
-                    self.prefix_sum_group[i_b, i_g - 1, i_c] + self.hist_group[i_b, i_g - 1, i_c]
-                )
-        for i_b in range(self.n_batches):
-            self.prefix_sum[i_b, 0] = 0
-            for i_c in range(1, 256 + 1):  # sequential prefix sum
-                self.prefix_sum[i_b, i_c] = (
-                    self.prefix_sum[i_b, i_c - 1] + self.prefix_sum_group[i_b, self.n_radix_sort_groups, i_c - 1]
-                )
-
-        # Reorder morton codes
-        for i_b, i_a in qd.ndrange(self.n_batches, self.n_aabbs):
-            code = qd.i32((self.morton_codes[i_b, i_a][1 - (i // 4)] >> ((i % 4) * 8)) & 0xFF)
-            i_g = qd.min(i_a // self.group_size, self.n_radix_sort_groups - 1)
-            idx = qd.i32(self.prefix_sum[i_b, code] + self.prefix_sum_group[i_b, i_g, code] + self.offset[i_b, i_a])
-            # Use the group prefix sum to find the correct index
-            self.tmp_morton_codes[i_b, idx] = self.morton_codes[i_b, i_a]
-
-        # Swap the temporary and original morton codes
-        for i_b, i_a in qd.ndrange(self.n_batches, self.n_aabbs):
-            self.morton_codes[i_b, i_a] = self.tmp_morton_codes[i_b, i_a]
-
-    @qd.kernel
-    def build_radix_tree(self):
-        """
-        Build the radix tree from the sorted morton codes.
-
-        The tree is built in parallel for every internal node.
-        """
-        # Initialize the first node
-        for i_b in qd.ndrange(self.n_batches):
-            self.nodes[i_b, 0].parent = -1
-
-        # Initialize the leaf nodes
-        for i_b, i in qd.ndrange(self.n_batches, self.n_aabbs):
-            self.nodes[i_b, i + self.n_aabbs - 1].left = -1
-            self.nodes[i_b, i + self.n_aabbs - 1].right = -1
-
-        # Parallel build for every internal node
-        for i_b, i in qd.ndrange(self.n_batches, self.n_aabbs - 1):
-            d = qd.select(self.delta(i, i + 1, i_b) > self.delta(i, i - 1, i_b), 1, -1)
-
-            delta_min = self.delta(i, i - d, i_b)
-            l_max = qd.u32(2)
-            while self.delta(i, i + qd.i32(l_max) * d, i_b) > delta_min:
-                l_max *= 2
-
-            l = qd.u32(0)
-            t = l_max // 2
-            while t > 0:
-                if self.delta(i, i + qd.i32(l + t) * d, i_b) > delta_min:
-                    l += t
-                t //= 2
-
-            j = i + qd.i32(l) * d
-            delta_node = self.delta(i, j, i_b)
-            s = qd.u32(0)
-            t = (l + 1) // 2
-            while t > 0:
-                if self.delta(i, i + qd.i32(s + t) * d, i_b) > delta_node:
-                    s += t
-                t = qd.select(t > 1, (t + 1) // 2, 0)
-
-            gamma = i + qd.i32(s) * d + qd.min(d, 0)
-            left = qd.select(qd.min(i, j) == gamma, gamma + self.n_aabbs - 1, gamma)
-            right = qd.select(qd.max(i, j) == gamma + 1, gamma + self.n_aabbs, gamma + 1)
-            self.nodes[i_b, i].left = qd.i32(left)
-            self.nodes[i_b, i].right = qd.i32(right)
-            self.nodes[i_b, qd.i32(left)].parent = i
-            self.nodes[i_b, qd.i32(right)].parent = i
-
-    @qd.func
-    def delta(self, i: qd.i32, j: qd.i32, i_b: qd.i32):
-        """
-        Compute the longest common prefix (LCP) of the morton codes of two AABBs.
-        """
-        result = -1
-        if j >= 0 and j < self.n_aabbs:
-            result = 64
-            for i_bit in range(2):
-                x = self.morton_codes[i_b, i][i_bit] ^ self.morton_codes[i_b, j][i_bit]
-                for b in range(32):
-                    if x & (qd.u32(1) << (31 - b)):
-                        result = b + 32 * i_bit
-                        break
-                if result != 64:
-                    break
-        return result
-
-    def compute_bounds(self):
-        """
-        Compute the bounds of the BVH nodes.
-
-        Starts from the leaf nodes and works upwards layer by layer.
-        """
-        self._kernel_compute_bounds_init()
-        is_done = False
-        while not is_done:
-            is_done = self._kernel_compute_bounds_one_layer()
-
-    @qd.kernel
-    def _kernel_compute_bounds_init(self):
-        self.internal_node_active.fill(False)
-        self.internal_node_ready.fill(False)
-
-        for i_b, i in qd.ndrange(self.n_batches, self.n_aabbs):
-            idx = qd.i32(self.morton_codes[i_b, i][1])
-            self.nodes[i_b, i + self.n_aabbs - 1].bound.min = self.aabbs[i_b, idx].min
-            self.nodes[i_b, i + self.n_aabbs - 1].bound.max = self.aabbs[i_b, idx].max
-            parent_idx = self.nodes[i_b, i + self.n_aabbs - 1].parent
-            if parent_idx != -1:
-                self.internal_node_active[i_b, parent_idx] = True
-
-    @qd.kernel
-    def _kernel_compute_bounds_one_layer(self) -> qd.i32:
-        for i_b, i in qd.ndrange(self.n_batches, self.n_aabbs - 1):
-            if self.internal_node_active[i_b, i]:
-                left_bound = self.nodes[i_b, self.nodes[i_b, i].left].bound
-                right_bound = self.nodes[i_b, self.nodes[i_b, i].right].bound
-                self.nodes[i_b, i].bound.min = qd.min(left_bound.min, right_bound.min)
-                self.nodes[i_b, i].bound.max = qd.max(left_bound.max, right_bound.max)
-                parent_idx = self.nodes[i_b, i].parent
-                if parent_idx != -1:
-                    self.internal_node_ready[i_b, parent_idx] = True
-                self.internal_node_active[i_b, i] = False
-
-        is_done = True
-        for i_b, i in qd.ndrange(self.n_batches, self.n_aabbs - 1):
-            if self.internal_node_ready[i_b, i]:
-                self.internal_node_active[i_b, i] = True
-                is_done = False
-        self.internal_node_ready.fill(False)
-
-        return is_done
-
-    @qd.func
-    def query(self, aabbs: qd.template()):
-        """
-        Query the BVH for intersections with the given AABBs.
-
-        The results are stored in the query_result field.
-        """
-        self.query_result_count[None] = 0
-        overflow = False
-
-        n_querys = aabbs.shape[1]
-        for i_b, i_q in qd.ndrange(self.n_batches, n_querys):
-            query_stack = qd.Vector.zero(qd.i32, self.max_stack_depth)
-            stack_depth = 1
-
-            while stack_depth > 0:
-                stack_depth -= 1
-                node_idx = query_stack[stack_depth]
-                node = self.nodes[i_b, node_idx]
-                # Check if the AABB intersects with the node's bounding box
-                if aabbs[i_b, i_q].intersects(node.bound):
-                    # If it's a leaf node, add the AABB index to the query results
-                    if node.left == -1 and node.right == -1:
-                        i_a = qd.i32(self.morton_codes[i_b, node_idx - (self.n_aabbs - 1)][1])
-                        # Check if the filter condition is met
-                        if self.filter(i_a, i_q):
-                            continue
-                        idx = qd.atomic_add(self.query_result_count[None], 1)
-                        if idx < self.max_query_results:
-                            self.query_result[idx] = gs.qd_ivec3(i_b, i_a, i_q)  # Store the AABB index
-                        else:
-                            overflow = True
+    A visitor whose `is_instance_level` holds walks a top-level tree whose leaves are instances of its packed trees
+    `instances`: `enter_instance(i_t, i_q, i_k, query, bound)` returns the packed tree of instance i_k, -1 for none,
+    with the query in its frame and the offset of its elements, and its `inner` visitor tests the nodes of both levels
+    and visits the elements, i_k handed to it. A single-level visitor gets -1 for i_k.
+    """
+    # One pending sibling per level of each tree: a tree splits one key bit per level below the bits every key of the
+    # set shares, so its depth is at most the morton bits plus the leaf bits, well under 64.
+    STACK_SIZE = qd.static(128 if visitor.is_instance_level else 64)
+    i_row = i_t if tree.nodes_left.shape[0] > 1 else 0
+    stack = qd.Vector.zero(gs.qd_int, STACK_SIZE)
+    stack[0] = i_root
+    n_stack = 1
+    # The walk of an instance ends before the next node of the top-level tree is popped, so the instance, its query and
+    # the offsets that entering it sets hold over its whole walk.
+    i_k = -1
+    query_inner = query
+    inner_leaf_offset = 0
+    inner_leaf_base = 0
+    while n_stack > 0:
+        n_stack -= 1
+        i_n = stack[n_stack]
+        # A node of a bottom-level tree is stacked as -2 - i_n
+        is_top = i_n >= 0
+        i_n_node, query_node = i_n, query
+        node_min, node_max = qd.Vector.zero(gs.qd_float, 3), qd.Vector.zero(gs.qd_float, 3)
+        if is_top:
+            node_min, node_max = tree.nodes_min[i_row, i_n], tree.nodes_max[i_row, i_n]
+        if qd.static(visitor.is_instance_level):
+            if not is_top:
+                i_n_node = -2 - i_n
+                node_min = visitor.instances.tree.nodes_min[0, i_n_node]
+                node_max = visitor.instances.tree.nodes_max[0, i_n_node]
+                query_node = query_inner
+        # The inner visitor of an instance-level one tests the nodes of both levels
+        is_node_hit = False
+        if qd.static(visitor.is_instance_level):
+            is_node_hit = visitor.inner.is_node_hit(i_t, i_q, i_n_node, node_min, node_max, query_node, bound)
+        else:
+            is_node_hit = visitor.is_node_hit(i_t, i_q, i_n_node, node_min, node_max, query_node, bound)
+        if is_node_hit:
+            if is_top:
+                i_left = tree.nodes_left[i_row, i_n]
+                if i_left < 0:
+                    i_leaf = tree.leaves_idx[i_row, i_n - leaf_offset]
+                    if qd.static(not visitor.is_instance_level):
+                        bound = visitor.visit_leaf(i_t, i_q, -1, leaf_base + i_leaf, query, bound)
                     else:
-                        # Push children onto the stack
-                        if node.right != -1:
-                            query_stack[stack_depth] = node.right
-                            stack_depth += 1
-                        if node.left != -1:
-                            query_stack[stack_depth] = node.left
-                            stack_depth += 1
-
-        return overflow
-
-
-@qd.data_oriented
-class RigidLocalTriBVHForest(RBC):
-    def __init__(self, coupler, compact_to_global_face, max_query_results: int):
-        self.coupler = coupler
-        self.rigid_solver = coupler.rigid_solver
-        self.fem_solver = coupler.fem_solver
-        self.n_batches = coupler.sim._B
-        self.max_query_results = max_query_results
-
-        compact_to_global_face = np.asarray(compact_to_global_face, dtype=gs.np_int)
-        enabled_geoms = []
-        nodes_aabb_min = []
-        nodes_aabb_max = []
-        nodes_compact_face = []
-        nodes_escape = []
-        geom_root = []
-        geom_end = []
-
-        for geom in self.rigid_solver.geoms:
-            compact_faces = np.flatnonzero(
-                (compact_to_global_face >= geom.face_start) & (compact_to_global_face < geom.face_end)
-            ).astype(gs.np_int, copy=False)
-            if len(compact_faces) == 0:
-                continue
-
-            enabled_geoms.append(geom.idx)
-            geom_root.append(len(nodes_compact_face))
-            init_verts = np.asarray(geom.init_verts, dtype=gs.np_float)
-            init_faces = np.asarray(geom.init_faces, dtype=gs.np_int)
-
-            def build_node(node_compact_faces):
-                node_idx = len(nodes_compact_face)
-                global_faces = compact_to_global_face[node_compact_faces]
-                local_faces = global_faces - geom.face_start
-                triangles = init_verts[init_faces[local_faces]]
-                nodes_aabb_min.append(triangles.min(axis=(0, 1)))
-                nodes_aabb_max.append(triangles.max(axis=(0, 1)))
-                nodes_compact_face.append(-1)
-                nodes_escape.append(-1)
-
-                if len(node_compact_faces) == 1:
-                    nodes_compact_face[node_idx] = int(node_compact_faces[0])
+                        i_tree, query_entered, leaf_base_entered = visitor.enter_instance(
+                            i_t, i_q, i_leaf, query, bound
+                        )
+                        if i_tree >= 0:
+                            i_k = i_leaf
+                            query_inner = query_entered
+                            inner_leaf_base = leaf_base_entered
+                            inner_leaf_offset = visitor.instances.trees_leaf_offset[i_tree]
+                            stack[n_stack] = -2 - visitor.instances.trees_root[i_tree]
+                            n_stack += 1
                 else:
-                    centroids = triangles.mean(axis=1)
-                    axis = int(np.argmax(centroids.max(axis=0) - centroids.min(axis=0)))
-                    ordered = sorted(
-                        zip(centroids[:, axis], node_compact_faces),
-                        key=lambda item: (item[0], item[1]),
-                    )
-                    ordered_faces = np.asarray([item[1] for item in ordered], dtype=gs.np_int)
-                    middle = len(ordered_faces) // 2
-                    build_node(ordered_faces[:middle])
-                    build_node(ordered_faces[middle:])
+                    stack[n_stack] = tree.nodes_right[i_row, i_n]
+                    stack[n_stack + 1] = i_left
+                    n_stack += 2
+            if qd.static(visitor.is_instance_level):
+                if not is_top:
+                    i_left = visitor.instances.tree.nodes_left[0, i_n_node]
+                    if i_left < 0:
+                        i_leaf = visitor.instances.tree.leaves_idx[0, i_n_node - inner_leaf_offset]
+                        bound = visitor.inner.visit_leaf(i_t, i_q, i_k, inner_leaf_base + i_leaf, query_inner, bound)
+                    else:
+                        stack[n_stack] = -2 - visitor.instances.tree.nodes_right[0, i_n_node]
+                        stack[n_stack + 1] = -2 - i_left
+                        n_stack += 2
+    return bound
 
-                nodes_escape[node_idx] = len(nodes_compact_face)
 
-            build_node(compact_faces)
-            geom_end.append(len(nodes_compact_face))
-
-        self.n_enabled_geoms = len(enabled_geoms)
-        self.n_nodes = len(nodes_compact_face)
-        self.geom_indices = qd.field(gs.qd_int, shape=(self.n_enabled_geoms,), needs_grad=False)
-        self.geom_root = qd.field(gs.qd_int, shape=(self.n_enabled_geoms,), needs_grad=False)
-        self.geom_end = qd.field(gs.qd_int, shape=(self.n_enabled_geoms,), needs_grad=False)
-        self.node_aabb_min = qd.field(gs.qd_vec3, shape=(self.n_nodes,), needs_grad=False)
-        self.node_aabb_max = qd.field(gs.qd_vec3, shape=(self.n_nodes,), needs_grad=False)
-        self.node_compact_face = qd.field(gs.qd_int, shape=(self.n_nodes,), needs_grad=False)
-        self.node_escape = qd.field(gs.qd_int, shape=(self.n_nodes,), needs_grad=False)
-        self.world_root_aabb_min = qd.field(
-            gs.qd_vec3, shape=(self.n_batches, self.n_enabled_geoms), needs_grad=False
-        )
-        self.world_root_aabb_max = qd.field(
-            gs.qd_vec3, shape=(self.n_batches, self.n_enabled_geoms), needs_grad=False
-        )
-        self.query_result = qd.field(gs.qd_ivec3, shape=(self.max_query_results,), needs_grad=False)
-        self.query_result_count = qd.field(qd.i32, shape=(), needs_grad=False)
-
-        self.geom_indices.from_numpy(np.asarray(enabled_geoms, dtype=gs.np_int))
-        self.geom_root.from_numpy(np.asarray(geom_root, dtype=gs.np_int))
-        self.geom_end.from_numpy(np.asarray(geom_end, dtype=gs.np_int))
-        self.node_aabb_min.from_numpy(np.asarray(nodes_aabb_min, dtype=gs.np_float))
-        self.node_aabb_max.from_numpy(np.asarray(nodes_aabb_max, dtype=gs.np_float))
-        self.node_compact_face.from_numpy(np.asarray(nodes_compact_face, dtype=gs.np_int))
-        self.node_escape.from_numpy(np.asarray(nodes_escape, dtype=gs.np_int))
-
-    @qd.func
-    def _aabbs_intersect(self, aabb_min0, aabb_max0, aabb_min1, aabb_max1):
-        return (
-            aabb_min0[0] <= aabb_max1[0]
-            and aabb_max0[0] >= aabb_min1[0]
-            and aabb_min0[1] <= aabb_max1[1]
-            and aabb_max0[1] >= aabb_min1[1]
-            and aabb_min0[2] <= aabb_max1[2]
-            and aabb_max0[2] >= aabb_min1[2]
-        )
-
-    @qd.kernel
-    def update_world_root_aabbs(
-        self,
-        links_info: qd.template(),
-        geoms_info: qd.template(),
-        geoms_state: qd.template(),
-        static_rigid_sim_config: qd.template(),
-    ):
-        for i_b, i_fg in qd.ndrange(self.n_batches, self.n_enabled_geoms):
-            i_g = self.geom_indices[i_fg]
-            i_l = geoms_info.link_idx[i_g]
-            geom_start = qd.i32(0)
-            geom_end = qd.i32(0)
-            if qd.static(static_rigid_sim_config.batch_links_info):
-                geom_start = links_info.geom_start[i_l, i_b]
-                geom_end = links_info.geom_end[i_l, i_b]
-            else:
-                geom_start = links_info.geom_start[i_l]
-                geom_end = links_info.geom_end[i_l]
-            valid_geometry = i_g >= geom_start
-            if valid_geometry:
-                valid_geometry = i_g < geom_end
-            if valid_geometry == False:
-                self.world_root_aabb_min[i_b, i_fg].fill(np.inf)
-                self.world_root_aabb_max[i_b, i_fg].fill(-np.inf)
-            else:
-                root = self.geom_root[i_fg]
-                local_min = self.node_aabb_min[root]
-                local_max = self.node_aabb_max[root]
-                world_min = qd.Vector.zero(gs.qd_float, 3)
-                world_max = qd.Vector.zero(gs.qd_float, 3)
-                world_min.fill(np.inf)
-                world_max.fill(-np.inf)
-                for corner_index in qd.static(range(8)):
-                    local_corner = qd.Vector.zero(gs.qd_float, 3)
-                    for axis in qd.static(range(3)):
-                        local_corner[axis] = qd.select(
-                            (corner_index & (1 << axis)) != 0, local_max[axis], local_min[axis]
-                        )
-                    world_corner = gu.qd_transform_by_trans_quat(
-                        local_corner, geoms_state.pos[i_g, i_b], geoms_state.quat[i_g, i_b]
-                    )
-                    world_min = qd.min(world_min, world_corner)
-                    world_max = qd.max(world_max, world_corner)
-                self.world_root_aabb_min[i_b, i_fg] = world_min
-                self.world_root_aabb_max[i_b, i_fg] = world_max
-
-    @qd.func
-    def query(
-        self,
-        f: qd.i32,
-        faces_info: array_class.FacesInfo,
-        verts_info: array_class.VertsInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_pos: qd.Tensor,
-        geoms_quat: qd.Tensor,
-    ):
-        self.query_result_count[None] = 0
-        overflow = False
-        tet_aabbs = qd.static(self.coupler.fem_surface_tet_aabb.aabbs)
-
-        for i_b, i_sq in qd.ndrange(self.n_batches, self.fem_solver.n_surface_elements):
-            world_tet_min = tet_aabbs[i_b, i_sq].min
-            world_tet_max = tet_aabbs[i_b, i_sq].max
-            for i_fg in range(self.n_enabled_geoms):
-                if self._aabbs_intersect(
-                    world_tet_min,
-                    world_tet_max,
-                    self.world_root_aabb_min[i_b, i_fg],
-                    self.world_root_aabb_max[i_b, i_fg],
-                ):
-                    i_g = self.geom_indices[i_fg]
-                    local_tet_min = qd.Vector.zero(gs.qd_float, 3)
-                    local_tet_max = qd.Vector.zero(gs.qd_float, 3)
-                    local_tet_min.fill(np.inf)
-                    local_tet_max.fill(-np.inf)
-                    i_e = self.fem_solver.surface_elements[i_sq]
-                    for i in qd.static(range(4)):
-                        i_v = self.fem_solver.elements_i[i_e].el2v[i]
-                        world_pos = self.fem_solver.elements_v[f, i_v, i_b].pos
-                        local_pos = gu.qd_inv_transform_by_trans_quat(
-                            world_pos, geoms_pos[i_g, i_b], geoms_quat[i_g, i_b]
-                        )
-                        local_tet_min = qd.min(local_tet_min, local_pos)
-                        local_tet_max = qd.max(local_tet_max, local_pos)
-
-                    node_idx = self.geom_root[i_fg]
-                    geom_end = self.geom_end[i_fg]
-                    while node_idx < geom_end:
-                        if self._aabbs_intersect(
-                            local_tet_min,
-                            local_tet_max,
-                            self.node_aabb_min[node_idx],
-                            self.node_aabb_max[node_idx],
-                        ):
-                            compact_face = self.node_compact_face[node_idx]
-                            if compact_face >= 0:
-                                global_face = self.coupler.rigid_fem_compact_to_global_face[compact_face]
-                                world_tri_min = qd.Vector.zero(gs.qd_float, 3)
-                                world_tri_max = qd.Vector.zero(gs.qd_float, 3)
-                                world_tri_min.fill(np.inf)
-                                world_tri_max.fill(-np.inf)
-                                for i in qd.static(range(3)):
-                                    i_v = faces_info.verts_idx[global_face][i]
-                                    i_fv = verts_info.verts_state_idx[i_v]
-                                    world_pos = qd.Vector.zero(gs.qd_float, 3)
-                                    if verts_info.is_fixed[i_v]:
-                                        world_pos = fixed_verts_state.pos[i_fv]
-                                    else:
-                                        world_pos = free_verts_state.pos[i_fv, i_b]
-                                    world_tri_min = qd.min(world_tri_min, world_pos)
-                                    world_tri_max = qd.max(world_tri_max, world_pos)
-                                if self._aabbs_intersect(
-                                    world_tet_min,
-                                    world_tet_max,
-                                    world_tri_min,
-                                    world_tri_max,
-                                ):
-                                    result_index = qd.atomic_add(self.query_result_count[None], 1)
-                                    if result_index < self.max_query_results:
-                                        self.query_result[result_index] = gs.qd_ivec3(i_b, compact_face, i_sq)
-                                    else:
-                                        overflow = True
-                            node_idx += 1
-                        else:
-                            node_idx = self.node_escape[node_idx]
-
-        return overflow
+@qd.func
+def func_aabb_intersects_aabb(
+    a_min: qd.types.vector(3), a_max: qd.types.vector(3), b_min: qd.types.vector(3), b_max: qd.types.vector(3)
+) -> bool:
+    """Return whether two boxes overlap, touching ones included."""
+    is_hit = True
+    for j in qd.static(range(3)):
+        if a_min[j] > b_max[j] or a_max[j] < b_min[j]:
+            is_hit = False
+    return is_hit
 
 
 @qd.data_oriented
-class FEMSurfaceTetLBVH(LBVH):
-    """
-    FEMSurfaceTetLBVH is a specialized Linear BVH for FEM surface tetrahedrals.
+class BoxQuery:
+    """The visitor of a box query, recording the (environment, element, query) triplets of the elements its box meets.
 
-    It extends the LBVH class to support filtering based on FEM surface tetrahedral elements.
+    The query is the box (see Query). Each environment holds an equal share of the results, its count growing past
+    that share, the pairs beyond it dropped, so that a count above the share reports the overflow of that environment
+    while the others keep theirs. The caller zeroes `count` and `trees_count` before every query. A subclass drops some
+    elements or instances through `is_kept` and `is_instance_kept`.
     """
 
-    def __init__(self, fem_solver, aabb: AABB, max_n_query_result_per_aabb: int = 8, n_radix_sort_groups: int = 256):
-        super().__init__(aabb, max_n_query_result_per_aabb, n_radix_sort_groups)
-        self.fem_solver = fem_solver
+    is_instance_level = False
+
+    def __init__(self, results: BVHQueryResults) -> None:
+        self.results = results
+        self.Query = qd.types.struct(aabb_min=qd.types.vector(3, gs.qd_float), aabb_max=qd.types.vector(3, gs.qd_float))
 
     @qd.func
-    def filter(self, i_a, i_q):
-        """
-        Filter function for FEM surface tets. Filter out tet that share vertices.
+    def is_node_hit(
+        self,
+        i_t: int,
+        i_q: int,
+        i_n: int,
+        node_min: qd.types.vector(3),
+        node_max: qd.types.vector(3),
+        query,
+        bound: float,
+    ) -> bool:
+        return func_aabb_intersects_aabb(node_min, node_max, query.aabb_min, query.aabb_max)
 
-        This is used to avoid self-collisions in FEM surface tets.
+    @qd.func
+    def is_kept(self, i_t: int, i_q: int, i_k: int, i_a: int) -> bool:
+        return True
 
-        Parameters
-        ----------
-        i_a:
-            index of the found AABB
-        i_q:
-            index of the query AABB
-        """
-        result = i_a >= i_q
-        i_av = self.fem_solver.elements_i[self.fem_solver.surface_elements[i_a]].el2v
-        i_qv = self.fem_solver.elements_i[self.fem_solver.surface_elements[i_q]].el2v
-        for i, j in qd.static(qd.ndrange(4, 4)):
-            if i_av[i] == i_qv[j]:
-                result = True
-        return result
+    @qd.func
+    def is_instance_kept(self, i_t: int, i_q: int, i_k: int) -> bool:
+        return True
+
+    @qd.func
+    def to_frame(self, query, pos: qd.types.vector(3), quat: qd.types.vector(4)):
+        quat_inv = gu.qd_inv_quat(quat)
+        aabb_min, aabb_max = gu.qd_transform_aabb(
+            query.aabb_min, query.aabb_max, trans=-gu.qd_transform_by_quat(pos, quat_inv), quat=quat_inv
+        )
+        return self.Query(aabb_min=aabb_min, aabb_max=aabb_max)
+
+    @qd.func
+    def visit_leaf(self, i_t: int, i_q: int, i_k: int, i_a: int, query, bound: float) -> float:
+        if self.is_kept(i_t, i_q, i_k, i_a):
+            n_tree_results = qd.atomic_add(self.results.trees_count[i_t], 1)
+            if n_tree_results < self.results.triplets.shape[0] // self.results.trees_count.shape[0]:
+                i_r = qd.atomic_add(self.results.count[0], 1)
+                self.results.triplets[i_r] = gs.qd_ivec3(i_t, i_a, i_q)
+        return bound
 
 
 @qd.data_oriented
-class RigidTetLBVH(LBVH):
-    """
-    RigidTetLBVH is a specialized Linear BVH for rigid tetrahedrals.
-    It extends the LBVH class to support filtering based on rigid tetrahedral elements.
+class InstancesQuery:
+    """The visitor of the instances of packed trees posed in each environment that a query reaches, walking the tree of
+    each with its inner visitor, whose query it takes.
+
+    The inner visitor tests the nodes of both levels, gates the instances through `is_instance_kept(i_t, i_q, i_k)`,
+    returns the query in the frame of an instance through `to_frame(query, pos, quat)`, and visits the elements. It
+    reads the instances (see PackedInstances) and the state holding their poses, `pos` and `quat` per instance and
+    environment.
     """
 
-    def __init__(self, coupler, aabb: AABB, max_n_query_result_per_aabb: int = 8, n_radix_sort_groups: int = 256):
-        super().__init__(aabb, max_n_query_result_per_aabb, n_radix_sort_groups)
-        self.coupler = coupler
-        self.rigid_solver = coupler.rigid_solver
+    is_instance_level = True
+
+    def __init__(self, inner, instances: PackedInstances, instances_state) -> None:
+        self.inner = inner
+        self.instances = instances
+        self.instances_state = instances_state
+        self.Query = inner.Query
 
     @qd.func
-    def filter(self, i_a, i_q):
-        """
-        Filter function for Rigid tets. Filter out tet that belong to the same link
+    def enter_instance(self, i_t: int, i_q: int, i_k: int, query, bound: float):
+        i_tree = -1
+        query_local = query
+        if self.inner.is_instance_kept(i_t, i_q, i_k):
+            i_tree = self.instances.instances_tree_idx[i_k]
+            query_local = self.inner.to_frame(
+                query, self.instances_state.pos[i_k, i_t], self.instances_state.quat[i_k, i_t]
+            )
+        return i_tree, query_local, self.instances.instances_leaf_base[i_k]
 
-        i_a: index of the found AABB
-        i_q: index of the query AABB
-        """
-        i_ag = self.coupler.rigid_volume_elems_geom_idx[i_a]
-        i_qg = self.coupler.rigid_volume_elems_geom_idx[i_q]
-        return self.coupler.rigid_collision_pair_idx[i_ag, i_qg] == -1
+
+@qd.func
+def func_bvh_query_leaves(leaves: BVHLeaves, tree: BVHTreeState, visitor: qd.template()):
+    """Query every leaf box of a set against the tree of the same index in another set (see BoxQuery)."""
+    for i_t, i_q in qd.ndrange(leaves.aabbs_min.shape[0], leaves.aabbs_min.shape[1]):
+        func_bvh_traverse(
+            i_t,
+            i_q,
+            i_root=0,
+            leaf_offset=tree.leaves_idx.shape[1] - 1,
+            leaf_base=0,
+            query=visitor.Query(aabb_min=leaves.aabbs_min[i_t, i_q], aabb_max=leaves.aabbs_max[i_t, i_q]),
+            bound=0.0,
+            tree=tree,
+            visitor=visitor,
+        )

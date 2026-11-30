@@ -9,17 +9,18 @@ Two scenes exercise the same pipeline:
   wave or already fallen behind it. Only the handful of dominoes in the travelling front stay awake.
 
 While a body is awake the full constraint solve runs for its island; once it hibernates that island is skipped by
-forward kinematics, forward dynamics, integration, and the constraint solve. The step rate is streamed to a live plot
+forward kinematics, forward dynamics, integration, and the constraint solve. The viewer colors every body by island and
+fades the sleeping ones. The step rate of the physics alone, read from the scene's timings, is streamed to a live plot
 and, with --record, both the scene and the plot are saved to video.
 """
 
 import argparse
+import math
 import os
-import time
 
 import genesis as gs
 from genesis.utils.misc import qd_to_numpy
-from genesis.utils.tools import FPSTracker
+from genesis.utils.tools import RunningMean
 
 
 RECORDING_FPS = 30
@@ -27,9 +28,9 @@ RECORDING_FPS = 30
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-s", "--scene", choices=("ducks", "dominos"), default="ducks", help="Which showcase to run.")
-    parser.add_argument("-v", "--vis", action="store_true", help="Show the interactive viewer.")
-    parser.add_argument("-r", "--record", action="store_true", help="Record the scene and step-rate plot to video.")
+    parser.add_argument("--scene", choices=("ducks", "dominos"), default="ducks", help="Which showcase to run")
+    parser.add_argument("-v", "--vis", action="store_true", help="Show the interactive viewer")
+    parser.add_argument("-r", "--record", action="store_true", help="Record the scene and step-rate plot to video")
     args = parser.parse_args()
 
     # Hibernation runs on field storage (performance_mode) and shows its benefit on CPU, where skipping sleeping
@@ -45,9 +46,15 @@ def main():
             gravity=(0.0, 0.0, -9.81),
         ),
         rigid_options=gs.options.RigidOptions(
-            use_contact_island=True,
-            use_hibernation=True,
             max_collision_pairs=3000,
+            use_hibernation=True,
+            vis=gs.options.RigidVisOptions(
+                islands=True,
+                hibernation=True,
+            ),
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         profiling_options=gs.options.ProfilingOptions(
             show_FPS=False,
@@ -76,7 +83,6 @@ def main():
                             pos=(i * spacing - offset, j * spacing - offset, z_floor + k * layer_gap),
                             euler=(90.0, 0.0, (i * 37 + j * 53 + k * 71) % 360),
                         ),
-                        vis_mode="collision",
                     )
         camera_pos = (0.8 * n_side * spacing, 0.8 * n_side * spacing, 0.5 * n_side * spacing)
         camera_lookat = (0.0, 0.0, -0.1 * n_side * spacing)
@@ -84,8 +90,9 @@ def main():
         # One MJCF entity whose worldbody holds the ground plane and a chain of free-body dominoes; the leading domino
         # is tilted so gravity alone kicks off the cascade.
         scene.add_entity(
-            gs.morphs.MJCF(file="xml/dominos.xml"),
-            vis_mode="collision",
+            gs.morphs.MJCF(
+                file="xml/dominos.xml",
+            ),
         )
         camera_pos = (1.2, -2.2, 1.6)
         camera_lookat = (1.2, 0.0, 0.0)
@@ -98,58 +105,52 @@ def main():
             lookat=camera_lookat,
             fov=45,
             GUI=False,
+            debug=True,
         )
 
     # Two correlated signals streamed to a live plot: the step rate climbs as bodies fall asleep, and the number of
     # awake bodies tracks the moving collision front. The second subplot makes the FPS <-> hibernation link explicit.
-    fps_tracker = FPSTracker(n_envs=0, alpha=0.0)
-    step_rate = [0.0]
-    n_awake = [0]
+    plot_values = {"step_rate": [math.nan], "awake_bodies": [0]}
 
     def plot_data():
-        return {"step_rate": [step_rate[0]], "awake_bodies": [n_awake[0]]}
+        return plot_values
 
-    scene.start_recording(
+    scene.add_recorder(
         plot_data,
         gs.recorders.MPLLinePlot(
-            title="Islands + hibernation",
             labels={"step_rate": ["steps/s"], "awake_bodies": ["awake bodies"]},
-            hz=RECORDING_FPS,
             history_length=10000,
-            save_to_filename=f"hibernation_{args.scene}_fps.mp4" if args.record else None,
+            hz=RECORDING_FPS,
+            title="Islands + hibernation",
+            y_log_scale=("step_rate",),
+            save_to_filename=f"out/hibernation_{args.scene}_fps.mp4" if args.record else None,
         ),
     )
 
     scene.build(n_envs=1)
 
     n_bodies = sum(1 for link in scene.rigid_solver.links if link.n_dofs > 0)
-    n_awake[0] = n_bodies
+    plot_values["awake_bodies"][0] = n_bodies
 
-    # camera.start_recording stores each rendered frame and encodes them all at stop_recording, so rendering never
-    # enters the timed region and the reported step rate stays the physics-only rate.
     if args.record:
-        camera.start_recording()
-    sim_clock = 0.0
+        camera.start_recording(save_to_filename=f"out/hibernation_{args.scene}.mp4", fps=RECORDING_FPS)
     # Long enough to show the full settle (ducks) or the whole travelling cascade and its re-sleep (dominos).
     sim_seconds = 7.0 if args.scene == "ducks" else 9.0
     n_steps = int(sim_seconds / dt) if "PYTEST_VERSION" not in os.environ else 5
-    render_every = max(1, round((1.0 / dt) / RECORDING_FPS))
-    for i_step in range(n_steps):
-        tic = time.perf_counter()
+    # The step rate of the physics alone, averaged over a fifth of a simulated second and undefined until that much
+    # has run
+    physics_time = RunningMean(window=round(0.2 / dt))
+    for _ in range(n_steps):
         scene.step()
-        sim_clock += time.perf_counter() - tic
-        measured = fps_tracker.step(sim_clock)
-        if measured is not None:
-            step_rate[0] = measured
-        # Read the awake count outside the timed region so it does not enter the reported step rate.
-        n_awake[0] = n_bodies - int(qd_to_numpy(scene.rigid_solver.links_state.is_hibernated, transpose=True).sum())
-        if args.record and i_step % render_every == 0:
-            camera.render()
+        physics_time.update(scene.timings["physics"])
+        plot_values["step_rate"][0] = 1.0 / physics_time.value
+        plot_values["awake_bodies"][0] = n_bodies - qd_to_numpy(scene.rigid_solver.dyn_state.links.is_hibernated).sum()
     if args.record:
-        camera.stop_recording(save_to_filename=f"hibernation_{args.scene}.mp4", fps=30)
+        camera.stop_recording()
 
     gs.logger.info(
-        f"{n_bodies - n_awake[0]}/{n_bodies} bodies hibernated; final step rate {step_rate[0]:,.0f} steps/s."
+        f"{n_bodies - plot_values['awake_bodies'][0]}/{n_bodies} bodies hibernated; "
+        f"final step rate {plot_values['step_rate'][0]:,.0f} steps/s."
     )
 
 

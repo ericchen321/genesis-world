@@ -8,41 +8,43 @@ rigid object / MPM object / FEM object.
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal
-from typing_extensions import Self
+from typing import Annotated, Any, ClassVar, Literal, Self
 
 import numpy as np
+
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
 import genesis as gs
+import genesis.ext.urdfpy as urdfpy
 import genesis.utils.geom as gu
 import genesis.utils.mjcf as mju
 import genesis.utils.misc as mu
 import genesis.utils.urdf as uu
-import genesis.ext.urdfpy as urdfpy
+from genesis.constants import (
+    GLTF_FORMATS,
+    MJCF_FORMAT,
+    URDF_FORMAT,
+    USD_FORMATS,
+    XACRO_FORMAT,
+    XML_ROOT_TAG_TO_FORMAT,
+)
 from genesis.typing import (
+    FGridArrayType,
     FrozenDictType,
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
+    PositiveVec2FType,
     StrArrayType,
     UnitVec3FType,
     UnitVec4FType,
     Vec2IType,
-    PositiveVec2FType,
     Vec3FType,
 )
+from genesis.utils import serialization
 
 from .misc import CoacdOptions
 from .options import Options
-
-URDF_FORMAT = ".urdf"
-XACRO_FORMAT = ".xacro"
-MJCF_FORMAT = ".xml"
-GLTF_FORMATS = (".glb", ".gltf")
-MESH_FORMATS = (".obj", ".stl", ".dae", *GLTF_FORMATS)
-TET_MESH_FORMAT = ".mesh"
-USD_FORMATS = (".usd", ".usda", ".usdc", ".usdz")
 
 
 class TetGenMixin(Options):
@@ -95,11 +97,11 @@ class Morph(Options):
         world-frame shift, and when the orientation is identity it simply adds to `pos`. Defaults to (0.0, 0.0, 0.0).
     offset_euler : tuple, shape (3,), optional
         The orientation offset `offset_quat` given as an euler angle in degrees (scipy extrinsic x-y-z convention).
-        Setting both `offset_euler` and `offset_quat` raises an error. Defaults to None.
+        Mutually exclusive with `offset_quat`. Defaults to None.
     offset_quat : tuple, shape (4,), optional
         A fixed orientation offset (w-x-y-z convention); see `offset_pos` for how it compounds with `pos`/`quat` to
         form the world pose. Up-axis conversions (e.g. loading a Z-up asset) are stored here.
-        Defaults to (1.0, 0.0, 0.0, 0.0).
+        Mutually exclusive with `offset_euler`. Defaults to None.
     visualization : bool, optional
         Whether the entity needs to be visualized. Set it to False if you need a invisible object only for collision
         purposes. Defaults to True. `visualization` and `collision` cannot both be False.
@@ -108,8 +110,7 @@ class Morph(Options):
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False. **This is only used for RigidEntity.**
     requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to False.
-        **This is only used for RigidEntity.**
+        This parameter is deprecated.
     is_free : bool, optional
         This parameter is deprecated.
     """
@@ -120,11 +121,9 @@ class Morph(Options):
     quat: UnitVec4FType | None = None
     offset_pos: Vec3FType = (0.0, 0.0, 0.0)
     offset_euler: Vec3FType | None = Field(default=None, exclude=True, repr=False)
-    offset_quat: UnitVec4FType = (1.0, 0.0, 0.0, 0.0)
+    offset_quat: UnitVec4FType | None = None
     visualization: StrictBool = True
     collision: StrictBool = True
-    requires_jac_and_IK: StrictBool = False
-    enable_custom_vverts: StrictBool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -132,6 +131,8 @@ class Morph(Options):
         is_free = data.pop("is_free", None)
         if is_free is not None:
             gs.logger.warning("'is_free' is deprecated and will be removed in the future.")
+        if data.pop("requires_jac_and_IK", None) is not None:
+            gs.logger.warning("'requires_jac_and_IK' is deprecated and has no effect.")
         euler = data.get("euler")
         quat = data.get("quat")
         if euler is not None and quat is not None:
@@ -141,10 +142,17 @@ class Morph(Options):
         elif quat is None:
             data["quat"] = (1.0, 0.0, 0.0, 0.0)
         offset_euler = data.get("offset_euler")
-        if offset_euler is not None and data.get("offset_quat") is not None:
-            gs.raise_exception("'offset_euler' and 'offset_quat' cannot both be set.")
+        offset_quat = data.get("offset_quat")
         if offset_euler is not None:
-            data["offset_quat"] = tuple(gu.xyz_to_quat(np.array(offset_euler), rpy=True, degrees=True))
+            euler_quat = gu.xyz_to_quat(np.array(offset_euler), rpy=True, degrees=True)
+            # A quaternion and its negation encode the same rotation, so accept either sign.
+            if offset_quat is not None and not (
+                np.allclose(offset_quat, euler_quat, atol=gs.EPS) or np.allclose(offset_quat, -euler_quat, atol=gs.EPS)
+            ):
+                gs.raise_exception("'offset_euler' and 'offset_quat' cannot both be set.")
+            data["offset_quat"] = tuple(euler_quat)
+        elif offset_quat is None:
+            data["offset_quat"] = (1.0, 0.0, 0.0, 0.0)
         return data
 
     def model_post_init(self, context: Any) -> None:
@@ -192,9 +200,6 @@ class Primitive(Morph):
     collision : bool, optional
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False. **This is only used for RigidEntity.**
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics.
-        Defaults to False. **This is only used for RigidEntity.**
     fixed : bool, optional
         Whether the primitive should be fixed. Defaults to False. **This is only used for RigidEntity.**
     batch_fixed_verts : bool, optional
@@ -245,9 +250,6 @@ class Box(Primitive, TetGenMixin):
     collision : bool, optional
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False. **This is only used for RigidEntity.**
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to False.
-        **This is only used for RigidEntity.**
     fixed : bool, optional
         Whether the primitive should be fixed. Defaults to False. **This is only used for RigidEntity.**
     batch_fixed_verts : bool, optional
@@ -337,9 +339,6 @@ class Cylinder(Primitive, TetGenMixin):
     collision : bool, optional
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False. **This is only used for RigidEntity.**
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to False.
-        **This is only used for RigidEntity.**
     fixed : bool, optional
         Whether the primitive should be fixed. Defaults to False. **This is only used for RigidEntity.**
     batch_fixed_verts : bool, optional
@@ -402,9 +401,6 @@ class Sphere(Primitive, TetGenMixin):
     collision : bool, optional
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False. **This is only used for RigidEntity.**
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to False.
-        **This is only used for RigidEntity.**
     fixed : bool, optional
         Whether the primitive should be fixed. Defaults to False. **This is only used for RigidEntity.**
     batch_fixed_verts : bool, optional
@@ -499,11 +495,6 @@ class Plane(Primitive):
             gs.raise_exception("Plane `fixed` must be True.")
         super().__init__(fixed=True, **data)
 
-        if self.requires_jac_and_IK:
-            gs.raise_exception("`requires_jac_and_IK` must be False for `Plane`.")
-        if self.enable_custom_vverts:
-            gs.raise_exception("`enable_custom_vverts` must be False for `Plane`.")
-
 
 ############################ Mesh ############################
 
@@ -514,8 +505,9 @@ class FileMorph(Morph):
 
     Parameters
     ----------
-    file : str
-        The path to the file.
+    file : str or xml.etree.ElementTree.Element
+        The path to the file. An MJCF or URDF description built in memory is accepted as XML content in place of
+        the path, either as a string or as an element tree.
     scale : float or tuple, optional
         The scaling factor for the size of the entity. If a float, it scales uniformly.
         If a 3-tuple, it scales along each axis. Defaults to 1.0.
@@ -538,6 +530,14 @@ class FileMorph(Morph):
         0 is losseless. 2 preserves all features of the original geometry. 5 may significantly alters the original
         geometry if necessary. 8 does what needs to be done at all costs. Defaults to 2.
         **This is only used for RigidEntity.**
+    watertighten : int, optional
+        Aggressiveness of the watertight wrap built for a non-convex (``convexify=False``) collision mesh, as an
+        integer from 0 to 8 on the same scale as ``decimate_aggressiveness``. The wrap closes an open or
+        self-intersecting mesh into the single watertight surface a grid signed distance field requires, decimating
+        it under a feature-preserving cost cutoff. 0 bypasses the wrap (mesh kept as-is), higher values collapse more
+        of it, and 8 is the strongest decimation the cutoff still allows (every level stays watertight and preserves
+        the closed shape rather than collapsing thin cross-sections). ``None`` skips watertightening altogether.
+        Defaults to 5. **This is only used for RigidEntity.**
     convexify : bool, optional
         Whether to convexify the entity. When convexify is True, all the meshes in the entity will each be converted
         to a set of convex hulls. The mesh will be decomposed into multiple convex components if the convex hull is not
@@ -562,9 +562,11 @@ class FileMorph(Morph):
     align : bool, optional
         Whether to reframe root links so that the link origin coincides with the center of mass and its axes are
         aligned with the principal axes of inertia. This makes the inertia tensor diagonal, which improves numerical
-        stability. Only applies to root (floating-base) links. Uses file-specified inertia if valid (and
-        ``recompute_inertia=False``), otherwise computes from geometry. Defaults to None, which resolves to True
-        for basic rigid objects (entities with only a root free joint and no articulated descendants), False otherwise.
+        stability. The frame is then the solver's to keep, so the center of mass and the inertia of such a link cannot
+        be written once the scene is built; set it to False to keep the authored frame and write them at runtime. Only
+        applies to root (floating-base) links. Uses file-specified inertia if valid (and ``recompute_inertia=False``),
+        otherwise computes from geometry. Defaults to None, which resolves to True for basic rigid objects (entities
+        with only a root free joint and no articulated descendants), False otherwise.
         **This is only used for RigidEntity.**
     file_meshes_are_zup : bool, optional
         Defines if the mesh files are expressed in a Z-up or Y-up coordinate system. If set to true, meshes are loaded
@@ -580,9 +582,6 @@ class FileMorph(Morph):
     batch_fixed_verts : bool, optional
         Whether to batch fixed vertices. This will allow setting env-specific poses to fixed geometries, at the cost of
         significantly increasing memory usage. Default to true. **This is only used for RigidEntity.**
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to False.
-        **This is only used for RigidEntity.**
     """
 
     # Shown in the repr header via __repr_name__ (a bounded identifier for in-memory descriptions), so it is kept out
@@ -592,7 +591,7 @@ class FileMorph(Morph):
     decimate: StrictBool | None = None
     decimate_face_num: PositiveInt = 500
     decimate_aggressiveness: StrictInt = Field(default=2, ge=0, le=8)
-    watertighten: StrictInt | None = Field(default=7, ge=0, le=8)
+    watertighten: StrictInt | None = Field(default=5, ge=0, le=8)
     convexify: StrictBool | None = None
     decompose_object_error_threshold: float = Field(default=0.15, ge=0, allow_inf_nan=True)
     decompose_robot_error_threshold: float = Field(default=float("inf"), ge=0, allow_inf_nan=True)
@@ -615,6 +614,8 @@ class FileMorph(Morph):
             data["coacd_options"] = CoacdOptions()
 
         file = data.get("file", "")
+        if isinstance(file, os.PathLike):
+            file = data["file"] = str(file)
         if isinstance(file, str) and file:
             # Inline XML content (a description built in-memory) parses directly and is passed through untouched to the
             # loader. A path string does not parse as XML and is resolved against the working and assets directories.
@@ -627,6 +628,12 @@ class FileMorph(Morph):
                 if not os.path.exists(abs_file):
                     gs.raise_exception(f"File not found in either current directory or assets directory: '{file}'.")
                 data["file"] = abs_file
+        elif isinstance(file, (ET.Element, ET.ElementTree)):
+            # An element tree is XML content by construction, so it is serialized to the inline string form the loaders
+            # read without the parse round-trip above.
+            if isinstance(file, ET.ElementTree):
+                file = file.getroot()
+            data["file"] = ET.tostring(file, encoding="unicode")
 
         return data
 
@@ -681,7 +688,12 @@ class FileMorph(Morph):
     def is_format(self, format):
         if not isinstance(self.file, (str, os.PathLike)):
             return False
-        return str(self.file).lower().endswith(format)
+        # Inline XML content is identified by its root tag rather than a file extension.
+        try:
+            root_tag = ET.fromstring(self.file).tag
+        except (ET.ParseError, TypeError):
+            return str(self.file).lower().endswith(format)
+        return XML_ROOT_TAG_TO_FORMAT.get(root_tag) == format
 
 
 class Mesh(FileMorph, TetGenMixin):
@@ -720,6 +732,14 @@ class Mesh(FileMorph, TetGenMixin):
         0 is losseless. 2 preserves all features of the original geometry. 5 may significantly alters the original
         geometry if necessary. 8 does what needs to be done at all costs. Defaults to 5.
         **This is only used for RigidEntity.**
+    watertighten : int, optional
+        Aggressiveness of the watertight wrap built for a non-convex (``convexify=False``) collision mesh, as an
+        integer from 0 to 8 on the same scale as ``decimate_aggressiveness``. The wrap closes an open or
+        self-intersecting mesh into the single watertight surface a grid signed distance field requires, decimating
+        it under a feature-preserving cost cutoff. 0 bypasses the wrap (mesh kept as-is), higher values collapse more
+        of it, and 8 is the strongest decimation the cutoff still allows (every level stays watertight and preserves
+        the closed shape rather than collapsing thin cross-sections). ``None`` skips watertightening altogether.
+        Defaults to 5. **This is only used for RigidEntity.**
     convexify : bool, optional
         Whether to convexify the entity. When convexify is True, all the meshes in the entity will each be converted
         to a set of convex hulls. The mesh with be decomposed into multiple convex components if a single one is not
@@ -750,9 +770,6 @@ class Mesh(FileMorph, TetGenMixin):
     collision : bool, optional
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False. **This is only used for RigidEntity.**
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to False.
-        **This is only used for RigidEntity.**
     parse_glb_with_zup : bool, optional
         This parameter is deprecated, see file_meshes_are_zup.
     file_meshes_are_zup : bool, optional
@@ -828,11 +845,9 @@ class Mesh(FileMorph, TetGenMixin):
                     "'offset_quat'. Consider fixing your asset to use the standard Y-up convention instead."
                 )
                 y_up_quat = (1.0, -1.0, 0.0, 0.0)
-                self.offset_quat = tuple(
-                    gu.transform_quat_by_quat(
-                        np.array(y_up_quat, dtype=gs.np_float), np.array(self.offset_quat, dtype=gs.np_float)
-                    )
-                )
+                # Composed in double precision whatever the simulation precision, as every option value is, so the
+                # description reads back unchanged from a file
+                self.offset_quat = tuple(gu.transform_quat_by_quat(np.array(y_up_quat), np.array(self.offset_quat)))
                 if self.scale is not None:
                     scale_arr = np.atleast_1d(np.array(self.scale))
                     if scale_arr.size == 3:
@@ -845,17 +860,15 @@ class Mesh(FileMorph, TetGenMixin):
 
 
 class TetMesh(FileMorph):
-    """
-    Morph loaded from a pre-tetrahedralized volumetric mesh file.
+    """Load a Medit .mesh asset with its authored tetrahedra and vertex indices.
 
-    This FEM morph imports vertices, tetrahedra, and optional surface triangles from ``.mesh`` directly, without
-    TetGen options or re-tetrahedralization.
+    Use this morph with volumetric FEM materials. The solver uses the tetrahedral topology from the file.
     """
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
-        if not self.is_format(TET_MESH_FORMAT):
-            gs.raise_exception(f"Expected `{TET_MESH_FORMAT}` extension for volumetric mesh file: {self.file}")
+        if not self.is_format(".mesh"):
+            gs.raise_exception(f"Expected a '.mesh' file for a TetMesh morph, got {self.file!r}.")
 
 
 class MeshSet(Mesh):
@@ -895,8 +908,8 @@ class MJCF(FileMorph):
 
     Parameters
     ----------
-    file : str
-        The path to the file.
+    file : str or xml.etree.ElementTree.Element
+        The path to the MJCF file, or the MJCF content itself as a string or an element tree.
     scale : float or tuple, optional
         The scaling factor for the size of the entity. If a float, it scales uniformly.
         If a 3-tuple, it scales along each axis. Defaults to 1.0.
@@ -922,6 +935,14 @@ class MJCF(FileMorph):
         0 is losseless. 2 preserves all features of the original geometry. 5 may significantly alters the original
         geometry if necessary. 8 does what needs to be done at all costs. Defaults to 5.
         **This is only used for RigidEntity.**
+    watertighten : int, optional
+        Aggressiveness of the watertight wrap built for a non-convex (``convexify=False``) collision mesh, as an
+        integer from 0 to 8 on the same scale as ``decimate_aggressiveness``. The wrap closes an open or
+        self-intersecting mesh into the single watertight surface a grid signed distance field requires, decimating
+        it under a feature-preserving cost cutoff. 0 bypasses the wrap (mesh kept as-is), higher values collapse more
+        of it, and 8 is the strongest decimation the cutoff still allows (every level stays watertight and preserves
+        the closed shape rather than collapsing thin cross-sections). ``None`` skips watertightening altogether.
+        Defaults to 5. **This is only used for RigidEntity.**
     convexify : bool, optional
         Whether to convexify the entity. When convexify is True, all the meshes in the entity will each be converted
         to a set of convex hulls. The mesh with be decomposed into multiple convex components if a single one is not
@@ -955,8 +976,6 @@ class MJCF(FileMorph):
     collision : bool, optional
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False.
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to True.
     batch_fixed_verts : bool, optional
         Whether to batch fixed vertices. This will allow setting env-specific poses to fixed geometries, at the cost of
         significantly increasing memory usage. Default to true. **This is only used for RigidEntity.**
@@ -965,14 +984,19 @@ class MJCF(FileMorph):
         aligned with the principal axes of inertia. Only applies to root (floating-base) links. Default to False.
         **This is only used for RigidEntity.**
     default_armature : float, optional
-        Default rotor inertia of the actuators. In practice it is applied to all joints regardless of whether they are
-        actuated. None to disable. Default to 0.1.
+        Default rotor inertia of the actuators. It applies to every revolute or prismatic joint moving a link on its own
+        whose armature the model file leaves at zero, regardless of whether it is actuated, and an authored armature is
+        kept as it is. The rotor inertia stabilises the constraint solve and damps the joint response, at the cost of
+        inertia the real actuator may lack, which slows every such joint down. None to disable. Defaults to 0.1 if
+        MuJoCo compatibility is disabled on the rigid solver, None otherwise.
+    exclude_ground_plane : bool, optional
+        Whether to exclude plane geometries authored directly under the MJCF worldbody if any. Defaults to False.
     """
 
     pos: Vec3FType | None = None
     quat: UnitVec4FType | None = None
-    requires_jac_and_IK: StrictBool = True
     default_armature: float | None = Field(default=0.1, ge=0)
+    exclude_ground_plane: StrictBool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -986,18 +1010,18 @@ class MJCF(FileMorph):
         return data
 
     def model_post_init(self, context: Any) -> None:
-        # Inline XML content parses directly and bypasses the file extension check.
-        try:
-            ET.fromstring(self.file)
-            is_inline_xml = True
-        except (ET.ParseError, TypeError):
-            is_inline_xml = False
-        if not is_inline_xml and not self.is_format(MJCF_FORMAT):
+        if not self.is_format(MJCF_FORMAT):
             gs.raise_exception(f"Expected `{MJCF_FORMAT}` extension for MJCF file: {self.file}")
 
     def _identifier(self) -> str:
-        if isinstance(self.file, str) and (name := mju.get_model_name(self.file)):
-            return name
+        # A morph outlives the file it came from, because the entity builds only once. An unreadable file falls back
+        # to the identifier of the morph type.
+        if isinstance(self.file, str):
+            try:
+                if name := mju.get_model_name(self.file):
+                    return name
+            except (ET.ParseError, OSError):
+                pass
         return super()._identifier()
 
 
@@ -1022,8 +1046,8 @@ class URDF(FileMorph):
 
     Parameters
     ----------
-    file : str
-        The path to the file.
+    file : str or xml.etree.ElementTree.Element
+        The path to the URDF file, or the URDF content itself as a string or an element tree.
     scale : float or tuple, optional
         The scaling factor for the size of the entity. If a float, it scales uniformly.
         If a 3-tuple, it scales along each axis. Defaults to 1.0.
@@ -1048,6 +1072,14 @@ class URDF(FileMorph):
         0 is losseless. 2 preserves all features of the original geometry. 5 may significantly alters the original
         geometry if necessary. 8 does what needs to be done at all costs. Defaults to 5.
         **This is only used for RigidEntity.**
+    watertighten : int, optional
+        Aggressiveness of the watertight wrap built for a non-convex (``convexify=False``) collision mesh, as an
+        integer from 0 to 8 on the same scale as ``decimate_aggressiveness``. The wrap closes an open or
+        self-intersecting mesh into the single watertight surface a grid signed distance field requires, decimating
+        it under a feature-preserving cost cutoff. 0 bypasses the wrap (mesh kept as-is), higher values collapse more
+        of it, and 8 is the strongest decimation the cutoff still allows (every level stays watertight and preserves
+        the closed shape rather than collapsing thin cross-sections). ``None`` skips watertightening altogether.
+        Defaults to 5. **This is only used for RigidEntity.**
     convexify : bool, optional
         Whether to convexify the entity. When convexify is True, all the meshes in the entity will each be converted
         to a set of convex hulls. The mesh with be decomposed into multiple convex components if a single one is not
@@ -1081,17 +1113,15 @@ class URDF(FileMorph):
     collision : bool, optional
         Whether the entity needs to be considered for collision checking. Defaults to True.
         `visualization` and `collision` cannot both be False.
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to True.
     fixed : bool, optional
         Whether the baselink of the entity should be fixed. Defaults to False.
     batch_fixed_verts : bool, optional
         Whether to batch fixed vertices. This will allow setting env-specific poses to fixed geometries, at the cost of
         significantly increasing memory usage. Default to true. **This is only used for RigidEntity.**
     prioritize_urdf_material : bool, optional
-        Sometimes a geom in a urdf file will be assigned a color, and the geom asset file also contains its own visual
-        material. This parameter controls whether to prioritize the URDF-defined material over the asset's own material.
-        Defaults to False.
+        Sometimes a geom in a urdf file will be assigned a color or a texture, and the geom asset file also contains its
+        own visual material. This parameter controls whether to prioritize the URDF-defined material over the asset's
+        own material. Defaults to False.
     merge_fixed_links : bool, optional
         Whether to merge links connected via a fixed joint. Defaults to True.
     links_to_keep : list of str, optional
@@ -1101,8 +1131,11 @@ class URDF(FileMorph):
         aligned with the principal axes of inertia. Only applies to root (floating-base) links. Default to False.
         **This is only used for RigidEntity.**
     default_armature : float, optional
-        Default rotor inertia of the actuators. In practice it is applied to all joints regardless of whether they are
-        actuated. None to disable. Default to 0.1.
+        Default rotor inertia of the actuators. It applies to every revolute or prismatic joint moving a link on its own
+        whose armature the model file leaves at zero, regardless of whether it is actuated, and an authored armature is
+        kept as it is. The rotor inertia stabilises the constraint solve and damps the joint response, at the cost of
+        inertia the real actuator may lack, which slows every such joint down. None to disable. Defaults to 0.1 if
+        MuJoCo compatibility is disabled on the rigid solver, None otherwise.
     xacro_args : dict, optional
         Key-value pairs to override ``xacro:arg`` declarations in the xacro file
         (e.g. ``{"use_sim": "true", "arm_length": "0.5"}``). Only used for ``.xacro`` files. Defaults to ``{}``.
@@ -1110,7 +1143,6 @@ class URDF(FileMorph):
 
     fixed: StrictBool = False
     prioritize_urdf_material: StrictBool = False
-    requires_jac_and_IK: StrictBool = True
     merge_fixed_links: StrictBool = True
     links_to_keep: StrArrayType = ()
     default_armature: float | None = Field(default=0.1, ge=0)
@@ -1127,9 +1159,7 @@ class URDF(FileMorph):
         return data
 
     def model_post_init(self, context: Any) -> None:
-        if self.is_format(XACRO_FORMAT):
-            self.file = uu.load_xacro(self.file, self.xacro_args)
-        elif not self.is_format(URDF_FORMAT):
+        if not (self.is_format(URDF_FORMAT) or self.is_format(XACRO_FORMAT)):
             gs.raise_exception(f"Expected `{URDF_FORMAT}` or `{XACRO_FORMAT}` extension for URDF file: {self.file}")
 
     def is_format(self, format):
@@ -1181,6 +1211,14 @@ class Drone(FileMorph):
         0 is losseless. 2 preserves all features of the original geometry. 5 may significantly alters the original
         geometry if necessary. 8 does what needs to be done at all costs. Defaults to 5.
         **This is only used for RigidEntity.**
+    watertighten : int, optional
+        Aggressiveness of the watertight wrap built for a non-convex (``convexify=False``) collision mesh, as an
+        integer from 0 to 8 on the same scale as ``decimate_aggressiveness``. The wrap closes an open or
+        self-intersecting mesh into the single watertight surface a grid signed distance field requires, decimating
+        it under a feature-preserving cost cutoff. 0 bypasses the wrap (mesh kept as-is), higher values collapse more
+        of it, and 8 is the strongest decimation the cutoff still allows (every level stays watertight and preserves
+        the closed shape rather than collapsing thin cross-sections). ``None`` skips watertightening altogether.
+        Defaults to 5. **This is only used for RigidEntity.**
     convexify : bool, optional
         Whether to convexify the entity. When convexify is True, all the meshes in the entity will each be converted
         to a set of convex hulls. The mesh with be decomposed into multiple convex components if a single one is not
@@ -1214,9 +1252,9 @@ class Drone(FileMorph):
     collision : bool, optional
         **NB**: Drone doesn't support collision checking for now.
     prioritize_urdf_material : bool, optional
-        Sometimes a geom in a urdf file will be assigned a color, and the geom asset file also contains its own visual
-        material. This parameter controls whether to prioritize the URDF-defined material over the asset's own material.
-        Defaults to False.
+        Sometimes a geom in a urdf file will be assigned a color or a texture, and the geom asset file also contains its
+        own visual material. This parameter controls whether to prioritize the URDF-defined material over the asset's
+        own material. Defaults to False.
     model : str, optional
         The model of the drone. Defaults to 'CF2X'. Supported models are 'CF2X', 'CF2P', and 'RACE'.
     COM_link_name : str, optional
@@ -1234,8 +1272,11 @@ class Drone(FileMorph):
     links_to_keep : list of str, optional
         A list of link names that should not be skipped during link merging. Defaults to ().
     default_armature : float, optional
-        Default rotor inertia of the actuators. In practice it is applied to all joints regardless of whether they are
-        actuated. None to disable. Default to 0.1.
+        Default rotor inertia of the actuators. It applies to every revolute or prismatic joint moving a link on its own
+        whose armature the model file leaves at zero, regardless of whether it is actuated, and an authored armature is
+        kept as it is. The rotor inertia stabilises the constraint solve and damps the joint response, at the cost of
+        inertia the real actuator may lack, which slows every such joint down. None to disable. Defaults to 0.1 if
+        MuJoCo compatibility is disabled on the rigid solver, None otherwise.
     default_base_ang_damping_scale : float, optional
         Default angular damping applied on the floating base that will be rescaled by the total mass.
         None to disable. Default to 1e-5.
@@ -1337,7 +1378,7 @@ class Terrain(Morph):
     subterrain_types : str or 2D list of str, optional
         The types of subterrains to generate. If a string, it will be repeated for all subterrains.
         If a 2D list, it should have the same shape as `n_subterrains`.
-    height_field : array-like, optional
+    height_field : array-like or torch.Tensor, optional
         The height field to generate the terrain. If specified, all other configurations will be ignored.
         Defaults to None.
     name : str, optional
@@ -1365,7 +1406,7 @@ class Terrain(Morph):
         ["pyramid_sloped_terrain", "discrete_obstacles_terrain", "wave_terrain"],
         ["random_uniform_terrain", "pyramid_stairs_terrain", "sloped_terrain"],
     ]
-    height_field: Any = None
+    height_field: FGridArrayType | None = None
     name: str | None = None
     subterrain_parameters: dict[str, dict] | None = None
 
@@ -1410,11 +1451,6 @@ class Terrain(Morph):
 
     def model_post_init(self, context: Any) -> None:
         if self.height_field is not None:
-            try:
-                if np.array(self.height_field).ndim != 2:
-                    gs.raise_exception("`height_field` should be a 2D array.")
-            except Exception:
-                gs.raise_exception("`height_field` should be array-like to be converted to np.ndarray.")
             return
 
         if not isinstance(self.subterrain_types, str):
@@ -1523,6 +1559,14 @@ class USD(FileMorph):
         0 is losseless. 2 preserves all features of the original geometry. 5 may significantly alters the original
         geometry if necessary. 8 does what needs to be done at all costs. Defaults to 2.
         **This is only used for RigidEntity.**
+    watertighten : int, optional
+        Aggressiveness of the watertight wrap built for a non-convex (``convexify=False``) collision mesh, as an
+        integer from 0 to 8 on the same scale as ``decimate_aggressiveness``. The wrap closes an open or
+        self-intersecting mesh into the single watertight surface a grid signed distance field requires, decimating
+        it under a feature-preserving cost cutoff. 0 bypasses the wrap (mesh kept as-is), higher values collapse more
+        of it, and 8 is the strongest decimation the cutoff still allows (every level stays watertight and preserves
+        the closed shape rather than collapsing thin cross-sections). ``None`` skips watertightening altogether.
+        Defaults to 5. **This is only used for RigidEntity.**
     convexify : bool, optional
         Whether to convexify the entity. When convexify is True, all the meshes in the entity will each be converted
         to a set of convex hulls. The mesh will be decomposed into multiple convex components if the convex hull is not
@@ -1562,12 +1606,11 @@ class USD(FileMorph):
     batch_fixed_verts : bool, optional
         Whether to batch fixed vertices. This will allow setting env-specific poses to fixed geometries, at the cost of
         significantly increasing memory usage. Default to true. **This is only used for RigidEntity.**
-    requires_jac_and_IK : bool, optional
-        Whether this morph, if created as `RigidEntity`, requires jacobian and inverse kinematics. Defaults to False.
-        **This is only used for RigidEntity.**
     default_armature : float, optional
-        Default rotor inertia of the actuators. In practice it is applied to all joints regardless of whether they are
-        actuated. None to disable. Default to 0.1.
+        Default rotor inertia of the actuators. It applies to every revolute or prismatic joint moving a link on its own
+        whose armature the model file leaves at zero, regardless of whether it is actuated, and an authored armature is
+        kept as it is. The rotor inertia stabilises the constraint solve and damps the joint response, at the cost of
+        inertia the real actuator may lack, which slows every such joint down. None to disable. Defaults to 0.1.
 
     Joint Dynamics Options
     ----------------------
@@ -1580,11 +1623,13 @@ class USD(FileMorph):
         If no matching attribute is found, Genesis default (0.0) is used.
         Defaults to ["physxJoint:armature", "physics:armature", "armature"].
     revolute_joint_stiffness_attr_candidates : List[str], optional
-        List of candidate attribute names for revolute joint stiffness. The parser will try these in order.
+        List of candidate attribute names for revolute joint stiffness, in torque / deg.
+        The parser will try these in order.
         If no matching attribute is found, Genesis default (0.0) is used.
         Defaults to ["physxLimit:angular:stiffness", "physics:stiffness", "stiffness"].
     revolute_joint_damping_attr_candidates : List[str], optional
-        List of candidate attribute names for revolute joint damping. The parser will try these in order.
+        List of candidate attribute names for revolute joint damping, in torque * s / deg.
+        The parser will try these in order.
         If no matching attribute is found, Genesis default (0.0) is used.
         Defaults to ["physxLimit:angular:damping", "physics:angular:damping", "angular:damping"].
     prismatic_joint_stiffness_attr_candidates : List[str], optional
@@ -1625,8 +1670,6 @@ class USD(FileMorph):
     ----------------
     prim_path : str, optional
         The parsing target prim path. Defaults to None.
-    usd_ctx : Any, optional
-        The parser context. Defaults to None.
     """
 
     # Mesh Options
@@ -1678,7 +1721,6 @@ class USD(FileMorph):
     visual_mesh_prim_patterns: StrArrayType = (r"^([vV]isual).*",)
 
     # USD specific Options
-    usd_ctx: Any = None
     prim_path: str | None = None
 
     def __init__(self, **data):
@@ -1690,13 +1732,8 @@ class USD(FileMorph):
                 "USD file has independent metadata `up_axis` for up axis specification."
             )
 
-        if self.usd_ctx is None:
-            from genesis.utils.usd import UsdContext
-
-            if not self.is_format(USD_FORMATS):
-                gs.raise_exception(f"Expected `{USD_FORMATS}` extension for USD file: {self.file}")
-
-            self.usd_ctx = UsdContext(self.file)
+        if not self.is_format(USD_FORMATS):
+            gs.raise_exception(f"Expected `{USD_FORMATS}` extension for USD file: {self.file}")
 
     def _identifier(self) -> str:
         if self.prim_path:
@@ -1705,3 +1742,15 @@ class USD(FileMorph):
 
     def __repr_name__(self):
         return f"{super().__repr_name__()[:-1]}, prim_path='{self.prim_path}')>"
+
+
+def _exported_urdf(robot: urdfpy.URDF, exporting: serialization.Exporting) -> str:
+    """Export a URDF model built in memory as the document it stands for.
+
+    The model loads back as that document given inline, since recreating the model would read every mesh it names and
+    a file reads no asset (see 'serialization.export'). The description of the entity carries the geometry anyway.
+    """
+    return ET.tostring(robot.to_xml(), encoding="unicode")
+
+
+serialization.register(urdfpy.URDF, _exported_urdf, None)

@@ -8,6 +8,7 @@ import numpy as np
 
 import genesis as gs
 from genesis.utils import spatial_selection as su
+from genesis.utils.misc import qd_to_numpy
 
 DEFAULT_BOX_EE_SPEED = 0.6
 DEFAULT_MAX_DISTANCE_SCALE = 1.0
@@ -371,15 +372,11 @@ class BoxEndEffectorController:
         return self._state.to_dict()
 
     def _uses_ipc_surface_constraints(self) -> bool:
-        from genesis.engine.couplers import IPCCoupler
-        from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-        return isinstance(self.entity.sim.coupler, IPCCoupler) and isinstance(self.entity.material, ClothMaterial)
+        return self.entity.uses_ipc_surface_constraints
 
     def _capture_preexisting_constraints(self, selected_vertices: np.ndarray) -> None:
         if self._uses_ipc_surface_constraints():
-            query = self.entity.sim.coupler.query_surface_vertex_constraints(
-                self.entity,
+            query = self.entity.query_surface_vertex_constraints(
                 selected_vertices,
                 envs_idx=_envs_idx_arg(self.entity, self.env_idx),
             )
@@ -390,27 +387,21 @@ class BoxEndEffectorController:
             self._preexisting_constraint_stiffness = np.asarray(query["strength"], dtype=_float_dtype())[mask].copy()
             return
 
-        if not self.entity.solver._constraints_initialized:
-            self._preexisting_constraint_mask = np.zeros(selected_vertices.shape, dtype=bool)
-            self._preexisting_constraint_targets = _empty_targets()
-            self._preexisting_constraint_soft = np.empty((0,), dtype=bool)
-            self._preexisting_constraint_stiffness = np.empty((0,), dtype=_float_dtype())
-            return
-
         global_vertices = selected_vertices + self.entity.v_start
         env_idx = _constraint_env_idx(self.entity, self.env_idx)
         constraints = self.entity.solver.vertex_constraints
-        mask = constraints.is_constrained.to_numpy()[global_vertices, env_idx].astype(bool)
+        slots = qd_to_numpy(constraints.vertices_slot, env_idx, global_vertices, keepdim=False, transpose=True)
+        mask = slots >= 0
+        slots = slots[mask]
         self._preexisting_constraint_mask = mask
-        self._preexisting_constraint_targets = constraints.target_pos.to_numpy()[global_vertices[mask], env_idx].copy()
-        self._preexisting_constraint_soft = constraints.is_soft_constraint.to_numpy()[
-            global_vertices[mask], env_idx
-        ].astype(bool)
-        self._preexisting_constraint_stiffness = constraints.stiffness.to_numpy()[
-            global_vertices[mask], env_idx
-        ].astype(
-            _float_dtype(),
-            copy=True,
+        self._preexisting_constraint_targets = qd_to_numpy(
+            constraints.target_pos, env_idx, slots, keepdim=False, transpose=True, copy=True
+        )
+        self._preexisting_constraint_soft = qd_to_numpy(
+            constraints.is_soft_constraint, env_idx, slots, keepdim=False, transpose=True, copy=True
+        ).astype(bool, copy=False)
+        self._preexisting_constraint_stiffness = qd_to_numpy(
+            constraints.stiffness, env_idx, slots, keepdim=False, transpose=True, copy=True
         )
 
     def _clear_preexisting_constraints(self) -> None:

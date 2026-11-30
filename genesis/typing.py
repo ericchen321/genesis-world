@@ -1,8 +1,12 @@
 import math
+import sys
+from collections.abc import Mapping, Sequence
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Annotated, Any, Mapping, Sequence, TypeVar, get_args
+from typing import TYPE_CHECKING, Annotated, Any, TypeVar, get_args
 
 import numpy as np
+import torch
+
 from frozendict import frozendict
 from pydantic import BeforeValidator, Field, GetCoreSchemaHandler, GetPydanticSchema
 from pydantic_core import PydanticCustomError, core_schema
@@ -25,11 +29,26 @@ def _normalize(vec):
         if is_sequence(e):
             raise PydanticCustomError("invalid_type", "Input should be a valid sequence of scalars", {"value": vec})
         sq_norm += e**2
+    # A vector of unit norm up to rounding is kept as is, so validating a value again leaves it bit for bit. A rescaled
+    # vector has a squared norm within a few units in the last place of one, so a description read back from a file
+    # holds the very values it was written with.
+    if abs(sq_norm - 1.0) <= 2 * len(vec) * sys.float_info.epsilon:
+        return tuple(vec)
     if sq_norm > 0:
         inv_norm = 1.0 / math.sqrt(sq_norm)
         vec = tuple(e * inv_norm for e in vec)
         return vec
     raise PydanticCustomError("zero_division", "Cannot be normalized", {"value": vec})
+
+
+def _to_float_grid(v):
+    """Coerce a nested sequence, an array or a tensor to a two-dimensional float64 array."""
+    if isinstance(v, torch.Tensor):
+        v = v.detach().cpu()
+    grid = np.asarray(v, dtype=np.float64)
+    if grid.ndim != 2:
+        raise PydanticCustomError("invalid_type", "Input should be a two-dimensional grid", {"value": v})
+    return grid
 
 
 def is_sequence(v):
@@ -75,6 +94,7 @@ if TYPE_CHECKING:
     NonNegativeFloat = ValidFloat
     PositiveFloat = ValidFloat
     StrictInt = int | np.integer
+    StrictBool = bool | np.bool_
     NonNegativeInt = StrictInt
     PositiveInt = StrictInt
     NumericType = int | float | bool | np.number
@@ -88,6 +108,7 @@ if TYPE_CHECKING:
     PositiveVec3IType = IArrayType
     Vec2FType = FArrayType
     PositiveVec2FType = FArrayType
+    PositiveVec3FType = FArrayType
     Vec3FType = FArrayType
     LaxVec3FType = FArrayType | ValidFloat
     UnitVec3FType = FArrayType
@@ -104,6 +125,11 @@ if TYPE_CHECKING:
     UnitVec3FArrayType = Vec3FArrayType
     Vec3FLaxArrayType = Vec3FArrayType | Vec3FType
     UnitVec3FLaxArrayType = Vec3FLaxArrayType
+    FGridType = Sequence[Sequence[NumericType]] | np.ndarray
+    FGridArrayType = Sequence[Sequence[NumericType]] | np.ndarray
+    PositiveFGridType = FGridType
+    Vec3FGridType = Sequence[Sequence[Sequence[NumericType]]] | np.ndarray
+    UnitVec3FGridType = Vec3FGridType
     RotationMatrixType = Vec3FArrayType
     Matrix3x3Type = Sequence[Sequence[NumericType]] | np.ndarray
     Matrix4x4Type = Sequence[Sequence[NumericType]] | np.ndarray
@@ -117,6 +143,9 @@ else:
     NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=False)]
     PositiveFloat = Annotated[float, Field(gt=0, allow_inf_nan=False, strict=False)]
     StrictInt = Annotated[int, BeforeValidator(_coerce_int), Field(strict=True)]
+    StrictBool = Annotated[
+        bool, BeforeValidator(lambda v: bool(v) if isinstance(v, np.bool_) else v), Field(strict=True)
+    ]
     NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
     PositiveInt = Annotated[StrictInt, Field(gt=0)]
     NumericType = int | float | bool
@@ -130,6 +159,7 @@ else:
     PositiveVec3IType = Annotated[tuple[PositiveInt, PositiveInt, PositiveInt], Field(strict=False)]
     Vec2FType = Annotated[tuple[ValidFloat, ValidFloat], Field(strict=False)]
     PositiveVec2FType = Annotated[tuple[PositiveFloat, PositiveFloat], Field(strict=False)]
+    PositiveVec3FType = Annotated[tuple[PositiveFloat, PositiveFloat, PositiveFloat], Field(strict=False)]
     Vec3FType = Annotated[tuple[ValidFloat, ValidFloat, ValidFloat], Field(strict=False)]
     LaxVec3FType = Annotated[
         tuple[ValidFloat, ValidFloat, ValidFloat],
@@ -165,6 +195,10 @@ else:
     StrArrayType = Annotated[tuple[str, ...], Field(strict=False)]
     Vec3FArrayType = Annotated[tuple[Vec3FType, ...], Field(min_length=1, strict=False)]
     UnitVec3FArrayType = Annotated[tuple[UnitVec3FType, ...], Field(min_length=1, strict=False)]
+    FGridType = Annotated[tuple[FArrayType, ...], Field(min_length=1, strict=False)]
+    PositiveFGridType = Annotated[tuple[PositiveFArrayType, ...], Field(min_length=1, strict=False)]
+    Vec3FGridType = Annotated[tuple[Vec3FArrayType, ...], Field(min_length=1, strict=False)]
+    UnitVec3FGridType = Annotated[tuple[UnitVec3FArrayType, ...], Field(min_length=1, strict=False)]
     Vec3FLaxArrayType = Annotated[
         tuple[Vec3FType, ...],
         BeforeValidator(lambda v: v if is_sequence(v) and len(v) > 0 and is_sequence(v[0]) else (v,)),
@@ -195,5 +229,10 @@ else:
     NDArrayType = Annotated[
         np.ndarray, GetPydanticSchema(lambda tp, handler: core_schema.no_info_plain_validator_function(lambda v: v))
     ]
+    FGridArrayType = Annotated[NDArrayType, BeforeValidator(_to_float_grid)]
     PathType = Annotated[str, BeforeValidator(lambda v: str(v) if isinstance(v, PurePath) else v)]
     FrozenDictType = Annotated[frozendict[_K, _V], _FrozenDictValidator]
+
+
+# An index of environments, or of the elements of an entity, as the runtime getters and setters take it
+IndexType = int | range | slice | Sequence[int] | np.ndarray | torch.Tensor

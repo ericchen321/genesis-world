@@ -4,14 +4,15 @@ The main entrypoint is `watertighten_mesh`; see its docstring for the algorithm 
 adaptive defaults.
 """
 
-from typing import Tuple
+import numpy as np
 
 import igl
 import numba as nb
-import numpy as np
 import trimesh
 
 import genesis as gs
+from genesis.utils.mesh import get_wall_thickness
+from genesis.utils.misc import unique_rows
 
 
 # SDF grid `pitch` is picked as `max(feature_size * PITCH_FEATURE_FRACTION, bbox_diag / MAX_CELLS_AXIS)`, clamped to the
@@ -22,9 +23,9 @@ MAX_ALPHA = 0.05
 MAX_CELLS_AXIS = 450
 PITCH_FEATURE_FRACTION = 0.4
 PITCH_RATIO = 1.5
-# Low percentile so a small rim region inside a bulkier asset still drives the pitch; the strict minimum is avoided so
+# Low quantile so a small rim region inside a bulkier asset still drives the pitch. The strict minimum is avoided so
 # degenerate / grazing / open-shell rays cannot pull the estimate to zero.
-FEATURE_SIZE_PERCENTILE = 10.0
+FEATURE_SIZE_QUANTILE = 0.1
 
 
 # ===============================================================================================================
@@ -44,7 +45,7 @@ _EDGE_ENDPOINTS = np.array(
 
 
 @nb.jit(nopython=True, cache=True)
-def _solve3x3(A: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, float]:
+def _solve3x3(A: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, float]:
     """Solve a symmetric 3x3 system `A x = b` via cofactor expansion; returns `(x, det)` with caller fallback near zero.
 
     The cofactor form skips the LU factorisation `np.linalg.solve` would do, which pays off on the millions of single
@@ -72,9 +73,8 @@ def _batched_solve3x3(A: np.ndarray, b: np.ndarray, fallback: np.ndarray) -> np.
     """Solve a batch of symmetric 3x3 systems with per-row fallback on singular blocks.
 
     Do not replace `np.linalg.solve` here with a numba cofactor loop: the per-row float rounding order differs from
-    numpy's LU decomp, and the `test_nonconvex_nonwatertight_collision` sim assertion is sensitive to that. The
-    `b[..., None]` / `[..., 0]` dance is needed because `np.linalg.solve` treats a 2D RHS as a matrix `(M, K)`, not
-    a stack of column vectors.
+    numpy's LU decomp, and non-convex collision simulations are sensitive to that. The `b[..., None]` / `[..., 0]`
+    dance is needed because `np.linalg.solve` treats a 2D RHS as a matrix `(M, K)`, not a stack of column vectors.
     """
     det = np.linalg.det(A)
     ok = np.abs(det) > 1e-12
@@ -194,7 +194,7 @@ def _union_find_merge(parent: list, first: int, second: int) -> None:
         parent[max(root_first, root_second)] = min(root_first, root_second)
 
 
-def _build_edge_component_table() -> Tuple[np.ndarray, np.ndarray]:
+def _build_edge_component_table() -> tuple[np.ndarray, np.ndarray]:
     """Label, per cube sign-configuration (256 of them), the connected surface component of each of the 12 cube edges
     (-1 when the edge is inactive), and count the components per configuration.
 
@@ -243,7 +243,7 @@ _EDGE_COMPONENT, _N_COMPONENTS = _build_edge_component_table()
 
 def _extract_dual_contour_mesh(
     field: np.ndarray, grad: np.ndarray, level: float, pitch: float, origin: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Manifold dual contouring: one QEF-solved vertex per connected surface component in each active cell + quads per
     sign-changing axis-aligned grid edge.
 
@@ -689,7 +689,7 @@ def _seed_quadrics_and_heap(
     np.add.at(v_Q, faces[:, 1], face_q)
     np.add.at(v_Q, faces[:, 2], face_q)
     # One entry per unique undirected edge; sort each face corner pair into (min, max) and drop duplicates.
-    edges = np.unique(np.sort(np.stack((faces, np.roll(faces, -1, axis=1)), axis=-1).reshape(-1, 2), axis=1), axis=0)
+    edges, *_ = unique_rows(np.sort(np.stack((faces, np.roll(faces, -1, axis=1)), axis=-1).reshape(-1, 2), axis=1))
     u, v = edges[:, 0], edges[:, 1]
     q_sum = v_Q[u] + v_Q[v]
     # Per-edge optimal collapse position via the symmetric 3x3 upper-left quadric block, with edge-midpoint fallback on
@@ -1048,43 +1048,25 @@ def _sdf_field(verts: np.ndarray, faces: np.ndarray, alpha: float, pitch: float,
     return field, aabb_min
 
 
-def _estimate_feature_size(verts: np.ndarray, faces: np.ndarray) -> float:
-    """Return the `FEATURE_SIZE_PERCENTILE`-th percentile local solid thickness across the surface.
-
-    For each face we cast a ray from its centroid along the inward normal and measure the distance to the first
-    other-side hit; that distance is the local solid thickness (= the largest inscribed sphere touching the face). The
-    asset-wide percentile is the wrap's pitch driver. Falls back to `bbox_diag` if no rays land.
-    """
-    src = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-    bbox_diag = np.linalg.norm(src.extents)
-    if bbox_diag <= 0.0 or len(src.faces) == 0:
-        return bbox_diag
-    centroids = src.triangles_center
-    normals = src.face_normals
-    # Subsample - ray casting on the BVH is linear in ray count and a few thousand rays already saturates coverage.
-    if len(centroids) > 4000:
-        idx = np.random.default_rng(0).choice(len(centroids), 4000, replace=False)
-        centroids = centroids[idx]
-        normals = normals[idx]
-    origins = centroids - (bbox_diag * 1e-5) * normals
-    locs, ray_idx, _ = src.ray.intersects_location(origins, -normals, multiple_hits=False)
-    if len(locs) == 0:
-        return bbox_diag
-    distances = np.linalg.norm(locs - origins[ray_idx], axis=1)
-    return np.percentile(distances, FEATURE_SIZE_PERCENTILE)
-
-
 def _adaptive_params(verts: np.ndarray, faces: np.ndarray, aggressiveness: int):
     """Pick alpha / pitch / max_cost from the input's estimated feature size, with a bbox-derived compute floor.
 
     `pitch` tracks the feature size so the wrap resolution follows the geometry, bounded below by the compute floor
     `bbox_diag / MAX_CELLS_AXIS`; the `MAX_ALPHA` offset cap only tightens it where the compute floor leaves room. This
     keeps the wrap scale-invariant - a scaled-up input yields the scaled-up same wrap rather than a denser, more dented
-    one. `max_cost = (aggressiveness * alpha / 6)^2` is the empirical cost-to-aggressiveness mapping; it scales with
-    `alpha` so decimation strength stays consistent across asset sizes.
+    one. `max_cost = (aggressiveness * alpha / 1.5)^2` is the empirical cost-to-aggressiveness mapping; it scales
+    with `alpha` so decimation strength stays consistent across asset sizes. The 1.5 divisor sets how much a given
+    aggressiveness collapses: the default (5) roughly halves the face count of the wrap relative to leaving detail in.
     """
     bbox_diag = np.linalg.norm(verts.max(axis=0) - verts.min(axis=0))
-    feature_size = _estimate_feature_size(verts, faces)
+    # The local thickness of the solid bounds the size of its features. It is counted per face rather than per area, so
+    # that a finely tessellated small detail drives the pitch and survives the wrap. The bounding box diagonal stands
+    # for it when every ray escapes an open surface through its holes.
+    feature_size = bbox_diag
+    if len(faces) > 0:
+        feature_size = min(
+            get_wall_thickness(verts, faces, quantile=FEATURE_SIZE_QUANTILE, weight_by_area=False), bbox_diag
+        )
     pitch_feature = max(MIN_PITCH_ABS, feature_size * PITCH_FEATURE_FRACTION)
     pitch_compute = bbox_diag / MAX_CELLS_AXIS
     # Cap the feature-driven pitch by the offset limit, but never below the compute floor. On a mesh large enough that
@@ -1100,14 +1082,11 @@ def _adaptive_params(verts: np.ndarray, faces: np.ndarray, aggressiveness: int):
             f"bbox_diag={bbox_diag * 1000.0:.0f} mm). Sampling at pitch={pitch * 1000.0:.2f} mm to keep the SDF grid "
             f"<= {MAX_CELLS_AXIS}^3 cells; features below ~{2.0 * pitch * 1000.0:.1f} mm will be lost in the wrap."
         )
-    if aggressiveness >= 8:
-        max_cost = float("inf")
-    else:
-        max_cost = (aggressiveness * alpha / 6.0) ** 2
+    max_cost = (aggressiveness * alpha / 1.5) ** 2
     return alpha, pitch, max_cost
 
 
-def _keep_outer_shell(verts: np.ndarray, faces: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _keep_outer_shell(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Drop inverted-winding components produced by dual contouring around internal cavities of the source mesh.
 
     When the source has hollow regions, dual contouring on the unsigned distance field extracts one outer shell around
@@ -1184,7 +1163,7 @@ def _glue_manifold_corners(
     return parent
 
 
-def _resolve_nonmanifold_edges(verts: np.ndarray, faces: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _resolve_nonmanifold_edges(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Un-weld self-touch pinches so every edge is shared by exactly two faces (edge-manifold).
 
     Manifold dual contouring can still route two iso-surface sheets that pinch inside a single cell through one shared
@@ -1213,27 +1192,46 @@ def _resolve_nonmanifold_edges(verts: np.ndarray, faces: np.ndarray) -> Tuple[np
     return np.ascontiguousarray(new_verts), np.ascontiguousarray(new_faces)
 
 
+def decimate_mesh(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    target_face_num: int = 500,
+    aggressiveness: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Manifold-preserving quadric decimation toward `target_face_num` triangles.
+
+    The feature-cost cutoff derived from `aggressiveness` refuses edge collapses that would tear a thin shell,
+    so the result stays watertight - a decimated cup keeps both walls and its volume instead of opening up,
+    which a plain quadric simplify does not guarantee. Higher `aggressiveness` (0 to 8) raises the cutoff so more
+    of the mesh collapses, but even 8 stays bounded by it and preserves the closed shape. Returns the decimated
+    `(verts, faces)`.
+    """
+    _, _, max_cost = _adaptive_params(verts, faces, aggressiveness=aggressiveness)
+    return _decimate_quadric_error(verts, faces, target_faces=max(target_face_num, 1), max_cost=max_cost)
+
+
 def watertighten_mesh(
     verts: np.ndarray,
     faces: np.ndarray,
-    aggressiveness: int = 7,
+    aggressiveness: int = 5,
     target_face_num: int = 500,
     sigma: float = 0.8,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Return a watertight wrap of the input triangle soup, strictly outside it and within `alpha` of it.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a watertight wrap of the input triangle soup, whose vertices lie on its surface.
 
     Pipeline: padded unsigned distance field on a regular grid (`_sdf_field`); separable Gaussian blur to kill
     sub-voxel aliasing; manifold dual-contouring iso-surface extraction at level `alpha`
     (`_extract_dual_contour_mesh`); analytical snap onto the `alpha`-isosurface to remove SDF-grid noise; quadric-error
-    decimation with manifold + normal-flip guards (`_decimate_quadric_error`); inward ray-cast snap of each wrap vertex
-    onto the source surface where the source is locally closed (vertices that bridge open holes stay at the `alpha`-iso
-    to preserve the wrap closure). All adaptive parameters (`alpha`, `pitch`, cost cutoff) come from `_adaptive_params`.
+    decimation with manifold + normal-flip guards (`_decimate_quadric_error`); snap of each wrap vertex onto its closest
+    source point, which removes the `alpha` offset (a vertex bridging a hole of the source lands on its rim). All
+    adaptive parameters (`alpha`, `pitch`, cost cutoff) come from `_adaptive_params`.
 
     Parameters
     ----------
     aggressiveness
-        Integer 0..8. Pass 0 to bypass the wrap (returns the input unchanged). 1 is near-lossless, 5 collapses flat
-        regions while preserving features, 8 ignores the cost cutoff entirely.
+        Integer 0..8. Pass 0 to bypass the wrap (returns the input unchanged). Higher values collapse more of the
+        wrap; 5 (the default) roughly halves the face count while keeping features, and 8 is the strongest
+        decimation the feature cutoff still allows (every level stays watertight and preserves the closed shape).
     target_face_num
         Soft floor: decimation stops at this many faces or when the cheapest remaining collapse exceeds the
         aggressiveness-derived cost threshold, whichever happens first.
@@ -1261,36 +1259,5 @@ def watertighten_mesh(
     moved = out_norm[:, 0] > 1e-9
     v[moved] = (closest + alpha * (outward / np.maximum(out_norm, 1e-12)))[moved]
     v, f = _decimate_quadric_error(v, f, target_faces=max(2 * target_face_num, 1), max_cost=max_cost)
-    # Snap each wrap vertex onto its nearest source point - removes the `alpha`-offset inflation entirely on solid
-    # bulk regions where the source has well-defined two-sided geometry. Vertices that bridge an open hole in the
-    # source must NOT be snapped: their nearest source point sits on the hole's rim, and pulling them onto it would
-    # collapse the wrap onto a sliver of geometry, destroying the closure that the wrap is supposed to provide.
-    # We distinguish the two cases with a single inward ray cast: bulk vertices hit the source on their way inward,
-    # hole-bridging vertices do not.
     _, _, closest = igl.point_mesh_squared_distance(v, verts, faces)
-    direction = closest - v
-    norm = np.linalg.norm(direction, axis=1, keepdims=True)
-    inward = direction / np.maximum(norm, 1e-12)
-    src = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-    _, ray_idx, _ = src.ray.intersects_location(v, inward, multiple_hits=False)
-    has_hit = np.zeros(v.shape[0], dtype=np.bool_)
-    has_hit[ray_idx] = True
-    snapped = v.copy()
-    snapped[has_hit] = closest[has_hit]
-    # The snap pulls each bulk vertex onto its nearest source point, but two adjacent vertices can land on the same
-    # point, collapsing their edge to a degenerate (zero-area) face and spawning slivers around it. Undo the snap on
-    # any vertex whose move shrank an incident edge below a small fraction of its pre-snap length, iterating until no
-    # edge stays collapsed (each revert can only lengthen edges, so this terminates). Only snapped vertices revert, so
-    # the wrap stays watertight - reverting restores the pre-snap (alpha-iso) position, which is itself valid.
-    edges = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], axis=0)
-    pre_len = np.linalg.norm(v[edges[:, 0]] - v[edges[:, 1]], axis=1)
-    for _ in range(8):
-        cur_len = np.linalg.norm(snapped[edges[:, 0]] - snapped[edges[:, 1]], axis=1)
-        collapsed = edges[cur_len < 0.2 * np.maximum(pre_len, 1e-12)]
-        revert = np.unique(collapsed)
-        revert = revert[has_hit[revert]]
-        if revert.size == 0:
-            break
-        snapped[revert] = v[revert]
-        has_hit[revert] = False
-    return snapped, f
+    return closest, f

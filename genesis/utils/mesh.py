@@ -1,51 +1,75 @@
-import hashlib
-import marshal
+import importlib.metadata
+import inspect
 import math
 import os
-import pickle as pkl
-from functools import lru_cache
+import weakref
+from collections.abc import Sequence
+from functools import lru_cache, partial, wraps
 from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
+
+import numpy as np
 
 import coacd
 import igl
 import Imath
-import numpy as np
+import numba as nb
 import OpenEXR
+import skimage
 import tetgen
 import trimesh
 from PIL import Image
 
 import genesis as gs
+from genesis.constants import TEXTURE_MAP_TYPE
 
-from . import geom as gu
-from .misc import (
+from . import geom as gu, serialization
+from .cache import (
+    CACHE_FORMAT_VERSION,
+    OwnedCache,
     SizeCappedCache,
-    register_cache_clear,
-    get_assets_dir,
     get_cvx_cache_dir,
-    get_exr_cache_dir,
-    get_gnd_cache_dir,
-    get_gsd_cache_dir,
+    get_exr_path,
+    get_hashkey,
     get_ptc_cache_dir,
     get_remesh_cache_dir,
-    get_src_dir,
     get_tet_cache_dir,
-    get_usd_cache_dir,
     get_wt_cache_dir,
+    get_wth_cache_dir,
+    register_cache_clear,
 )
+from .misc import get_assets_dir, get_src_dir, unique_rows
 
+if TYPE_CHECKING:
+    from genesis.vis.camera import Camera
+
+# Largest coordinate discrepancy, as a fraction of the bounding-box diagonal, under which two meshes are considered
+# identical by the on-disk caches. Orders of magnitude below the spacing of genuinely distinct geometry, and orders of
+# magnitude above the last-significant-digit noise separating two exports of the same model.
+MESH_CACHE_MATCH_RTOL = 1e-6
+# Bumped when watertighten output changes for a fixed (mesh, aggressiveness): forces a cache miss on stale entries.
+WT_CACHE_VERSION = 8
+# Bumped when the wall-thickness estimate changes for a fixed mesh and parameters: forces a cache miss on stale entries.
+WTH_CACHE_VERSION = 3
+# Bumped when the particles sampled for a fixed key change or when the layout of an entry does: forces a cache miss on
+# stale entries.
+PTC_CACHE_VERSION = 3
 MESH_REPAIR_ERROR_THRESHOLD = 0.01
-CVX_PATH_QUANTIZE_FACTOR = 1e-6
+# Vertex welding quantum: co-located vertices are authored with identical coordinates, so a tight absolute quantum
+# absorbs sub-nanometer parsing noise while keeping genuinely distinct vertices separate.
+VERT_WELD_QUANTIZE_FACTOR = 1e-8
 Y_UP_TRANSFORM = np.asarray(  # translation on the bottom row
     [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float32
 )
 DEFAULT_PLANE_TEXTURE_PATH = "textures/checker.png"  # use checkerboard texture by default
-
-WT_CACHE_VERSION = 5
-
-
-def discretize_array_for_hashing(arr: np.ndarray) -> np.ndarray:
-    return np.round(arr / CVX_PATH_QUANTIZE_FACTOR).astype(np.int64)
+# The GPU interpolates the attributes of a triangle in low precision, so a triangle hundreds of meters wide makes the
+# edges of its texture flicker and shift under a rounding change of the camera pose. Cells of this size keep them still.
+PLANE_MAX_CELL_SIZE = 50.0
+# Number of rays cast to estimate the wall thickness of a mesh, whatever its number of faces. The fraction of the
+# surface thinner than the estimate departs from the quantile asked by an error decreasing as its inverse square root.
+WALL_THICKNESS_N_RAYS = 4096
+# Number of triangles per leaf of the bounding volume hierarchy of 'cast_rays'
+BVH_LEAF_SIZE = 4
 
 
 def color_f32_to_u8(color) -> np.ndarray:
@@ -56,13 +80,315 @@ def color_u8_to_f32(color) -> np.ndarray:
     return np.asarray(color, dtype=np.uint8).astype(np.float32) / 255.0
 
 
+def color_to_rgba(color: "tuple[float, ...] | np.ndarray") -> np.ndarray:
+    """Return a color of one to four channels as an RGBA color.
+
+    A gray or gray-alpha color spans the three color channels, as an image of one or two channels does, and the alpha
+    is 1.0 for a color without one.
+
+    Parameters
+    ----------
+    color : tuple[float, ...] | np.ndarray
+        The color, gray, gray-alpha, RGB or RGBA, with channels within [0.0, 1.0].
+    """
+    rgba = np.ones(4, dtype=gs.np_float)
+    rgba[:3] = color[:3] if len(color) >= 3 else color[:1]
+    if len(color) in (2, 4):
+        rgba[3] = color[-1]
+    return rgba
+
+
+def hsv_to_rgb(hue: np.ndarray, saturation: float, value: float) -> np.ndarray:
+    """Convert colors given by hue, saturation and value, each in [0, 1], to RGB in [0, 1].
+
+    Parameters
+    ----------
+    hue : np.ndarray
+        The hue of each color.
+    saturation : float
+        The saturation of every color.
+    value : float
+        The value of every color.
+
+    Returns
+    -------
+    rgb : np.ndarray
+        The RGB channels of each color, along a trailing axis.
+    """
+    sector = np.floor(hue * 6.0)
+    fraction = hue * 6.0 - sector
+    sector = sector.astype(np.int32) % 6
+    p = value * (1.0 - saturation)
+    q = value * (1.0 - fraction * saturation)
+    t = value * (1.0 - (1.0 - fraction) * saturation)
+    red = np.choose(sector, (value, q, p, p, t, value))
+    green = np.choose(sector, (t, value, value, q, p, p))
+    blue = np.choose(sector, (p, p, t, value, value, q))
+    return np.stack((red, green, blue), axis=-1)
+
+
 def glossiness_to_roughness(glossiness: float) -> float:
     return (2 / (glossiness + 2)) ** (1.0 / 4.0)
+
+
+def get_signed_volume(verts: np.ndarray, faces: np.ndarray) -> float:
+    """Compute the volume a closed triangle mesh encloses, positive when its faces wind outward.
+
+    'verts' holds the positions of the vertices and 'faces' the indices of the vertices of each triangle. The volume is
+    the sum of the signed volumes of the tetrahedra each face spans with the centroid of the vertices (divergence
+    theorem).
+    """
+    # The volume is computed alone, which spares the division by the volume that the center of mass of a mesh
+    # enclosing no volume would require. The vertices are centered first: the volume of a closed mesh does not depend on
+    # its position, while the products of coordinates far from the origin cancel at the scale of those coordinates.
+    tris = (verts - verts.mean(axis=0))[faces]
+    return np.einsum("ij,ij->", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])) / 6.0
+
+
+def convex_hull(tmesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    """Compute the convex hull of a mesh, with its faces wound outward unless the vertices are coplanar.
+
+    The winding of a hull is repaired from the sign of the volume it encloses, which a flat hull does not have, so a
+    hull of coplanar vertices keeps the winding of each face as qhull computed it. The vertices are coplanar when the
+    thickness of their cloud relative to its extent is below the tolerance trimesh merges vertices with, since the
+    rounding of the coordinates alone already spreads the vertices of a flat mesh above machine precision.
+    """
+    # Fewer than 4 vertices enclose no volume
+    is_flat = len(tmesh.vertices) < 4
+    if not is_flat:
+        singular_values = np.linalg.svd(tmesh.vertices - tmesh.vertices.mean(axis=0), compute_uv=False)
+        is_flat = singular_values[-1] <= trimesh.tol.merge * singular_values[0]
+    return trimesh.convex.convex_hull(tmesh, repair=not is_flat)
+
+
+@nb.jit(nopython=True, cache=True)
+def _cast_rays_bvh(
+    rays_start: np.ndarray,
+    rays_dir: np.ndarray,
+    rays_tri_idx_skip: np.ndarray,
+    tris: np.ndarray,
+    leaves_tris_idx: np.ndarray,
+    nodes_children_idx: np.ndarray,
+    nodes_lower: np.ndarray,
+    nodes_upper: np.ndarray,
+) -> np.ndarray:
+    eps = np.finfo(np.float64).eps
+    n_leaves, n_nodes = len(leaves_tris_idx), len(nodes_lower)
+    rays_dist = np.full(len(rays_start), np.inf)
+    # A pop pushes the two children of a node, so the stack never holds more than one node per level plus one
+    nodes_stack = np.empty(int(np.ceil(np.log2(n_leaves))) + 1, dtype=np.int64)
+    for i_r in range(len(rays_start)):
+        start, ray_dir = rays_start[i_r], rays_dir[i_r]
+
+        # Ray frame of the watertight ray-triangle test (see 'ray_projection' in genesis/utils/raycast_qd.py)
+        kz = 0
+        if abs(ray_dir[1]) > abs(ray_dir[0]):
+            kz = 1
+        if abs(ray_dir[2]) > abs(ray_dir[kz]):
+            kz = 2
+        kx = (kz + 1) % 3
+        ky = (kx + 1) % 3
+        if ray_dir[kz] < 0.0:
+            kx, ky = ky, kx
+        # A direction of zero length defines no ray, which crosses no triangle
+        if ray_dir[kz] == 0.0:
+            continue
+        shear_x, shear_y, shear_z = ray_dir[kx] / ray_dir[kz], ray_dir[ky] / ray_dir[kz], 1.0 / ray_dir[kz]
+        # The direction is floored only to keep its inverse finite (see 'ray_aabb_intersection' in raycast_qd.py)
+        dir_inv = np.where(ray_dir < 0.0, -1.0, 1.0) / np.maximum(np.abs(ray_dir), eps * eps)
+
+        dist_min = np.inf
+        nodes_stack[0] = n_nodes - 1
+        n_stack = 1
+        while n_stack > 0:
+            n_stack -= 1
+            i_n = nodes_stack[n_stack]
+
+            # Slab test of the box of the node, widened by its rounding so that no box the ray touches is culled
+            t_near, t_far = 0.0, np.inf
+            for i in range(3):
+                t_lower = (nodes_lower[i_n, i] - start[i]) * dir_inv[i]
+                t_upper = (nodes_upper[i_n, i] - start[i]) * dir_inv[i]
+                t_near = max(t_near, min(t_lower, t_upper))
+                t_far = min(t_far, max(t_lower, t_upper))
+            if t_near * (1.0 - 2.0 * eps) > t_far * (1.0 + 2.0 * eps) or t_near > dist_min:
+                continue
+            if i_n >= n_leaves:
+                nodes_stack[n_stack : n_stack + 2] = nodes_children_idx[i_n - n_leaves]
+                n_stack += 2
+                continue
+
+            # Watertight ray-triangle test (see 'ray_triangle_intersection' in genesis/utils/raycast_qd.py)
+            for i_t in leaves_tris_idx[i_n]:
+                if i_t < 0 or i_t == rays_tri_idx_skip[i_r]:
+                    continue
+                # Coordinates of the vertices in the ray frame, held in registers: an array allocated per
+                # triangle would dominate the cost of the test.
+                along_0 = tris[i_t, 0, kz] - start[kz]
+                along_1 = tris[i_t, 1, kz] - start[kz]
+                along_2 = tris[i_t, 2, kz] - start[kz]
+                x_0 = tris[i_t, 0, kx] - start[kx] - shear_x * along_0
+                x_1 = tris[i_t, 1, kx] - start[kx] - shear_x * along_1
+                x_2 = tris[i_t, 2, kx] - start[kx] - shear_x * along_2
+                y_0 = tris[i_t, 0, ky] - start[ky] - shear_y * along_0
+                y_1 = tris[i_t, 1, ky] - start[ky] - shear_y * along_1
+                y_2 = tris[i_t, 2, ky] - start[ky] - shear_y * along_2
+                area_0, area_1, area_2 = y_1 * x_2 - x_1 * y_2, y_2 * x_0 - x_2 * y_0, y_0 * x_1 - x_0 * y_1
+                norm_x = math.sqrt(x_0 * x_0 + x_1 * x_1 + x_2 * x_2)
+                norm_y = math.sqrt(y_0 * y_0 + y_1 * y_1 + y_2 * y_2)
+                area_bound = 2.0 * eps * norm_x * norm_y
+                has_neg = area_0 < -area_bound or area_1 < -area_bound or area_2 < -area_bound
+                has_pos = area_0 > area_bound or area_1 > area_bound or area_2 > area_bound
+                det = area_0 + area_1 + area_2
+                if not (has_neg and has_pos) and det != 0.0:
+                    dist = shear_z * (area_0 * along_0 + area_1 * along_1 + area_2 * along_2) / det
+                    if 0.0 < dist < dist_min:
+                        dist_min = dist
+        rays_dist[i_r] = dist_min
+    return rays_dist
+
+
+def cast_rays(
+    tris: np.ndarray, rays_start: np.ndarray, rays_dir: np.ndarray, rays_tri_idx_skip: np.ndarray
+) -> np.ndarray:
+    """Compute the distance along each ray to the first triangle it crosses, infinite for a ray crossing none.
+
+    'tris' holds the vertices of each triangle, and 'rays_start' and 'rays_dir' the origin and the direction of each
+    ray, the distance being expressed in units of the direction. Each ray ignores the triangle of index
+    'rays_tri_idx_skip', typically the one it starts from, -1 ignoring none, and counts crossings at positive distance
+    alone. A ray crossing an edge or a vertex shared by several triangles crosses all of them, so it never slips through
+    a closed surface.
+    """
+    n_tris = len(tris)
+    tris_center = tris.mean(axis=1)
+    centers_lower, centers_upper = tris_center.min(axis=0), tris_center.max(axis=0)
+    centers_extent = np.where(centers_upper > centers_lower, centers_upper - centers_lower, 1.0)
+    # The rays are cast against a bounding volume hierarchy, a binary tree over the triangles sorted along the Morton
+    # curve of their centers on a lattice of 1024 cells per axis, whose order keeps nearby triangles together.
+    tris_cell = ((tris_center - centers_lower) * (1023.0 / centers_extent)).astype(np.uint64)
+    tris_code = np.zeros(n_tris, dtype=np.uint64)
+    axes_shift = np.arange(2, -1, -1, dtype=np.uint64)
+    for i_bit in range(10):
+        tris_bit = (tris_cell >> np.uint64(i_bit)) & np.uint64(1)
+        tris_code |= np.bitwise_or.reduce(tris_bit << (np.uint64(3 * i_bit) + axes_shift), axis=1)
+    tris_order = np.argsort(tris_code, kind="stable")
+
+    # The nodes are numbered level by level from the leaves up, so that the root comes last. Each level pairs the
+    # consecutive nodes of the level below, the last one moving up unpaired when their number is odd.
+    n_leaves = -(-n_tris // BVH_LEAF_SIZE)
+    n_slots_empty = n_leaves * BVH_LEAF_SIZE - n_tris
+    leaves_tris_idx = np.concatenate((tris_order, np.full(n_slots_empty, -1))).reshape((n_leaves, BVH_LEAF_SIZE))
+    slots_lower = np.concatenate((tris[tris_order].min(axis=1), np.full((n_slots_empty, 3), np.inf)))
+    slots_upper = np.concatenate((tris[tris_order].max(axis=1), np.full((n_slots_empty, 3), -np.inf)))
+    level_lower = slots_lower.reshape((n_leaves, BVH_LEAF_SIZE, 3)).min(axis=1)
+    level_upper = slots_upper.reshape((n_leaves, BVH_LEAF_SIZE, 3)).max(axis=1)
+    level_nodes_idx = np.arange(n_leaves)
+    nodes_lower, nodes_upper, nodes_children_idx = [level_lower], [level_upper], [np.empty((0, 2), dtype=np.int64)]
+    n_nodes = n_leaves
+    while len(level_nodes_idx) > 1:
+        n_pairs = len(level_nodes_idx) // 2
+        pairs_lower = level_lower[: 2 * n_pairs].reshape((n_pairs, 2, 3)).min(axis=1)
+        pairs_upper = level_upper[: 2 * n_pairs].reshape((n_pairs, 2, 3)).max(axis=1)
+        nodes_lower.append(pairs_lower)
+        nodes_upper.append(pairs_upper)
+        nodes_children_idx.append(level_nodes_idx[: 2 * n_pairs].reshape((n_pairs, 2)))
+        level_nodes_idx = np.concatenate((n_nodes + np.arange(n_pairs), level_nodes_idx[2 * n_pairs :]))
+        n_nodes += n_pairs
+        level_lower = np.concatenate((pairs_lower, level_lower[2 * n_pairs :]))
+        level_upper = np.concatenate((pairs_upper, level_upper[2 * n_pairs :]))
+
+    return _cast_rays_bvh(
+        rays_start,
+        rays_dir,
+        rays_tri_idx_skip,
+        tris,
+        leaves_tris_idx,
+        np.concatenate(nodes_children_idx),
+        np.concatenate(nodes_lower),
+        np.concatenate(nodes_upper),
+    )
+
+
+def get_convex_width(verts: np.ndarray, faces: np.ndarray) -> float:
+    """Return the narrowest extent of a convex mesh along the normal of one of its faces.
+
+    A mesh whose faces all have no area spans no plane, so its width is 0.
+    """
+    faces_normal = np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]])
+    faces_normal_norm = np.linalg.norm(faces_normal, axis=-1)
+    # A face of no area has no normal. The norm of the cross product is twice the area of the face, so it is compared
+    # with the squared diagonal of the bounding box to keep the small faces of a small mesh. The normal of a sliver face
+    # is harmless: the extent along any direction bounds the width from above.
+    verts_extent = verts.max(axis=0) - verts.min(axis=0)
+    is_valid = faces_normal_norm > gs.EPS * (verts_extent @ verts_extent)
+    faces_normal = faces_normal[is_valid] / faces_normal_norm[is_valid, None]
+    # The normals are projected on in chunks, which bounds the memory for a finely tessellated mesh
+    n_normals_chunk = max(1, 2**22 // len(verts))
+    return min(
+        [
+            np.ptp(verts @ faces_normal[i : i + n_normals_chunk].T, axis=0).min()
+            for i in range(0, len(faces_normal), n_normals_chunk)
+        ],
+        default=0.0,
+    )
+
+
+def get_wall_thickness(verts: np.ndarray, faces: np.ndarray, quantile: float, weight_by_area: bool = True) -> float:
+    """Estimate the wall thickness of a mesh, as a quantile of its local diameter over its surface.
+
+    'quantile' is the fraction of the surface thinner than the estimate: a low quantile approximates the thinnest wall
+    and the median the typical one. 'weight_by_area' measures this fraction by area, which makes the estimate
+    independent of the tessellation. Otherwise it is measured by number of faces, which lets a finely tessellated detail
+    drive the estimate. The estimate is deterministic and scales with the mesh. The inward rays probing the local
+    diameter escape an open surface through its holes and are left out, the estimate being infinite when all escape.
+    """
+    cache = get_wth_cache(verts, faces, quantile, weight_by_area)
+    wall_thickness = cache.load()
+    if wall_thickness is not None:
+        return wall_thickness
+
+    mesh = trimesh.Trimesh(verts, faces, process=False)
+    # A fixed number of rays starts from points spread over the surface in proportion to the weight of each face.
+    # Weighting by area measures surface rather than tessellation density: a thin wall made of a few large faces is not
+    # outvoted by many small facets. Stratifying the cumulative weight gives each face its share of the points up to
+    # one, which spares the variance of drawing the faces at random. A face of no area gets none, having no normal to
+    # cast a ray along.
+    faces_weight = mesh.area_faces if weight_by_area else mesh.area_faces > 0.0
+    weights_cum = np.cumsum(faces_weight)
+    rays_weight_cum = (np.arange(WALL_THICKNESS_N_RAYS) + 0.5) * (weights_cum[-1] / WALL_THICKNESS_N_RAYS)
+    rays_face_idx = np.searchsorted(weights_cum, rays_weight_cum)
+    tris = mesh.triangles
+    rays_bary = np.random.default_rng(seed=0).dirichlet(np.ones(3), WALL_THICKNESS_N_RAYS)
+    rays_start = np.einsum("ij,ijk->ik", rays_bary, tris[rays_face_idx])
+    # The rays start on the surface and skip the face they start from, so no offset biases their length. They go against
+    # the normals, into the solid as the signed distance field sees it from the winding of the faces (see
+    # 'Mesh.get_sdf_grid'). The rays of a shell wound inward escape it.
+    rays_dist = cast_rays(tris, rays_start, -mesh.face_normals[rays_face_idx], rays_face_idx)
+    rays_dist = rays_dist[np.isfinite(rays_dist)]
+    wall_thickness = np.quantile(rays_dist, quantile, method="inverted_cdf") if len(rays_dist) > 0 else np.inf
+
+    cache.save(wall_thickness)
+    return wall_thickness
+
+
+class AssetTextures(NamedTuple):
+    """The textures an asset gives the maps of a mesh that a dynamic texture may fill, None where it gives none.
+
+    The variants of a dynamic texture left to None resolve to them (see ``gs.textures.DynamicTexture``).
+    """
+
+    color: "gs.textures.ColorTexture | gs.textures.ImageTexture | None"
+    """The texture of the map the surface draws its color with, diffuse or emissive depending on the surface."""
+    emission: "gs.textures.ColorTexture | gs.textures.ImageTexture | None"
+    """The texture of the emissive map."""
+    opacity: "gs.textures.ColorTexture | gs.textures.ImageTexture | None"
+    """The opacity the asset gives its color, split off the alpha of the texture of 'color'."""
 
 
 class MeshInfo:
     def __init__(self):
         self.surface = None
+        self.asset_textures = None
         self.metadata = {}
         self.verts = []
         self.faces = []
@@ -70,9 +396,10 @@ class MeshInfo:
         self.uvs = []
         self.n_points = 0
 
-    def set_property(self, surface=None, metadata=None):
+    def set_property(self, surface=None, metadata=None, asset_textures: AssetTextures | None = None):
         self.surface = surface
         self.metadata = metadata
+        self.asset_textures = asset_textures
 
     def append(self, verts, faces, normals, uvs):
         faces += self.n_points
@@ -103,6 +430,7 @@ class MeshInfo:
             scale=scale,
             metadata=self.metadata,
             is_mesh_zup=is_mesh_zup,
+            asset_textures=self.asset_textures,
         )
 
 
@@ -126,84 +454,47 @@ def get_asset_path(file):
     return os.path.join(get_src_dir(), "assets", file)
 
 
-def get_gsd_path(verts, faces, sdf_cell_size, sdf_min_res, sdf_max_res):
-    # Schema tag bumped when the on-disk SDF layout changes (e.g. scalar -> per-axis cell size).
-    # Forces a cache miss on stale entries written by older code without manually clearing the cache.
-    schema = "v2-anisotropic-cells"
-    hashkey = get_hashkey(verts, faces, sdf_cell_size, sdf_min_res, sdf_max_res, schema)
-    return os.path.join(get_gsd_cache_dir(), f"{hashkey}.gsd")
+@wraps(trimesh.load, assigned=())
+def load_trimesh(*args, skip_materials_on_failure=False, **kwargs):
+    """Load a mesh file through 'trimesh.load', reading by default the files it references wherever they are on disk.
 
+    trimesh refuses a referenced file (glTF buffer, OBJ material library, texture) whose resolved path leaves the folder
+    of the mesh file. The Hugging Face cache stores every file as a symlink to a blob elsewhere, and assets commonly
+    reference '../textures/...', so the default resolver of a file path accepts any path, at the cost of letting an
+    asset read any file on disk. A resolver given by the caller is used as is.
 
-def get_gnd_path(name, subterrain_types, subterrain_size, horizontal_scale, vertical_scale, n_subterrains):
-    hashkey = get_hashkey(name, subterrain_types, subterrain_size, horizontal_scale, vertical_scale, n_subterrains)
-    return os.path.join(get_gnd_cache_dir(), f"{hashkey}.gnd")
+    Parameters
+    ----------
+    *args, **kwargs
+        Arguments of 'trimesh.load', forwarded to it and to the loader of the format.
+    skip_materials_on_failure : bool
+        Whether to load the file again without its materials and textures, with a warning, when loading it with them
+        fails. A format whose trimesh loader cannot skip materials (e.g. COLLADA) fails again with the same error.
 
+    Returns
+    -------
+    trimesh.Trimesh | trimesh.Scene
+        The loaded geometry, a mesh or a scene depending on the file and on 'force'.
+    """
+    # Name the arguments, since the file and the resolver may each be passed either positionally or by keyword
+    load_args = inspect.signature(trimesh.load).bind(*args, **kwargs)
 
-def get_cvx_path(verts, faces, coacd_options):
-    hashkey = get_hashkey(verts, faces, coacd_options.__dict__)
-    return os.path.join(get_cvx_cache_dir(), f"{hashkey}.cvx")
-
-
-def get_ptc_path(verts, faces, p_size, sampler):
-    hashkey = get_hashkey(verts, faces, p_size, sampler)
-    return os.path.join(get_ptc_cache_dir(), f"{hashkey}.ptc")
-
-
-def get_tet_path(verts, faces, tet_cfg):
-    hashkey = get_hashkey(verts, faces, tet_cfg)
-    return os.path.join(get_tet_cache_dir(), f"{hashkey}.tet")
-
-
-def get_remesh_path(verts, faces, edge_len_abs, edge_len_ratio, fix):
-    hashkey = get_hashkey(verts, faces, edge_len_abs, edge_len_ratio, fix)
-    return os.path.join(get_remesh_cache_dir(), f"{hashkey}.rm")
-
-
-def get_wt_path(verts, faces, aggressiveness):
-    hashkey = get_hashkey(verts, faces, aggressiveness, WT_CACHE_VERSION)
-    return os.path.join(get_wt_cache_dir(), f"{hashkey}.wt")
-
-
-def get_exr_path(file_path):
-    hashkey = get_hashkey(Path(file_path))
-    return os.path.join(get_exr_cache_dir(), f"{hashkey}.exr")
-
-
-def get_usd_zip_path(file_path):
-    hashkey = get_hashkey(Path(file_path))
-    return os.path.join(get_usd_cache_dir(), "zip", hashkey)
-
-
-def get_usd_bake_path(file_path):
-    hashkey = get_hashkey(Path(file_path))
-    return os.path.join(get_usd_cache_dir(), "bake", hashkey)
-
-
-def get_hashkey(*args):
-    hasher = hashlib.sha256()
-    for arg in (*args, gs.__version__.encode()):
-        if isinstance(arg, Path):
-            file_stats = arg.stat()
-            arg = (str(arg).encode(), file_stats.st_size, file_stats.st_mtime)
-        if isinstance(arg, str):
-            arg = arg.encode()
-        elif not isinstance(arg, bytes):
-            try:
-                arg = bytes(memoryview(arg))
-            except TypeError:
-                arg = marshal.dumps(arg)
-        hasher.update(arg)
-    return hasher.hexdigest()
+    file_obj = load_args.arguments["file_obj"]
+    if load_args.arguments.get("resolver") is None and isinstance(file_obj, (str, Path)):
+        load_args.arguments["resolver"] = trimesh.resolvers.FilePathResolver(file_obj, allow_anywhere=True)
+    try:
+        return trimesh.load(*load_args.args, **load_args.kwargs)
+    except Exception as e:
+        if not skip_materials_on_failure:
+            raise
+        gs.logger.warning(f"Failed to load mesh '{file_obj}' with its materials, loading it without them: {e}")
+        load_args.arguments["kwargs"] = {**load_args.arguments.get("kwargs", {}), "skip_materials": True}
+        return trimesh.load(*load_args.args, **load_args.kwargs)
 
 
 def load_mesh(file):
     if isinstance(file, (str, Path)):
-        try:
-            return trimesh.load_mesh(file, force="mesh", skip_texture=False)
-        except Exception as e:
-            gs.logger.warning(f"Failed to load mesh with texture: {e}")
-            # try loading without texture data
-            return trimesh.load_mesh(file, force="mesh", skip_texture=True)
+        return load_trimesh(file, force="mesh", skip_materials_on_failure=True)
     return file
 
 
@@ -218,7 +509,11 @@ def compute_sdf_data(mesh, res):
     X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
     query_points = np.stack([X, Y, Z], axis=-1).reshape((-1, 3))
 
-    voxels, *_ = igl.signed_distance(query_points, mesh.vertices, mesh.faces)
+    # The fast winding number sign makes the distances bitwise identical for identical inputs, which the default sign
+    # computation of libigl breaks in the last bits from one call to the next.
+    voxels, *_ = igl.signed_distance(
+        query_points, mesh.vertices, mesh.faces, sign_type=igl.SIGNED_DISTANCE_TYPE_FAST_WINDING_NUMBER
+    )
     voxels = voxels.reshape((res, res, res)).astype(gs.np_float, copy=False)
 
     T_mesh_to_sdf = np.eye(4, dtype=gs.np_float)
@@ -232,28 +527,192 @@ def compute_sdf_data(mesh, res):
     return sdf_data
 
 
+# Trimesh materials drawing the image textures, keyed by texture, then by the factors and the index of refraction of the
+# surface, the content of its emission, its normal map and its occlusion map. The rasterizer draws every mesh sharing a
+# trimesh material with a single material, made with the factors of the first surface it meets (see
+# 'RasterizerContext._sync_shape_nodes'), so these are part of the key of every material. A weak reference keys a
+# texture, which never matches a later texture reusing the id of a collected one, even while the release of the owned
+# entries is disabled.
+_TEXTURE_MATERIALS_CACHE = OwnedCache()
+
+
+def texture_to_rgba(
+    texture: "gs.textures.ColorTexture | gs.textures.ImageTexture",
+    resolution: tuple[int, int],
+    texture_map_type: TEXTURE_MAP_TYPE,
+    *,
+    as_base_color: bool,
+    opacity: "gs.textures.ColorTexture | gs.textures.ImageTexture | None" = None,
+) -> np.ndarray:
+    """Return a texture as an RGBA image, in the format of a dynamic texture in a map.
+
+    The diffuse map holds sRGB uint8 values and the emissive map linear float16 values (see
+    ``gs.textures.DynamicTexture``). An image is resized to 'resolution', given as (width, height), and converted from
+    its own encoding. A color is sRGB where the surface draws the texture as its base color ('as_base_color') and linear
+    where it draws it as its emission, as for a static texture, and spans the channels as 'color_to_rgba' does. An
+    'opacity' texture gives the alpha in place of that of the texture, as the opacity of a surface does.
+    """
+    width, height = resolution
+    is_image = isinstance(texture, gs.textures.ImageTexture)
+    factor = color_to_rgba(texture.image_color if is_image else texture.color)
+    if is_image:
+        if texture.image_array is None:
+            gs.raise_exception(f"A dynamic texture takes no HDR image, got '{texture.image_path}'.")
+        image = texture.image_array
+        if image.ndim == 3 and image.shape[-1] == 1:
+            image = image[..., 0]
+        rgba = np.asarray(Image.fromarray(image).convert("RGBA").resize(resolution, Image.Resampling.BILINEAR))
+        rgba, is_srgb = color_u8_to_f32(rgba), texture.encoding == "srgb"
+    else:
+        # The color goes through the transfer function below as the pixels of an image do
+        rgba, factor, is_srgb = np.broadcast_to(factor, (height, width, 4)).copy(), 1.0, as_base_color
+    # sRGB transfer function of IEC 61966-2-1, between the encoded values and the linear ones
+    if texture_map_type == TEXTURE_MAP_TYPE.EMISSIVE and is_srgb:
+        rgb = rgba[..., :3]
+        rgba[..., :3] = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    elif texture_map_type == TEXTURE_MAP_TYPE.DIFFUSE and not is_srgb:
+        rgb = rgba[..., :3]
+        rgba[..., :3] = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * rgb ** (1.0 / 2.4) - 0.055)
+    rgba = rgba * factor
+    if opacity is not None:
+        rgba[..., 3] = texture_to_rgba(opacity, resolution, TEXTURE_MAP_TYPE.EMISSIVE, as_base_color=False)[..., 0]
+    if texture_map_type == TEXTURE_MAP_TYPE.EMISSIVE:
+        return rgba.astype(np.float16)
+    # 8-bit values wrap around out of range, where a color beyond [0, 1] clamps as the pixels written do
+    return color_f32_to_u8(np.clip(rgba, 0.0, 1.0))
+
+
 def surface_uvs_to_trimesh_visual(surface, uvs=None, n_verts=None):
     texture = surface.get_rgba()
 
-    if isinstance(texture, gs.textures.ImageTexture):
-        if uvs is not None:
-            uvs = uvs.copy()
-            uvs[:, 1] = 1.0 - uvs[:, 1]
+    # 'trimesh' uses uvs starting from the top-left corner, so flip them to Genesis' convention. The flip runs at the
+    # precision of the uvs of the mesh, so a mesh drawn from uvs read back from a file matches the mesh it came from.
+    flipped_uvs = None
+    if uvs is not None:
+        flipped_uvs = uvs.astype(gs.np_float)
+        flipped_uvs[:, 1] = 1.0 - flipped_uvs[:, 1]
+
+    # Composite emissive additively on top of the base color, but only when the base color is the packed albedo
+    # (present, nonblack, and distinct from the emissive). Otherwise get_rgba already returned the emissive as the
+    # albedo and re-adding it would double it. Baking it into the material makes every renderer path pick it up through
+    # from_trimesh (rigid and deformable alike), and forces a PBRMaterial since SimpleMaterial has no emissive channel.
+    # An image emissive samples UVs, so it is composited only when the mesh has them (else the shader references an
+    # undeclared uv_0); a flat emissive color needs none.
+    base = surface.texture
+    emission = surface.emission
+    # The rasterizer binds the images of a dynamic texture in place of the image its visual is seeded with, the first
+    # variant declared or white, which samples uvs as an image texture does.
+    seeds = []
+    for map_texture in (texture, emission):
+        seed = None
+        if isinstance(map_texture, gs.textures.DynamicTexture):
+            variants = map_texture.variants.values() if isinstance(map_texture.variants, dict) else map_texture.variants
+            first_variant = next((variant for variant in variants if variant is not None), gs.textures.ColorTexture())
+            seed = texture_to_rgba(first_variant, map_texture.resolution, TEXTURE_MAP_TYPE.DIFFUSE, as_base_color=True)
+        seeds.append(seed)
+    texture_seed, emission_seed = seeds
+    emissive_kwargs = {}
+    if (
+        emission is not None
+        and base is not None
+        and base is not emission
+        and not (isinstance(base, gs.textures.StaticTexture) and base.is_black)
+    ):
+        if emission_seed is not None and flipped_uvs is not None:
+            emissive_kwargs = dict(
+                emissiveTexture=Image.fromarray(emission_seed[..., :3]), emissiveFactor=(1.0, 1.0, 1.0)
+            )
+        elif (
+            isinstance(emission, gs.textures.ImageTexture)
+            and emission.image_array is not None
+            and flipped_uvs is not None
+        ):
+            emissive_kwargs = dict(
+                emissiveTexture=Image.fromarray(emission.image_array), emissiveFactor=emission.image_color
+            )
+        elif isinstance(emission, gs.textures.ColorTexture):
+            emissive_kwargs = dict(emissiveFactor=emission.color)
+    # A normal map and an occlusion map sample uvs, so they are drawn only when the mesh has them, and only with a PBR
+    # material, since SimpleMaterial has neither channel
+    maps_kwargs = {}
+    # The texture of each map drawn, which keys the material along with the map it fills
+    maps_texture = {}
+    if not isinstance(surface, gs.surfaces.Emission) and flipped_uvs is not None:
+        for map_name, map_texture in (
+            ("normalTexture", surface.normal_texture),
+            ("occlusionTexture", surface.occlusion_texture),
+        ):
+            if isinstance(map_texture, gs.textures.ImageTexture) and map_texture.image_array is not None:
+                assert map_texture.image_array.dtype == np.uint8
+                maps_kwargs[map_name] = Image.fromarray(map_texture.image_array)
+                maps_texture[map_name] = map_texture
+    # The rasterizer reads a factor left unset as 1.0, as glTF specifies, which renders a fully metallic material
+    pbr_material_factory = partial(
+        trimesh.visual.material.PBRMaterial,
+        metallicFactor=surface.metallic_factor,
+        roughnessFactor=surface.roughness_factor,
+        **emissive_kwargs,
+        **maps_kwargs,
+    )
+
+    if texture_seed is not None:
+        if flipped_uvs is not None:
+            # The images of a dynamic texture may turn transparent, which the blending of a PBR material follows
+            material = pbr_material_factory(
+                baseColorTexture=Image.fromarray(texture_seed), baseColorFactor=(255, 255, 255, 255)
+            )
+            visual = trimesh.visual.TextureVisuals(uv=flipped_uvs, material=material)
+        else:
+            # A mesh without uvs drawn with the surface, such as the debug representation of a deformable entity, takes
+            # the mean color of the image, as for an image texture.
+            visual = trimesh.visual.ColorVisuals(
+                vertex_colors=np.tile(texture_seed.mean(axis=(0, 1)) / 255.0, [n_verts, 1])
+            )
+    elif isinstance(texture, gs.textures.ImageTexture):
+        # The color of an image scales its texels
+        image_rgba = color_to_rgba(texture.image_color)
+        if flipped_uvs is not None:
             assert texture.image_array.dtype == np.uint8
-            visual = trimesh.visual.TextureVisuals(
-                uv=uvs,
-                material=trimesh.visual.material.SimpleMaterial(
-                    image=Image.fromarray(texture.image_array), diffuse=(1.0, 1.0, 1.0, 1.0)
+            material = _TEXTURE_MATERIALS_CACHE.get(
+                texture,
+                (
+                    weakref.ref(texture),
+                    surface.metallic_factor,
+                    surface.roughness_factor,
+                    surface.base_color_factor,
+                    surface.transmission_factor,
+                    surface.ior,
+                    get_hashkey(emission) if emissive_kwargs else None,
+                    tuple((map_name, weakref.ref(map_texture)) for map_name, map_texture in maps_texture.items()),
+                ),
+                lambda: (
+                    pbr_material_factory(
+                        baseColorTexture=Image.fromarray(texture.image_array),
+                        baseColorFactor=color_f32_to_u8(image_rgba),
+                    )
+                    if emissive_kwargs or maps_kwargs
+                    else trimesh.visual.material.SimpleMaterial(
+                        image=Image.fromarray(texture.image_array), diffuse=image_rgba
+                    )
                 ),
             )
+            visual = trimesh.visual.TextureVisuals(uv=flipped_uvs, material=material)
         else:
-            # fall back to color texture
-            visual = trimesh.visual.ColorVisuals(vertex_colors=np.tile(texture.mean_color, [n_verts, 1]))
+            # A mesh without uvs takes the mean color of the image
+            visual = trimesh.visual.ColorVisuals(
+                vertex_colors=np.tile(color_to_rgba(texture.mean_color) * image_rgba, [n_verts, 1])
+            )
     elif isinstance(texture, gs.textures.ColorTexture):
         if n_verts is None:
             gs.raise_exception("n_verts is required for color texture.")
-        visual = trimesh.visual.ColorVisuals(vertex_colors=np.tile(np.array(texture.color), [n_verts, 1]))
-        assert visual.defined
+        if emissive_kwargs or maps_kwargs:
+            # The flat base color applies through a factor, but an image emissive, a normal map or an occlusion map
+            # still samples the uvs, so pass them.
+            material = pbr_material_factory(baseColorFactor=color_f32_to_u8(texture.color))
+            visual = trimesh.visual.TextureVisuals(uv=flipped_uvs, material=material)
+        else:
+            visual = trimesh.visual.ColorVisuals(vertex_colors=np.tile(np.array(texture.color), [n_verts, 1]))
+            assert visual.defined
     else:
         gs.raise_exception("Cannot get texture when generating trimesh visual.")
 
@@ -261,69 +720,55 @@ def surface_uvs_to_trimesh_visual(surface, uvs=None, n_verts=None):
 
 
 def convex_decompose(mesh, coacd_options):
-    # rescale mesh vertices to remove scale factor, and quantize to int to prevent cache miss due to rounding errors
+    # The decomposition of a scaled mesh is the decomposition of the mesh scaled, so the cache is keyed on vertices
+    # normalized by the mesh scale and the hulls are rescaled on the way out: every scaled copy of an asset shares a
+    # single entry.
     mesh_scale = float(np.linalg.norm(mesh.extents))
     assert not (np.isinf(mesh_scale) or np.isnan(mesh_scale) or mesh_scale <= 0.0)
-    discretized_vertices = discretize_array_for_hashing(mesh.vertices / mesh_scale)
-
-    # compute file name via hashing for caching
-    cvx_path = get_cvx_path(discretized_vertices, mesh.faces, coacd_options)
+    cache = get_cvx_cache(mesh.vertices / mesh_scale, mesh.faces, coacd_options)
 
     # loading pre-computed cache if available
     is_cached_loaded = False
-    if os.path.exists(cvx_path):
+    loaded_cache = cache.load()
+    if loaded_cache is not None:
         gs.logger.debug("Convex decomposition file (.cvx) found in cache.")
-        try:
-            with open(cvx_path, "rb") as file:
-                loaded_cache = pkl.load(file)
-            mesh_parts = loaded_cache["mesh_parts"]
-            cached_mesh_scale = loaded_cache["mesh_scale"]
+        mesh_parts = loaded_cache["mesh_parts"]
+        cached_mesh_scale = loaded_cache["mesh_scale"]
 
-            # rescale loaded mesh parts
-            if not (np.isinf(cached_mesh_scale) or np.isnan(cached_mesh_scale) or cached_mesh_scale <= 0.0):
-                rescale_factor = mesh_scale / cached_mesh_scale
-                for mesh_part in mesh_parts:
-                    mesh_part.vertices *= rescale_factor
-                is_cached_loaded = True
-            else:
-                # if cached mesh scale is invalid, ignore cache
-                is_cached_loaded = False
-        except (EOFError, ModuleNotFoundError, pkl.UnpicklingError, TypeError, MemoryError):
-            gs.logger.info("Ignoring corrupted cache.")
+        # rescale loaded mesh parts
+        if not (np.isinf(cached_mesh_scale) or np.isnan(cached_mesh_scale) or cached_mesh_scale <= 0.0):
+            rescale_factor = mesh_scale / cached_mesh_scale
+            for mesh_part in mesh_parts:
+                mesh_part.vertices *= rescale_factor
+            is_cached_loaded = True
 
     if not is_cached_loaded:
-        with gs.logger.timer("Running convex decomposition."):
-            mesh = coacd.Mesh(mesh.vertices, mesh.faces)
-            args = coacd_options
-            result = coacd.run_coacd(
-                mesh,
-                threshold=args.threshold,
-                max_convex_hull=args.max_convex_hull,
-                preprocess_mode=args.preprocess_mode,
-                preprocess_resolution=args.preprocess_resolution,
-                resolution=args.resolution,
-                mcts_nodes=args.mcts_nodes,
-                mcts_iterations=args.mcts_iterations,
-                mcts_max_depth=args.mcts_max_depth,
-                pca=args.pca,
-                merge=args.merge,
-                decimate=args.decimate,
-                max_ch_vertex=args.max_ch_vertex,
-                extrude=args.extrude,
-                extrude_margin=args.extrude_margin,
-                apx_mode=args.apx_mode,
-                seed=args.seed,
-            )
-            mesh_parts = []
-            for vs, fs in result:
-                mesh_parts.append(trimesh.Trimesh(vs, fs))
-            cache = {
-                "mesh_parts": mesh_parts,
-                "mesh_scale": mesh_scale,
-            }
-            os.makedirs(os.path.dirname(cvx_path), exist_ok=True)
-            with open(cvx_path, "wb") as file:
-                pkl.dump(cache, file)
+        gs.logger.info("Running convex decomposition.")
+        mesh = coacd.Mesh(mesh.vertices, mesh.faces)
+        args = coacd_options
+        result = coacd.run_coacd(
+            mesh,
+            threshold=args.threshold,
+            max_convex_hull=args.max_convex_hull,
+            preprocess_mode=args.preprocess_mode,
+            preprocess_resolution=args.preprocess_resolution,
+            resolution=args.resolution,
+            mcts_nodes=args.mcts_nodes,
+            mcts_iterations=args.mcts_iterations,
+            mcts_max_depth=args.mcts_max_depth,
+            pca=args.pca,
+            merge=args.merge,
+            decimate=args.decimate,
+            max_ch_vertex=args.max_ch_vertex,
+            extrude=args.extrude,
+            extrude_margin=args.extrude_margin,
+            apx_mode=args.apx_mode,
+            seed=args.seed,
+        )
+        mesh_parts = []
+        for vs, fs in result:
+            mesh_parts.append(trimesh.Trimesh(vs, fs))
+        cache.save({"mesh_parts": mesh_parts, "mesh_scale": mesh_scale})
 
     return mesh_parts
 
@@ -345,14 +790,18 @@ def postprocess_collision_geoms(
 ):
     # Convexification / decomposition of a collision mesh (convex hull and coacd decomposition) is the dominant cost of
     # adding a file-based entity, and a scene built from many copies of the same asset would otherwise redo it for every
-    # entity. The result is memoized on the geometry of the input collision meshes (quantized vertices and faces) and on
-    # every option / per-geom field that can change the outcome. The processed meshes are immutable (their vertices are
-    # only read downstream, alignment is folded into the link frame), so the cached ones are shared across entities,
-    # which also collapses their memory footprint. Only fresh g_info dicts are handed back so the caller can re-express
-    # the per-geom pose in place without corrupting the template.
+    # entity. The result is memoized on the geometry of the input collision meshes and on every option / per-geom field
+    # that can change the outcome. The processed meshes are immutable (their vertices are only read downstream,
+    # alignment is folded into the link frame), so the cached ones are shared across entities, which also collapses
+    # their memory footprint. Only fresh g_info dicts are handed back so the caller can re-express the per-geom pose in
+    # place without corrupting the template.
     if not g_infos:
         return []
 
+    # Keyed on the vertices themselves rather than matched within a tolerance the way the on-disk caches are: one
+    # entry per distinct input keeps every variant of a same topology evictable on its own, which is what bounds the
+    # footprint of this cache. Re-exports of one asset are what tolerant matching buys, and they cost nothing here
+    # since the expensive steps this memoizes hit their own tolerant on-disk cache anyway.
     key_parts = [
         bool(decimate),
         int(decimate_face_num),
@@ -365,15 +814,17 @@ def postprocess_collision_geoms(
     for g_info in g_infos:
         mesh = g_info["mesh"]
         geom_type = g_info.get("type")
-        friction = g_info.get("friction")
         sol_params = g_info.get("sol_params")
         key_parts += [
-            discretize_array_for_hashing(mesh.verts),
+            np.ascontiguousarray(mesh.verts),
             np.ascontiguousarray(mesh.faces),
             -1 if geom_type is None else int(geom_type),
             int(g_info.get("contype", 0)),
             int(g_info.get("conaffinity", 0)),
-            float("nan") if friction is None else float(friction),
+            *(
+                float("nan") if g_info.get(name) is None else float(g_info[name])
+                for name in (*gs.options.Geom.model_fields, "density")
+            ),
             np.zeros(0) if sol_params is None else np.ascontiguousarray(sol_params, dtype=np.float64),
             np.ascontiguousarray(g_info.get("pos", gu.zero_pos()), dtype=np.float64),
             np.ascontiguousarray(g_info.get("quat", gu.identity_quat()), dtype=np.float64),
@@ -392,27 +843,35 @@ def postprocess_collision_geoms(
             coacd_options,
             watertighten,
         )
-        n_bytes = sum(g_info["mesh"].verts.nbytes + g_info["mesh"].faces.nbytes for g_info in cached)
+        # The normals the geoms built from the cache share are computed on it, the vertex normals from the face
+        # normals, so both count in what it holds
+        n_bytes = sum(
+            g_info["mesh"].verts.nbytes
+            + g_info["mesh"].faces.nbytes
+            + g_info["mesh"].trimesh.face_normals.nbytes
+            + g_info["mesh"].trimesh.vertex_normals.nbytes
+            for g_info in cached
+        )
         _COLLISION_GEOMS_CACHE.put(key, cached, n_bytes)
 
-    # Hand back per-entity geoms that share the cached geometry and its derived data (edges, vertex adjacency, inertia)
-    # with the template, but own their trimesh and surface. This keeps appearance per-entity (each entity gets an
-    # independent, e.g. randomized, collision color) while the heavy geometry is computed once and its arrays are
-    # shared. Edges and adjacency are always needed, so they are populated up front; inertia is queried lazily through
-    # the template (only entities that align their link frame need it) to avoid eager convex-hull work.
+    # Hand back per-entity geoms that share the arrays of the cached geometry, and the data derived from it since they
+    # have its hash (see 'Mesh.tmesh_hash'), but own their trimesh and surface. This keeps appearance per-entity (each
+    # entity gets an independent, e.g. randomized, collision color) while the heavy geometry is computed once.
     result = []
     for g_info in cached:
         template = g_info["mesh"]
         template_tmesh = template.trimesh
         mesh = gs.Mesh(
-            mesh=trimesh.Trimesh(vertices=template_tmesh.vertices, faces=template_tmesh.faces, process=False),
+            mesh=trimesh.Trimesh(
+                vertices=template_tmesh.vertices,
+                faces=template_tmesh.faces,
+                vertex_normals=template_tmesh.vertex_normals,
+                process=False,
+            ),
             surface=gs.surfaces.Collision(),
             uvs=template.uvs,
             metadata=template.metadata.copy(),
         )
-        mesh._unique_edges = template.get_unique_edges()
-        mesh._vert_adjacency = template.get_vert_adjacency()
-        mesh._inertial_info_source = template
         result.append({**g_info, "mesh": mesh})
     return result
 
@@ -431,6 +890,12 @@ def _postprocess_collision_geoms_impl(
     if not g_infos:
         return []
 
+    # Check whether the geometries are authored, ie they are all watertight and convex, as a cheap proxy
+    is_authored = all(
+        (tmesh := g_info["mesh"].trimesh).is_winding_consistent and tmesh.is_watertight and tmesh.is_convex
+        for g_info in g_infos
+    )
+
     # Weld coincident vertices of non-convex collision meshes onto a separate copy. Formats that store unshared
     # per-face vertices (notably STL) yield a vertex soup whose duplicates differ only by float rounding; the
     # downstream exact dedup at geom build only partially fuses them, leaving a degraded (sliver) mesh that corrupts
@@ -438,7 +903,7 @@ def _postprocess_collision_geoms_impl(
     # may be the very same trimesh as the visual geom, so the weld must not be done in place: only the collision geom
     # is swapped for the welded copy, leaving the visual vertices untouched. Already-shared meshes (OBJ, glTF) weld to
     # no fewer vertices and keep their original geom.
-    if not convexify:
+    if not is_authored and not convexify:
         for g_info in g_infos:
             if g_info["type"] != gs.GEOM_TYPE.MESH:
                 continue
@@ -455,93 +920,30 @@ def _postprocess_collision_geoms_impl(
     # Note that this procedure is only applied if the estimated volume is significantly different before and after
     # repair, to avoid altering the original mesh without actual benefit. Moreover, only duplicate faces are removed,
     # which is less aggressive than `Trimesh.process(validate=True)`.
-    for g_info in g_infos:
-        mesh = g_info["mesh"]
-        tmesh = mesh.trimesh
-        if g_info["type"] != gs.GEOM_TYPE.MESH:
-            continue
-        if tmesh.is_winding_consistent and not tmesh.is_watertight:
-            tmesh_repaired = tmesh.copy()
-            tmesh_repaired.update_faces(tmesh_repaired.unique_faces())
-            if tmesh_repaired.volume < 0.0:
-                tmesh_repaired.invert()
-            if abs(tmesh_repaired.volume) < gs.EPS:
+    if not is_authored:
+        for g_info in g_infos:
+            mesh = g_info["mesh"]
+            tmesh = mesh.trimesh
+            if g_info["type"] != gs.GEOM_TYPE.MESH:
                 continue
-            if abs(abs(tmesh.volume / tmesh_repaired.volume) - 1.0) > MESH_REPAIR_ERROR_THRESHOLD:
-                gs.logger.info(
-                    "Collision mesh is not watertight and has ill-defined volume. It will be repaired by removing "
-                    "duplicate faces."
-                )
-                tmesh.update_faces(tmesh.unique_faces())
-                tmesh._cache.clear()
-                tmesh.visual._cache.clear()
+            if tmesh.is_winding_consistent and not tmesh.is_watertight:
+                volume_repaired = get_signed_volume(tmesh.vertices, tmesh.faces[tmesh.unique_faces()])
+                if abs(volume_repaired) < gs.EPS:
+                    continue
+                volume = get_signed_volume(tmesh.vertices, tmesh.faces)
+                if abs(abs(volume / volume_repaired) - 1.0) > MESH_REPAIR_ERROR_THRESHOLD:
+                    gs.logger.info(
+                        "Collision mesh is not watertight and has ill-defined volume. It will be repaired by removing "
+                        "duplicate faces."
+                    )
+                    tmesh.update_faces(tmesh.unique_faces())
+                    tmesh._cache.clear()
+                    tmesh.visual._cache.clear()
 
-    # Watertighten non-convex meshes that are not already closed. The convex path skips this: the convex hull /
-    # decomposition replaces the surface anyway, so an alpha-wrap of the input would be wasted work. Each unique
-    # (vertex, face) pair is wrapped at most once - one entity can hold many sub-meshes that share buffers
-    # (repeated wheels, bolts, panel decorations from URDF parts) and re-running the wrap on each one would be
-    # pure duplicated effort.
-    if not convexify and watertighten is not None:
-        from .watertighten import watertighten_mesh
-
-        # Fuse every non-watertight MESH-type g_info into one combined triangle soup, run the SDF wrap once on
-        # the union, and replace the first of those g_infos with the wrap output (dropping the rest). Wrapping
-        # each sub-piece independently would produce overlapping closed surfaces - one per piece - which the
-        # downstream SDF / contact generator would then read as nested layers; a single fused wrap is one
-        # closed surface for the whole entity and also runs in one SDF pass instead of N.
-        mesh_idx: list[int] = []
-        verts_chunks: list[np.ndarray] = []
-        faces_chunks: list[np.ndarray] = []
-        v_offset = 0
-        for i, g_info in enumerate(g_infos):
-            tmesh = g_info["mesh"].trimesh
-            if g_info["type"] != gs.GEOM_TYPE.MESH or tmesh.is_watertight:
-                continue
-            mesh_idx.append(i)
-            verts_chunks.append(np.asarray(tmesh.vertices, dtype=np.float64))
-            faces_chunks.append(np.asarray(tmesh.faces, dtype=np.int32) + v_offset)
-            v_offset += len(tmesh.vertices)
-        if mesh_idx:
-            verts_in = np.concatenate(verts_chunks, axis=0)
-            faces_in = np.concatenate(faces_chunks, axis=0).astype(np.int32, copy=False)
-            # On-disk cache keyed by (vertices, faces, aggressiveness): a repeated run on the same entity is a
-            # file read instead of a multi-second SDF + DC + QEM rebuild. The reader tolerates corruption
-            # (partial writes, stale pickles, missing modules) by falling back to a fresh compute, matching
-            # the pattern used by `get_cvx_path` above.
-            cache_path = get_wt_path(verts_in, faces_in, watertighten)
-            from_cache = False
-            v_out = f_out = None
-            if os.path.exists(cache_path):
-                try:
-                    with open(cache_path, "rb") as fp:
-                        v_out, f_out = pkl.load(fp)
-                    from_cache = True
-                except (EOFError, ModuleNotFoundError, pkl.UnpicklingError, TypeError, MemoryError):
-                    gs.logger.info("Ignoring corrupted watertighten cache.")
-            if not from_cache:
-                v_out, f_out = watertighten_mesh(verts_in, faces_in, aggressiveness=watertighten)
-                os.makedirs(get_wt_cache_dir(), exist_ok=True)
-                with open(cache_path, "wb") as fp:
-                    pkl.dump((v_out, f_out), fp, protocol=pkl.HIGHEST_PROTOCOL)
-            fused = trimesh.Trimesh(vertices=v_out, faces=f_out, process=False)
-            metadata = g_infos[mesh_idx[0]]["mesh"].metadata.copy()
-            metadata["watertightened"] = True
-            g_infos[mesh_idx[0]]["mesh"] = gs.Mesh.from_trimesh(
-                mesh=fused,
-                surface=gs.surfaces.Collision(),
-                metadata=metadata,
-            )
-            for i in reversed(mesh_idx[1:]):
-                del g_infos[i]
-            gs.logger.info(
-                f"Watertightened {len(mesh_idx)} non-watertight collision sub-mesh(es) into one fused wrap "
-                f"({'cache hit' if from_cache else 'fresh compute'}): "
-                f"{len(verts_in)} -> {len(v_out)} vertices, {len(faces_in)} -> {len(f_out)} faces."
-            )
-
-    # Check if all the geometries can be convexified without decomposition
-    must_decompose = False
-    if convexify:
+    # Check which geometries can be convexified without decomposition
+    geoms_must_decompose = [False] * len(g_infos)
+    volume_err_max = 0.0
+    if not is_authored and convexify:
         for i_g, g_info in enumerate(g_infos):
             mesh = g_info["mesh"]
             tmesh = mesh.trimesh
@@ -549,8 +951,9 @@ def _postprocess_collision_geoms_impl(
             # Skip geometries that do not corresponds to mesh or have no enclosed volume
             if g_info["type"] != gs.GEOM_TYPE.MESH:
                 continue
-            cmesh = trimesh.convex.convex_hull(tmesh)
-            if abs(cmesh.volume) < gs.EPS:
+            cmesh = convex_hull(tmesh)
+            cmesh_volume = get_signed_volume(cmesh.vertices, cmesh.faces)
+            if abs(cmesh_volume) < gs.EPS:
                 continue
 
             # Fix mesh temporarily to make volume computation more reliable
@@ -558,77 +961,92 @@ def _postprocess_collision_geoms_impl(
                 tmesh = tmesh.copy()
                 tmesh.process(validate=True)
 
-            # Fix negative volume by inverting faces
-            if tmesh.volume < 0.0:
-                tmesh = tmesh.copy()
-                tmesh.invert()
-
-            # Compute volume approximation error between true geometry and its convex hull conservatively
+            # Compute volume approximation error between true geometry and its convex hull conservatively. The volume
+            # of a mesh wound inward is negative.
             if not tmesh.is_winding_consistent:
-                volume_err = float("inf")
-                must_decompose = not math.isinf(decompose_error_threshold)
-                if not must_decompose and len(g_infos) > 1:
-                    gs.logger.warning(
-                        f"Winding not consistent for submesh '{mesh.metadata.get('name', i_g)}'. Forcing convex "
-                        "decomposition..."
-                    )
-            elif abs(tmesh.volume) > gs.EPS:
-                volume_err = abs(cmesh.volume / abs(tmesh.volume) - 1.0)
+                if not math.isinf(decompose_error_threshold):
+                    geoms_must_decompose[i_g] = True
+                    volume_err_max = float("inf")
+            elif abs(volume := get_signed_volume(tmesh.vertices, tmesh.faces)) > gs.EPS:
+                volume_err = abs(cmesh_volume / abs(volume) - 1.0)
                 if volume_err > decompose_error_threshold:
-                    must_decompose = True
-                    if not must_decompose and len(g_infos) > 1:
-                        gs.logger.warning(
-                            f"Convex hull of submesh '{mesh.metadata.get('name') or i_g}' is not accurate enough for "
-                            f"collision detection ({volume_err:.3f}). Forcing convex decomposition..."
+                    geoms_must_decompose[i_g] = True
+                    volume_err_max = max(volume_err_max, volume_err)
+    must_decompose = any(geoms_must_decompose)
+
+    # Fuse collision geoms that share a collision group and contact parameters into one closed surface per consistent
+    # sub-group, transforming each sub-mesh into its group's first geom frame so the fused geom keeps that pose. One
+    # surface per group exposes the whole-object topology needed to detect enclosure correctly and to estimate wall
+    # thickness (which sets the grid SDF cell size, hence collision accuracy), and it is cheaper - fewer vertices to
+    # scan and roughly one contact set per link instead of per geom. All geom types can be merged except planes and
+    # terrains. On the nonconvex path, sub-groups are systematically fused unless watertightening is disabled; on the
+    # convex path, only when one of their members requires decomposition.
+    geoms_is_fused = [False] * len(g_infos)
+    if len(g_infos) > 1 and ((not convexify and watertighten is not None) or (not is_authored and must_decompose)):
+        fusion_groups: list[list[int]] = []
+        for i, g_info in enumerate(g_infos):
+            # Join the first existing sub-group with a matching collision group and contact params, else open a new one.
+            if g_info["type"] not in (gs.GEOM_TYPE.PLANE, gs.GEOM_TYPE.TERRAIN):
+                for fusion_group in fusion_groups:
+                    first_g_info = g_infos[fusion_group[0]]
+                    if (
+                        first_g_info["type"] not in (gs.GEOM_TYPE.PLANE, gs.GEOM_TYPE.TERRAIN)
+                        and all(first_g_info.get(name) == g_info.get(name) for name in ("contype", "conaffinity"))
+                        and all(
+                            np.allclose(
+                                *(np.nan if info.get(name) is None else info[name] for info in (first_g_info, g_info)),
+                                equal_nan=True,
+                            )
+                            # A fused mesh carries one value of each quantity a geom takes from its asset or a
+                            # patch (see 'gs.options.Geom'), so geoms differing in any stay separate. A
+                            # quantity left unset, or given as None, compares as missing.
+                            for name in (*gs.options.Geom.model_fields, "density", "sol_params")
                         )
+                    ):
+                        fusion_group.append(i)
+                        break
+                else:
+                    fusion_groups.append([i])
+            else:
+                fusion_groups.append([i])
 
-    # Check whether merging the geometries is possible, i.e.
-    # * They are all meshes
-    # * They belong to the same collision group (same contype and conaffinity)
-    # * Their physical properties are the same (friction coef and contact solver parameters)
-    if (must_decompose or not convexify) and len(g_infos) > 1:
-        is_merged = all(g_info["type"] == gs.GEOM_TYPE.MESH for g_info in g_infos)
-        for name in ("contype", "conaffinity", "friction", "sol_params"):
-            if not is_merged:
-                break
-            values = np.stack([g_info.get(name, float("nan")) for g_info in g_infos], axis=0)
-            diffs = np.diff(values, axis=0)
-            if not (np.isnan(diffs).all(axis=0) | (np.abs(diffs) < gs.EPS).all(axis=0)).all():
-                is_merged = False
-
-        # Merge geometry into a single mesh, always preserving the first geom's local pose.
-        # Each submesh's vertices are expressed relative to the first geom's frame, so the
-        # merged geom inherits the first geom's pos/quat unchanged.
-        if is_merged:
-            first_g_info = g_infos[0]
+        fused_infos = []
+        geoms_is_fused = []
+        for fusion_group in fusion_groups:
+            if len(fusion_group) == 1 or (convexify and not any(geoms_must_decompose[i] for i in fusion_group)):
+                fused_infos.extend(g_infos[i] for i in fusion_group)
+                geoms_is_fused.extend([False] * len(fusion_group))
+                continue
+            first_g_info = g_infos[fusion_group[0]]
+            T_first_inv = np.linalg.inv(
+                gu.trans_quat_to_T(first_g_info.get("pos", gu.zero_pos()), first_g_info.get("quat", gu.identity_quat()))
+            )
             tmeshes = []
             metadata = set(first_g_info["mesh"].metadata.items())
-            T_first_inv = np.linalg.inv(
-                gs.utils.geom.trans_quat_to_T(
-                    first_g_info.get("pos", gu.zero_pos()),
-                    first_g_info.get("quat", gu.identity_quat()),
-                )
-            )
-            for g_info in g_infos:
+            for i in fusion_group:
+                g_info = g_infos[i]
                 mesh = g_info["mesh"]
                 tmesh = mesh.trimesh
-                T_rel = T_first_inv @ gs.utils.geom.trans_quat_to_T(
-                    g_info.get("pos", gu.zero_pos()),
-                    g_info.get("quat", gu.identity_quat()),
+                T_rel = T_first_inv @ gu.trans_quat_to_T(
+                    g_info.get("pos", gu.zero_pos()), g_info.get("quat", gu.identity_quat())
                 )
                 if not np.allclose(T_rel, np.eye(4)):
                     tmesh = tmesh.copy()
                     tmesh.apply_transform(T_rel)
                 metadata &= set(mesh.metadata.items())
                 tmeshes.append(tmesh)
-
             tmesh = trimesh.util.concatenate(tmeshes)
-            metadata = dict(metadata) | {"merged": True}
-            mesh = gs.Mesh.from_trimesh(mesh=tmesh, surface=gs.surfaces.Collision(), metadata=metadata)
-            g_infos = [{**first_g_info, **dict(mesh=mesh)}]
+            mesh = gs.Mesh.from_trimesh(
+                mesh=tmesh, surface=gs.surfaces.Collision(), metadata=dict(metadata) | {"merged": True}
+            )
+            fused_infos.append({**first_g_info, **dict(type=gs.GEOM_TYPE.MESH, data=None, mesh=mesh)})
+            geoms_is_fused.append(True)
+        g_infos = fused_infos
 
-        # Try again to convexify then apply convex decomposition if not possible
-        if must_decompose and is_merged:
+        # A genuinely fused mesh (a sub-group of more than one geom) re-enters the pipeline so its convex hull /
+        # decomposition is recomputed on the union; requiring an actual merge stops infinite recursion once every
+        # sub-group is either a singleton or accurate enough to skip decomposition.
+        if convexify and any(geoms_is_fused):
             return _postprocess_collision_geoms_impl(
                 g_infos,
                 decimate,
@@ -640,16 +1058,41 @@ def _postprocess_collision_geoms_impl(
                 watertighten,
             )
 
-    if must_decompose:
-        if math.isinf(volume_err):
+    # Nonconvex: watertighten each fused surface into a closed mesh so the grid SDF is reliable. The convex path skips
+    # this (its hull / decomposition replaces the surface anyway, so an alpha-wrap would be wasted work).
+    if not convexify and watertighten is not None:
+        from .watertighten import watertighten_mesh
+
+        for g_info, is_fused in zip(g_infos, geoms_is_fused):
+            # Fused geoms are always watertightened, as their sub-meshes may overlap while being individually
+            # watertight. Other geoms are skipped if they are not generic meshes or already watertight or convex.
+            tmesh = g_info["mesh"].trimesh
+            if not is_fused and (g_info["type"] != gs.GEOM_TYPE.MESH or tmesh.is_watertight or tmesh.is_convex):
+                continue
+
+            # On-disk cache keyed by (vertices, faces, aggressiveness): a repeated build on the same geom is a file read
+            # instead of a multi-second SDF + DC + QEM rebuild.
+            cache = get_wt_cache(tmesh.vertices, tmesh.faces, watertighten)
+            cached_mesh = cache.load()
+            if cached_mesh is None:
+                cached_mesh = watertighten_mesh(tmesh.vertices, tmesh.faces, aggressiveness=watertighten)
+                cache.save(cached_mesh)
+            v_out, f_out = cached_mesh
+            fused = trimesh.Trimesh(vertices=v_out, faces=f_out, process=False)
+            metadata = g_info["mesh"].metadata.copy()
+            metadata["watertightened"] = True
+            g_info["mesh"] = gs.Mesh.from_trimesh(mesh=fused, surface=gs.surfaces.Collision(), metadata=metadata)
+
+    if not is_authored and must_decompose:
+        if math.isinf(volume_err_max):
             gs.logger.info(
                 "Collision mesh has inconsistent winding and 'decompose_error_threshold' != float('inf'). "
                 "Falling back to more expensive convex decomposition (see FileMorph options)."
             )
         else:
             gs.logger.info(
-                f"Convex hull is not accurate enough for collision detection ({volume_err:.3f}). Falling back to more "
-                "expensive convex decomposition (see FileMorph options)."
+                f"Convex hull is not accurate enough for collision detection ({volume_err_max:.3f}). Falling back to "
+                "more expensive convex decomposition (see FileMorph options)."
             )
         _g_infos = []
         for g_info in g_infos:
@@ -657,13 +1100,13 @@ def _postprocess_collision_geoms_impl(
             tmesh = mesh.trimesh
             if g_info["type"] != gs.GEOM_TYPE.MESH:
                 volume_err = 0.0
-            if not tmesh.is_winding_consistent:
+            elif not tmesh.is_winding_consistent:
                 volume_err = float("inf")
-            elif abs(tmesh.volume) < gs.EPS:
+            elif abs(volume := get_signed_volume(tmesh.vertices, tmesh.faces)) < gs.EPS:
                 volume_err = 0.0
             else:
-                cmesh = trimesh.convex.convex_hull(tmesh)
-                volume_err = abs(cmesh.volume / abs(tmesh.volume) - 1.0)
+                cmesh = convex_hull(tmesh)
+                volume_err = abs(get_signed_volume(cmesh.vertices, cmesh.faces) / abs(volume) - 1.0)
             if volume_err > decompose_error_threshold:  # Note that 'inf' is not larger than 'inf'
                 tmeshes = convex_decompose(tmesh, coacd_options)
                 meshes = [
@@ -725,22 +1168,62 @@ def _load_trimesh_scene_cached(path, group_by_material, mtime) -> "trimesh.Scene
     # exact same bytes for every entity. The result is keyed by file modification time so an edited asset is reloaded.
     # The returned scene is treated as an immutable template - callers copy each geometry out before applying scale or
     # surface - so it is never mutated and is safe to share across entities.
-    return trimesh.load(path, force="scene", group_material=group_by_material, process=False)
+    return load_trimesh(path, force="scene", group_material=group_by_material, process=False)
 
 
 register_cache_clear(_load_trimesh_scene_cached.cache_clear)
 
 
-def parse_mesh_trimesh(path, group_by_material, scale, is_mesh_zup, surface) -> "list[gs.Mesh]":
-    meshes: list[gs.Mesh] = []
-    scene = _load_trimesh_scene_cached(path, group_by_material, os.path.getmtime(path))
+# Meshes of a file brought to the z-up frame and scaled, kept as long as any mesh built from them lives
+_FILE_TMESHES_CACHE = OwnedCache()
+
+
+def _load_trimesh_geometries(path, group_by_material, scale, is_mesh_zup, mtime) -> "tuple[trimesh.Trimesh, ...]":
+    """Load the meshes of a file, brought to the z-up frame and scaled.
+
+    Their arrays are read-only, the meshes built from them sharing them (see 'Mesh.from_trimesh'), so that writing
+    into them raises rather than changing every one of those meshes.
+    """
+    scene = _load_trimesh_scene_cached(path, group_by_material, mtime)
+    tmeshes = []
     for tmesh in scene.geometry.values():
         if not isinstance(tmesh, trimesh.Trimesh):
             gs.raise_exception(f"Mesh type not supported: {path}")
-        mesh = gs.Mesh.from_trimesh(
-            mesh=tmesh, scale=scale, surface=surface, is_mesh_zup=is_mesh_zup, metadata={"mesh_path": path}
+        tmesh = tmesh.copy(include_cache=True)
+        if not is_mesh_zup:
+            tmesh.apply_transform(Y_UP_TRANSFORM.T)
+        tmesh.apply_scale(np.atleast_1d(scale))
+        # The transforms leave the normals stored in the file strided, which every trimesh wrapping them would copy back
+        # to contiguous (see 'Mesh.from_trimesh' for the cache read)
+        face_normals, vertex_normals = tmesh._cache["face_normals"], tmesh._cache["vertex_normals"]
+        if face_normals is not None:
+            tmesh.face_normals = np.ascontiguousarray(face_normals)
+        if vertex_normals is not None:
+            tmesh.vertex_normals = np.ascontiguousarray(vertex_normals)
+        for array in (tmesh.vertices, tmesh.faces, tmesh._cache["face_normals"], tmesh._cache["vertex_normals"]):
+            if array is not None:
+                array.flags.writeable = False
+        tmeshes.append(tmesh)
+    return tuple(tmeshes)
+
+
+def parse_mesh_trimesh(path, group_by_material, scale, is_mesh_zup, surface) -> "list[gs.Mesh]":
+    # The meshes of a file are processed once for all the entities instantiating it at one scale, which share them
+    key = (path, group_by_material, scale, is_mesh_zup, os.path.getmtime(path))
+    tmeshes = _FILE_TMESHES_CACHE.find(key)
+    if tmeshes is None:
+        tmeshes = _load_trimesh_geometries(*key)
+    meshes = [
+        gs.Mesh.from_trimesh(
+            mesh=tmesh,
+            surface=surface,
+            metadata={"mesh_path": path, "imported_as_zup": is_mesh_zup},
+            share_arrays=True,
         )
-        meshes.append(mesh)
+        for tmesh in tmeshes
+    ]
+    for mesh in meshes:
+        _FILE_TMESHES_CACHE.own(mesh, key, tmeshes)
     return meshes
 
 
@@ -757,6 +1240,9 @@ def adjust_alpha_cutoff(alpha_cutoff, alpha_mode):
 
 
 def PIL_to_array(image):
+    # A paletted image stores indices into its palette, so its texels are the colors those indices stand for
+    if isinstance(image, Image.Image) and image.mode == "P":
+        image = image.convert("RGBA" if "transparency" in image.info else "RGB")
     return np.array(image)
 
 
@@ -779,97 +1265,87 @@ def apply_transform(transform, positions, normals=None):
 
     transformed_normals = normals
     if normals is not None:
-        rot_mat = transform[:3, :3]
-        if np.abs(3.0 - np.trace(rot_mat)) > gs.EPS**2:  # has rotation or scaling
-            transformed_normals = normals @ rot_mat
-            scale = np.linalg.norm(rot_mat, axis=1, keepdims=True)
-            if np.any(np.abs(scale - 1.0) > gs.EPS):  # has scale
-                transformed_normals /= np.linalg.norm(transformed_normals, axis=1, keepdims=True)
+        lin_mat = transform[:3, :3]
+        if not np.allclose(lin_mat, np.identity(3), atol=gs.EPS):  # has rotation or scaling
+            # A normal is a covector, so it maps through the cofactor matrix of the linear part, whose rows are the
+            # cross products of the other two rows. That matrix sends the cross product of two edges to the cross
+            # product of the transformed edges, keeping a normal perpendicular to its own triangle under any scaling.
+            cofactor_mat = np.cross(np.roll(lin_mat, -1, axis=0), np.roll(lin_mat, -2, axis=0))
+            transformed_normals = normals @ cofactor_mat
+            transformed_normals /= np.linalg.norm(transformed_normals, axis=1, keepdims=True)
 
     return transformed_positions, transformed_normals
 
 
 def create_frame(
-    origin_radius=0.012, axis_radius=0.005, axis_length=1.0, head_radius=0.01, head_length=0.03, sections=12
-):
+    origin_radius: float = 0.012,
+    axis_radius: float = 0.005,
+    axis_length: float = 1.0,
+    head_radius: float = 0.01,
+    head_length: float = 0.03,
+    sections: int = 12,
+) -> trimesh.Trimesh:
     origin = create_sphere(radius=origin_radius, subdivisions=2)
 
-    x = create_arrow(
-        length=axis_length,
-        radius=axis_radius,
-        l_ratio=head_length / axis_length,
-        r_ratio=head_radius / axis_radius,
-        body_color=(0.7, 0.0, 0.0, 1.0),
-        head_color=(0.7, 0.7, 0.7, 1.0),
-        sections=sections,
-    )
-    y = create_arrow(
-        length=axis_length,
-        radius=axis_radius,
-        l_ratio=head_length / axis_length,
-        r_ratio=head_radius / axis_radius,
-        body_color=(0.0, 0.7, 0.0, 1.0),
-        head_color=(0.7, 0.7, 0.7, 1.0),
-        sections=sections,
-    )
-    z = create_arrow(
-        length=axis_length,
-        radius=axis_radius,
-        l_ratio=head_length / axis_length,
-        r_ratio=head_radius / axis_radius,
-        body_color=(0.0, 0.0, 0.7, 1.0),
-        head_color=(0.7, 0.7, 0.7, 1.0),
-        sections=sections,
-    )
+    # The arrows point along z, then rotate onto x and y
+    axes = []
+    for body_color, euler in (
+        ((0.7, 0.0, 0.0, 1.0), (0.0, 90.0, 0.0)),
+        ((0.0, 0.7, 0.0, 1.0), (-90.0, 0.0, 0.0)),
+        ((0.0, 0.0, 0.7, 1.0), (0.0, 0.0, 0.0)),
+    ):
+        axis = create_arrow(
+            length=axis_length,
+            radius=axis_radius,
+            l_ratio=head_length / axis_length,
+            r_ratio=head_radius / axis_radius,
+            body_color=body_color,
+            head_color=(0.7, 0.7, 0.7, 1.0),
+            sections=sections,
+        )
+        axis.vertices = gu.transform_by_R(axis.vertices, gu.euler_to_R(euler))
+        axes.append(axis)
 
-    x.vertices = gu.transform_by_R(x.vertices, gu.euler_to_R((0.0, 90.0, 0.0)))
-    y.vertices = gu.transform_by_R(y.vertices, gu.euler_to_R((-90.0, 0.0, 0.0)))
-
-    return trimesh.util.concatenate([origin, x, y, z])
+    return trimesh.util.concatenate([origin, *axes])
 
 
-def create_camera_frustum(camera, color):
+def create_camera_frustum(camera: "Camera", color: np.ndarray | Sequence[float]) -> trimesh.Trimesh:
     # camera
-    camera_mesh = trimesh.load(os.path.join(get_src_dir(), "assets", "meshes", "camera/camera.glb"), force="mesh")
+    camera_mesh = load_trimesh(os.path.join(get_assets_dir(), "meshes", "camera", "camera.glb"), force="mesh")
     camera_mesh.visual = camera_mesh.visual.to_color()
     camera_mesh.apply_translation([0.0, 0.0, 1.0])
     camera_mesh.apply_scale(0.05)
 
-    # frustum
-    near_half_height = camera.near * np.tan(np.deg2rad(camera.fov / 2))
-    near_half_width = near_half_height * camera.aspect_ratio
-    far_half_height = camera.far * np.tan(np.deg2rad(camera.fov / 2))
-    far_half_width = far_half_height * camera.aspect_ratio
-
-    # Define the vertices of the frustum
-    vertices = np.array(
-        [
-            [0, 0, 0],  # apex
-            [-near_half_width, -near_half_height, -camera.near],  # near bottom left
-            [near_half_width, -near_half_height, -camera.near],  # near bottom right
-            [near_half_width, near_half_height, -camera.near],  # near top right
-            [-near_half_width, near_half_height, -camera.near],  # near top left
-            [-far_half_width, -far_half_height, -camera.far],  # far bottom left
-            [far_half_width, -far_half_height, -camera.far],  # far bottom right
-            [far_half_width, far_half_height, -camera.far],  # far top right
-            [-far_half_width, far_half_height, -camera.far],  # far top left
-        ]
+    # The frustum, through the boundary of the image between the clipping distances: rays from the pixels along the
+    # edges of the image, from its bottom-left corner around it, in pixels from its top-left corner with the rows going
+    # down. The rays of a pinhole camera span planes between the corners, those of a fisheye camera bend along each
+    # edge, at distances from the camera along each ray.
+    width, height = camera.res
+    (fx, _, cx), (_, fy, cy), _ = camera.intrinsics
+    n_side = 16 if camera.model == "fisheye" else 1
+    sides_pos = np.linspace(0.0, 1.0, n_side, endpoint=False)
+    sides_end = np.ones_like(sides_pos)
+    image_boundary = np.concatenate(
+        (
+            np.stack((width * sides_pos, height * sides_end), axis=-1),
+            np.stack((width * sides_end, height * (1.0 - sides_pos)), axis=-1),
+            np.stack((width * (1.0 - sides_pos), 0.0 * sides_end), axis=-1),
+            np.stack((0.0 * sides_end, height * sides_pos), axis=-1),
+        )
     )
+    if camera.model == "fisheye":
+        rays, _ = gu.fisheye_pixels_to_rays(image_boundary, (fx, fy, cx, cy), camera.distortion)
+    else:
+        rays = np.concatenate(((image_boundary - (cx, cy)) / (fx, fy), np.ones((len(image_boundary), 1))), axis=-1)
+    # From the frame of the camera of OpenCV to that of the camera, which looks along -z with y up
+    rays[:, 1:] *= -1.0
+    vertices = np.concatenate((np.zeros((1, 3)), camera.near * rays, camera.far * rays))
 
-    # Define the faces of the frustum
-    faces = np.array(
-        [
-            # # near face
-            # [1, 2, 3, 4],
-            # # far face
-            # [5, 6, 7, 8],
-            # side face
-            [2, 1, 5, 6],
-            [3, 2, 6, 7],
-            [4, 3, 7, 8],
-            [1, 4, 8, 5],
-        ]
-    )
+    # The side faces of the frustum, between consecutive rays, leaving it open at its near and far ends
+    n_boundary = len(image_boundary)
+    i_v = 1 + np.arange(n_boundary)
+    i_v_next = 1 + (np.arange(n_boundary) + 1) % n_boundary
+    faces = np.stack((i_v_next, i_v, i_v + n_boundary, i_v_next + n_boundary), axis=-1)
 
     # Create the frustum mesh
     frustum_mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
@@ -895,7 +1371,6 @@ def create_tets_mesh(n_tets=1, halfsize=1.0, quats=None, randomize_halfsize=True
             np.tile(np.random.uniform(0.3, 1.9, size=(n_tets * 4, 1)), [1, vert_per_tet // 4 * 3]).reshape(-1, 3)
             * halfsize
         )
-        # halfsize = np.random.uniform(0.2, 1.9, size=(n_tets * vert_per_tet, 3)) * halfsize
 
     vertices = (
         np.tile(
@@ -1173,19 +1648,16 @@ def create_plane(
     mesh.vertices[:, 2] -= thickness / 2
     mesh.vertices = gu.transform_by_R(mesh.vertices, gu.z_up_to_R(np.asarray(normal, dtype=np.float32)))
 
-    half_x, half_y = (plane_size[0] * 0.5, plane_size[1] * 0.5)
-    verts = np.array(
-        [
-            [-half_x, -half_y, 0.0],
-            [half_x, -half_y, 0.0],
-            [half_x, half_y, 0.0],
-            [-half_x, -half_y, 0.0],
-            [half_x, half_y, 0.0],
-            [-half_x, half_y, 0.0],
-        ],
-        dtype=np.float32,
-    )
-    faces = np.arange(6, dtype=np.int32).reshape(-1, 3)
+    # Grid of vertices spanning the plane, split in cells no larger than PLANE_MAX_CELL_SIZE (see its definition)
+    n_cells_x, n_cells_y = (math.ceil(size / PLANE_MAX_CELL_SIZE) for size in plane_size)
+    verts_x = np.linspace(-0.5 * plane_size[0], 0.5 * plane_size[0], n_cells_x + 1)
+    verts_y = np.linspace(-0.5 * plane_size[1], 0.5 * plane_size[1], n_cells_y + 1)
+    verts = np.zeros((n_cells_x + 1, n_cells_y + 1, 3), dtype=np.float32)
+    verts[..., 0], verts[..., 1] = np.meshgrid(verts_x, verts_y, indexing="ij")
+    verts = verts.reshape((-1, 3))
+    verts_idx = np.arange(len(verts), dtype=np.int32).reshape((n_cells_x + 1, n_cells_y + 1))
+    v00, v10, v11, v01 = verts_idx[:-1, :-1], verts_idx[1:, :-1], verts_idx[1:, 1:], verts_idx[:-1, 1:]
+    faces = np.stack((np.stack((v00, v10, v11), axis=-1), np.stack((v00, v11, v01), axis=-1)), axis=-2).reshape((-1, 3))
 
     if double_sided:
         # Add reversed faces for back-facing visibility
@@ -1197,22 +1669,8 @@ def create_plane(
     vmesh.vertices = gu.transform_by_R(vmesh.vertices, gu.z_up_to_R(np.asarray(normal, dtype=np.float32)))
 
     if texture_path is not None:
-        n_tile_x, n_tile_y = plane_size[0] / tile_size[0], plane_size[1] / tile_size[1]
-        uv_coords = np.array(
-            [
-                [0, 0],
-                [n_tile_x, 0],
-                [n_tile_x, n_tile_y],
-                [0, 0],
-                [n_tile_x, n_tile_y],
-                [0, n_tile_y],
-            ],
-            dtype=np.float32,
-        )
-        if double_sided:
-            # Duplicate UV coords for back faces
-            uv_coords = np.vstack([uv_coords, uv_coords])
-
+        # One texture tile per 'tile_size', counted from the corner of the plane. The back faces share the vertices.
+        uv_coords = (verts[:, :2] - verts[0, :2]) / tile_size
         vmesh.visual = trimesh.visual.TextureVisuals(
             uv=uv_coords,
             material=trimesh.visual.material.SimpleMaterial(
@@ -1230,7 +1688,8 @@ def create_plane(
 def generate_tetgen_config_from_morph(morph):
     if not isinstance(morph, gs.options.morphs.TetGenMixin):
         raise TypeError(
-            f"Expected an instance of a class that inherits from TetGenMixin, but got an instance of {type(morph).name}."
+            "Expected an instance of a class that inherits from TetGenMixin, but got an instance of "
+            f"{type(morph).name}."
         )
     return dict(
         order=morph.order,
@@ -1270,6 +1729,47 @@ def make_tetgen_switches(cfg):
     return "".join(flags)
 
 
+def merge_submeshes(verts_list, faces_list):
+    """Concatenate sub-meshes into a single mesh, welding vertices that share a position.
+
+    Welding covers both duplicated vertices within a sub-mesh (e.g. texture-seam splits) and vertices shared across
+    sub-meshes, so that downstream consumers (e.g. tetrahedralization) see one connected surface.
+
+    Parameters
+    ----------
+    verts_list : list of np.ndarray
+        Per-sub-mesh vertex arrays with shape (n_verts, 3).
+    faces_list : list of np.ndarray
+        Per-sub-mesh face arrays with shape (n_faces, 3), indexing into the matching vertex array.
+
+    Returns
+    -------
+    verts : np.ndarray
+        Welded vertices, ordered by first occurrence in the concatenated input.
+    faces : np.ndarray
+        Concatenated faces, re-indexed against the welded vertices.
+    verts_maps : list of np.ndarray
+        For each sub-mesh, the map from its local vertex indices to indices into the welded vertices.
+    """
+    submeshes_offset = (0, *np.cumsum([len(verts) for verts in verts_list]))
+    stacked_verts = np.concatenate(verts_list, axis=0)
+    stacked_faces = np.concatenate([faces + offset for faces, offset in zip(faces_list, submeshes_offset)], axis=0)
+
+    # Weld by quantized position (see VERT_WELD_QUANTIZE_FACTOR). int64 is required: quantized metre-scale
+    # coordinates overflow int32.
+    quantized = np.round(stacked_verts / VERT_WELD_QUANTIZE_FACTOR).astype(np.int64)
+    _, unique_idx, remap, _ = unique_rows(quantized)
+    # The groups come ordered by quantized position; rank the first-occurrence indices to restore input order instead.
+    rank = np.empty(len(unique_idx), dtype=gs.np_int)
+    rank[np.argsort(unique_idx)] = np.arange(len(unique_idx))
+    remap = rank[remap]
+
+    verts = stacked_verts[np.sort(unique_idx)]
+    faces = remap[stacked_faces]
+    verts_maps = [remap[start:end] for start, end in zip(submeshes_offset, submeshes_offset[1:])]
+    return verts, faces, verts_maps
+
+
 def tetrahedralize_mesh(mesh, tet_cfg):
     tet = tetgen.TetGen(mesh.vertices.astype(np.float64, copy=False), mesh.faces.astype(np.int32, copy=False))
 
@@ -1279,39 +1779,6 @@ def tetrahedralize_mesh(mesh, tet_cfg):
     verts, elems, *_ = tet.tetrahedralize(switches=make_tetgen_switches(tet_cfg))
 
     return verts, elems
-
-
-def visualize_tet(tet, mesh, show_surface=True, plot_cell_qual=False):
-    grid = tet.grid
-    if show_surface:
-        grid.plot(show_edges=True)
-    else:
-        # get cell centroids
-        cells = grid.cells.reshape(-1, 5)[:, 1:]
-        cell_center = grid.points[cells].mean(axis=1)
-
-        # extract cells below the 0 xy plane
-        cell_ind = (cell_center[:, 2] < 0.0).nonzero(as_tuple=False)
-        subgrid = grid.extract_cells(cell_ind)
-
-        # advanced plotting
-        if plot_cell_qual:
-            cell_qual = subgrid.compute_cell_quality()["CellQuality"]
-            subgrid.plot(
-                scalars=cell_qual, stitle="Quality", cmap="bwr", clim=[0, 1], flip_scalars=True, show_edges=True
-            )
-        else:
-            # Delaying import of 'pyvista' because it is an optional dependency
-            import pyvista as pv
-
-            faces = np.concatenate([np.full((mesh.faces.shape[0], 1), mesh.faces.shape[1]), mesh.faces], axis=1)
-            pv_data = pv.PolyData(mesh.vertices, faces)
-
-            plotter = pv.Plotter()
-            plotter.add_mesh(subgrid, "lightgrey", lighting=True, show_edges=True)
-            plotter.add_mesh(pv_data, "r", "wireframe")
-            plotter.add_legend([[" Input Mesh ", "r"], [" Tessellated Mesh ", "black"]])
-            plotter.show()
 
 
 def check_exr_compression(exr_path):
@@ -1339,3 +1806,122 @@ def check_exr_compression(exr_path):
 
     exr_file.close()
     return exr_path
+
+
+def sdf_grid_to_trimesh(sdf_val: np.ndarray, T_mesh_to_sdf: np.ndarray) -> trimesh.Trimesh:
+    """Return the zero level set of a signed distance field (SDF) grid, in the frame of its mesh.
+
+    A grid positive everywhere holds no surface, which gives an empty mesh.
+
+    Parameters
+    ----------
+    sdf_val : np.ndarray
+        The value of the field at each node of the grid.
+    T_mesh_to_sdf : np.ndarray
+        The transform mapping the frame of the mesh to the indices of the nodes.
+    """
+    if sdf_val.min() >= 0:
+        gs.logger.warning("SDF is positive everywhere. Returning empty mesh.")
+        return trimesh.Trimesh(vertices=[], faces=[])
+    vertices, faces, _, _ = skimage.measure.marching_cubes(sdf_val, level=0)
+    vertices = gu.transform_by_T(vertices, np.linalg.inv(T_mesh_to_sdf))
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh.visual = trimesh.visual.ColorVisuals(
+        vertex_colors=np.tile(np.array([[1.0, 1.0, 0.6, 1.0]]), [len(vertices), 1])
+    )
+    return mesh
+
+
+def get_cvx_cache(verts, faces, coacd_options):
+    # Keyed on the coacd version, since a coacd release may change the decomposition of a fixed mesh.
+    coacd_version = importlib.metadata.version("coacd")
+    return MeshCache(get_cvx_cache_dir(), "cvx", verts, faces, coacd_options.__dict__, coacd_version)
+
+
+def get_ptc_cache(verts, faces, p_size, sampler, random_state):
+    return MeshCache(get_ptc_cache_dir(), "ptc", verts, faces, p_size, sampler, random_state, PTC_CACHE_VERSION)
+
+
+def get_tet_cache(verts, faces, tet_cfg):
+    return MeshCache(get_tet_cache_dir(), "tet", verts, faces, tet_cfg)
+
+
+def get_remesh_cache(verts, faces, edge_len_abs, edge_len_ratio, fix):
+    return MeshCache(get_remesh_cache_dir(), "rm", verts, faces, edge_len_abs, edge_len_ratio, fix)
+
+
+def get_wt_cache(verts, faces, aggressiveness):
+    return MeshCache(get_wt_cache_dir(), "wt", verts, faces, aggressiveness, WT_CACHE_VERSION)
+
+
+def get_wth_cache(verts, faces, quantile, weight_by_area):
+    return MeshCache(get_wth_cache_dir(), "wth", verts, faces, quantile, weight_by_area, WTH_CACHE_VERSION)
+
+
+class MeshCache:
+    """On-disk cache of data derived from a mesh, keyed on its geometry up to the noise of a re-export.
+
+    Exporting the same model twice from an authoring tool perturbs its coordinates in the last significant digits,
+    which changes any exact hash of them and forces every derived artifact to be recomputed from scratch. Rounding
+    the coordinates onto a grid before hashing does not fix this: a coordinate lying near a grid boundary changes
+    bucket under an arbitrarily small perturbation, and a single such coordinate out of the tens of thousands of a
+    mesh already changes the key. Entries are therefore grouped into buckets keyed on what is exactly reproducible -
+    the vertex count, the face connectivity and the generation parameters - and a lookup that misses the exact vertex
+    key scans its bucket, accepting the first candidate matching within 'MESH_CACHE_MATCH_RTOL'. Both arms compare
+    the vertices, so a hit is always verified rather than inferred from a key.
+
+    An entry holds two records (see 'serialization.export_record'), the reference vertices then the payload, so the
+    scan reads only the vertices of the candidates it rejects. Nothing is pickled, so an entry loads in any environment
+    sharing the cache, whatever its Python, NumPy or optional packages. The payload is any value a record holds.
+
+    Parameters
+    ----------
+    cache_dir : str
+        Directory holding the buckets of this kind of derived data.
+    ext : str
+        Extension of the cache files, identifying the kind of derived data they hold.
+    verts : np.ndarray
+        Vertices identifying the mesh, in the frame the derived data is expressed in. Pass them normalized whenever
+        the derived data is invariant to a transform, so that meshes related by one share a single entry.
+    faces : np.ndarray
+        Face connectivity identifying the mesh.
+    *params
+        Every generation parameter the derived data depends on. Must be exactly reproducible across runs.
+    """
+
+    def __init__(self, cache_dir: str, ext: str, verts: np.ndarray, faces: np.ndarray, *params):
+        self._verts = np.ascontiguousarray(verts)
+        bucket_key = get_hashkey(len(self._verts), np.ascontiguousarray(faces), *params, CACHE_FORMAT_VERSION)
+        self._bucket_dir = os.path.join(cache_dir, bucket_key)
+        self._filename = f"{get_hashkey(self._verts)}.{ext}"
+
+    def load(self):
+        """Return the payload of the matching entry, or None if this bucket holds none."""
+        if not os.path.isdir(self._bucket_dir):
+            return None
+        atol = None
+        # Trying the exact key first keeps an unchanged asset from ever paying for the scan.
+        for filename in sorted(os.listdir(self._bucket_dir), key=lambda name: name != self._filename):
+            try:
+                with open(os.path.join(self._bucket_dir, filename), "rb") as file:
+                    verts_ref = serialization.load_record(file, np.ndarray)
+                    # Vertices equal bit for bit, as those of an unchanged asset are, spare the reductions of the
+                    # tolerance check, which cost far more than the rest of a load.
+                    if not np.array_equal(self._verts, verts_ref):
+                        if atol is None:
+                            verts_extent = self._verts.max(axis=0) - self._verts.min(axis=0)
+                            atol = MESH_CACHE_MATCH_RTOL * np.linalg.norm(verts_extent)
+                        if verts_ref.shape != self._verts.shape or (np.abs(self._verts - verts_ref) > atol).any():
+                            continue
+                    return serialization.load_record(file)
+            except (ValueError, MemoryError):
+                gs.logger.info("Ignoring corrupted cache.")
+        return None
+
+    def save(self, payload) -> None:
+        """Store the payload as the entry of this mesh. It must not be None, which 'load' reserves for a miss."""
+        assert payload is not None
+        os.makedirs(self._bucket_dir, exist_ok=True)
+        with open(os.path.join(self._bucket_dir, self._filename), "wb") as file:
+            serialization.export_record(file, self._verts, np.ndarray)
+            serialization.export_record(file, payload)

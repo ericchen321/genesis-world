@@ -2,39 +2,75 @@ import quadrants as qd
 
 import genesis as gs
 import genesis.utils.geom as gu
-import genesis.utils.array_class as array_class
+from genesis.engine.solvers.rigid.data import DynInfo, RigidInfo
+from genesis.utils.data import WORKERS, Data, DataKind, field
 from . import support_field
+from .constants import MPR_STAGE, MPR_SUPPORT_TYPE, PORTAL_STATUS
+from .contact import func_compute_geom_pair_scale
+from .data import ColliderState
+from .support_field import SupportFieldInfo
+
+
+class MPRSimplexSupport(Data, kind=DataKind.SCRATCH, shape=(4, WORKERS)):
+    """The Minkowski portal refinement (MPR) simplex of each worker: support points and their difference."""
+
+    v1: qd.Tensor = field((float, 3))
+    v2: qd.Tensor = field((float, 3))
+    v: qd.Tensor = field((float, 3))
+
+
+class MPRState(Data, kind=DataKind.SCRATCH, shape=(WORKERS,)):
+    """The scratch of the Minkowski portal refinement (MPR) of each worker: its simplex and the status of its portal."""
+
+    simplex_support: MPRSimplexSupport
+    # The PORTAL_STATUS of the contact depth in simplex_support[1..3], zero without a portal. A VALID portal seeds the
+    # perturbation reconstruction and the EPA, an INVALID one forces a GJK refinement.
+    portal_status: qd.Tensor = field(int)
+
+
+class MPRInfo(Data, kind=DataKind.CONSTANT, shape=()):
+    """The tolerances and the iteration cap of the Minkowski portal refinement (MPR)."""
+
+    CCD_EPS: qd.Tensor = field(float)
+    CCD_TOLERANCE: qd.Tensor = field(float)
+    CCD_ITERATIONS: qd.Tensor = field(float)
+
+
+# The states MPR runs on: one per env, and those of the passes of the split narrowphase and of the terrain pass, one
+# per thread, which the collider opts in when it runs them
+class MPRScratch(Data, kind=DataKind.SCRATCH):
+    main: MPRState
+    contact0: MPRState = field(opt_in=True)
+    multicontact: MPRState = field(opt_in=True)
 
 
 class MPR:
     def __init__(self, rigid_solver):
         self._solver = rigid_solver
 
-        self._mpr_info = array_class.get_mpr_info(
-            # It has been observed in practice that increasing this threshold makes collision detection instable,
-            # which is surprising since 1e-9 is above single precision (which has only 7 digits of precision).
-            CCD_EPS=1e-9 if gs.qd_float == qd.f32 else 1e-10,
-            CCD_TOLERANCE=1e-6,
-            CCD_ITERATIONS=50,
+        self.mpr_info = MPRInfo(
+            values=dict(
+                # Dimensionless, every site scaling it by the magnitudes of its own operands so the degeneracy tests
+                # ignore the scene scale; it bounds when a triangle, a segment or a portal counts as degenerate, and the
+                # support lookup scales it by its own factor for tie width.
+                CCD_EPS=1e-5 if gs.qd_float == qd.f32 else 1e-10,
+                # A fraction of the geom pair scale, turned into a length per pair: how close the portal must come to
+                # the surface to count as having reached it, and the magnitude the ray is re-seeded with when the two
+                # geoms' centres coincide.
+                CCD_TOLERANCE=1e-6 if rigid_solver._enable_mujoco_compatibility else 1e-5,
+                # Bounds that refinement, which is not otherwise guaranteed to terminate.
+                CCD_ITERATIONS=50,
+            )
         )
-        self._mpr_state = array_class.get_mpr_state(self._solver._B)
-
-
-@qd.kernel
-def clear(mpr_state: qd.template()):
-    mpr_state.simplex_size.fill(0)
-
-
-@qd.func
-def func_find_intersect_midpoint(geoms_state: array_class.GeomsState, i_ga, i_gb, i_b):
-    # return the center of the intersecting AABB of AABBs of two geoms
-    intersect_lower = qd.max(geoms_state.aabb_min[i_ga, i_b], geoms_state.aabb_min[i_gb, i_b])
-    intersect_upper = qd.min(geoms_state.aabb_max[i_ga, i_b], geoms_state.aabb_max[i_gb, i_b])
-    return 0.5 * (intersect_lower + intersect_upper)
+        # The states are the fields of one struct so that the collider opts each in by name (see MPRScratch)
+        scratch = MPRScratch(sizes=dict(workers=self._solver.n_envs_))
+        self.mpr_state = scratch.main
+        self.contact0_mpr_state = scratch.contact0
+        self.multicontact_mpr_state = scratch.multicontact
 
 
 @qd.func
-def mpr_swap(mpr_state: array_class.MPRState, i, j, i_ga, i_gb, i_b):
+def mpr_swap(i_b: int, i: int, j: int, mpr_state: MPRState):
     mpr_state.simplex_support.v1[i, i_b], mpr_state.simplex_support.v1[j, i_b] = (
         mpr_state.simplex_support.v1[j, i_b],
         mpr_state.simplex_support.v1[i, i_b],
@@ -50,7 +86,7 @@ def mpr_swap(mpr_state: array_class.MPRState, i, j, i_ga, i_gb, i_b):
 
 
 @qd.func
-def mpr_point_segment_dist2(mpr_info: array_class.MPRInfo, P, A, B):
+def mpr_point_segment_dist2(P: qd.types.vector(3), A: qd.types.vector(3), B: qd.types.vector(3), mpr_info: MPRInfo):
     AB = B - A
     AP = P - A
     AB_AB = AB.dot(AB)
@@ -66,7 +102,9 @@ def mpr_point_segment_dist2(mpr_info: array_class.MPRInfo, P, A, B):
 
 
 @qd.func
-def mpr_point_tri_depth(mpr_info: array_class.MPRInfo, P, x0, B, C):
+def mpr_point_tri_depth(
+    P: qd.types.vector(3), x0: qd.types.vector(3), B: qd.types.vector(3), C: qd.types.vector(3), mpr_info: MPRInfo
+):
     d1 = B - x0
     d2 = C - x0
     a = x0 - P
@@ -79,7 +117,10 @@ def mpr_point_tri_depth(mpr_info: array_class.MPRInfo, P, x0, B, C):
     d = w * v - r * r
     dist = s = t = gs.qd_float(0.0)
     pdir = gs.qd_vec3([0.0, 0.0, 0.0])
-    if qd.abs(d) < mpr_info.CCD_EPS[None]:
+    # d = |d1|^2 * |d2|^2 - (d1 . d2)^2 = |d1 x d2|^2 is the Gram determinant of the triangle edges (length^4);
+    # comparing it to its own scale v * w makes the degeneracy test the dimensionless sin^2 of the edge angle.
+    # Must use <= so that degenerate (zero-length) edges are still classified as degenerate.
+    if qd.abs(d) <= mpr_info.CCD_EPS[None] * v * w:
         s = t = -1.0
     else:
         s = (q * r - w * p) / d
@@ -95,13 +136,13 @@ def mpr_point_tri_depth(mpr_info: array_class.MPRInfo, P, x0, B, C):
         pdir = x0 + d1 * s + d2 * t
         dist = (P - pdir).norm_sqr()
     else:
-        dist, pdir = mpr_point_segment_dist2(mpr_info, P, x0, B)
-        dist2, pdir2 = mpr_point_segment_dist2(mpr_info, P, x0, C)
+        dist, pdir = mpr_point_segment_dist2(P, x0, B, mpr_info)
+        dist2, pdir2 = mpr_point_segment_dist2(P, x0, C, mpr_info)
         if dist2 < dist:
             dist = dist2
             pdir = pdir2
 
-        dist2, pdir2 = mpr_point_segment_dist2(mpr_info, P, B, C)
+        dist2, pdir2 = mpr_point_segment_dist2(P, B, C, mpr_info)
         if dist2 < dist:
             dist = dist2
             pdir = pdir2
@@ -110,7 +151,7 @@ def mpr_point_tri_depth(mpr_info: array_class.MPRInfo, P, x0, B, C):
 
 
 @qd.func
-def mpr_portal_dir(mpr_state: array_class.MPRState, i_ga, i_gb, i_b):
+def mpr_portal_dir(i_b: int, mpr_state: MPRState):
     v2v1 = mpr_state.simplex_support.v[2, i_b] - mpr_state.simplex_support.v[1, i_b]
     v3v1 = mpr_state.simplex_support.v[3, i_b] - mpr_state.simplex_support.v[1, i_b]
     direction = v2v1.cross(v3v1).normalized()
@@ -118,87 +159,106 @@ def mpr_portal_dir(mpr_state: array_class.MPRState, i_ga, i_gb, i_b):
 
 
 @qd.func
-def mpr_portal_encapsules_origin(
-    mpr_state: array_class.MPRState, mpr_info: array_class.MPRInfo, direction, i_ga, i_gb, i_b
-):
+def mpr_portal_encapsules_origin(i_b: int, direction: qd.types.vector(3), mpr_state: MPRState):
+    # Pure sign test: at the boundary both outcomes are equally valid and the result is value-continuous, so any
+    # epsilon would only shift the decision without protecting anything.
     dot = mpr_state.simplex_support.v[1, i_b].dot(direction)
-    return dot > -mpr_info.CCD_EPS[None]
+    return dot > 0.0
 
 
 @qd.func
-def mpr_portal_can_encapsule_origin(mpr_info: array_class.MPRInfo, v, direction):
+def mpr_portal_can_encapsule_origin(v: qd.types.vector(3), direction: qd.types.vector(3)):
+    # Pure sign test (see mpr_portal_encapsules_origin).
     dot = v.dot(direction)
-    return dot > -mpr_info.CCD_EPS[None]
-
-
-@qd.func
-def mpr_portal_reach_tolerance(
-    mpr_state: array_class.MPRState, mpr_info: array_class.MPRInfo, v, direction, i_ga, i_gb, i_b
-):
-    dv1 = mpr_state.simplex_support.v[1, i_b].dot(direction)
-    dv2 = mpr_state.simplex_support.v[2, i_b].dot(direction)
-    dv3 = mpr_state.simplex_support.v[3, i_b].dot(direction)
-    dv4 = v.dot(direction)
-    dot1 = qd.min(dv4 - dv1, dv4 - dv2, dv4 - dv3)
-    return dot1 < mpr_info.CCD_TOLERANCE[None] + mpr_info.CCD_EPS[None] * qd.max(1.0, dot1)
+    return dot > 0.0
 
 
 @qd.func
 def support_driver(
-    geoms_info: array_class.GeomsInfo,
-    collider_state: array_class.ColliderState,
-    collider_static_config: qd.template(),
-    support_field_info: array_class.SupportFieldInfo,
-    direction,
-    i_g,
-    i_b,
+    i_g: int,
+    i_b: int,
+    direction: qd.types.vector(3),
     pos: qd.types.vector(3),
     quat: qd.types.vector(4),
+    collider_state: ColliderState,
+    dyn_info: DynInfo,
+    support_field_info: SupportFieldInfo,
+    rigid_config: qd.template(),
+    collider_config: qd.template(),
 ):
     v = qd.Vector.zero(gs.qd_float, 3)
-    geom_type = geoms_info.type[i_g]
+    geom_type = dyn_info.geoms.type[i_g]
     if geom_type == gs.GEOM_TYPE.SPHERE:
-        v, v_, vid = support_field._func_support_sphere(geoms_info, direction, i_g, pos, quat, False)
+        v, v_, vid = support_field._func_support_sphere(i_g, direction, pos, quat, dyn_info, shrink=False)
     elif geom_type == gs.GEOM_TYPE.ELLIPSOID:
-        v = support_field._func_support_ellipsoid(geoms_info, direction, i_g, pos, quat)
+        v = support_field._func_support_ellipsoid(i_g, direction, pos, quat, dyn_info)
     elif geom_type == gs.GEOM_TYPE.CAPSULE:
-        v = support_field._func_support_capsule(geoms_info, direction, i_g, pos, quat, False)
+        v = support_field._func_support_capsule(i_g, direction, pos, quat, dyn_info, shrink=False)
     elif geom_type == gs.GEOM_TYPE.CYLINDER:
-        v = support_field._func_support_cylinder(geoms_info, direction, i_g, pos, quat, False)
+        v = support_field._func_support_cylinder(i_g, direction, pos, quat, dyn_info, shrink=False)
     elif geom_type == gs.GEOM_TYPE.BOX:
-        v, v_, vid = support_field._func_support_box(geoms_info, direction, i_g, pos, quat)
+        v, v_, vid = support_field._func_support_box(i_g, direction, pos, quat, dyn_info)
     elif geom_type == gs.GEOM_TYPE.TERRAIN:
-        if qd.static(collider_static_config.has_terrain):
+        if qd.static(collider_config.has_terrain):
             # Terrain support doesn't depend on geometry pos/quat - uses collider_state.prism
             # Terrain is global and not perturbed, so we use the global state directly
-            v, _ = support_field._func_support_prism(collider_state, direction, i_b)
+            v, _ = support_field._func_support_prism(i_b, direction, collider_state)
     else:
-        v, v_, vid = support_field._func_support_world(support_field_info, direction, i_g, pos, quat)
+        # The reference engine's fallback pipeline scans mesh vertices exhaustively for its supports, which returns the
+        # first of tied vertices where the support table returns any of them (see _func_support_world).
+        v, v_, vid = support_field._func_support_world(
+            i_g,
+            direction,
+            pos,
+            quat,
+            dyn_info,
+            support_field_info,
+            exhaustive=qd.static(rigid_config.enable_mujoco_compatibility),
+        )
 
     return v
 
 
 @qd.func
 def compute_support(
-    geoms_info: array_class.GeomsInfo,
-    collider_state: array_class.ColliderState,
-    collider_static_config: qd.template(),
-    support_field_info: array_class.SupportFieldInfo,
-    direction,
-    i_ga,
-    i_gb,
-    i_b,
+    i_ga: int,
+    i_gb: int,
+    i_b: int,
+    direction: qd.types.vector(3),
     pos_a: qd.types.vector(3),
     quat_a: qd.types.vector(4),
     pos_b: qd.types.vector(3),
     quat_b: qd.types.vector(4),
+    collider_state: ColliderState,
+    dyn_info: DynInfo,
+    support_field_info: SupportFieldInfo,
+    rigid_config: qd.template(),
+    collider_config: qd.template(),
 ):
-    v1 = support_driver(
-        geoms_info, collider_state, collider_static_config, support_field_info, direction, i_ga, i_b, pos_a, quat_a
-    )
-    v2 = support_driver(
-        geoms_info, collider_state, collider_static_config, support_field_info, -direction, i_gb, i_b, pos_b, quat_b
-    )
+    v1 = qd.Vector.zero(gs.qd_float, 3)
+    v2 = qd.Vector.zero(gs.qd_float, 3)
+    # One runtime loop over the two geoms keeps a single inlined copy of the support switch per call site
+    for i_side in range(2):
+        i_g = i_ga if i_side == 0 else i_gb
+        side_direction = direction if i_side == 0 else -direction
+        pos = pos_a if i_side == 0 else pos_b
+        quat = quat_a if i_side == 0 else quat_b
+        v = support_driver(
+            i_g,
+            i_b,
+            side_direction,
+            pos,
+            quat,
+            collider_state,
+            dyn_info,
+            support_field_info,
+            rigid_config,
+            collider_config,
+        )
+        if i_side == 0:
+            v1 = v
+        else:
+            v2 = v
 
     v = v1 - v2
     return v, v1, v2
@@ -206,12 +266,7 @@ def compute_support(
 
 @qd.func
 def func_geom_support(
-    geoms_info: array_class.GeomsInfo,
-    verts_info: array_class.VertsInfo,
-    direction,
-    i_g,
-    pos: qd.types.vector(3),
-    quat: qd.types.vector(4),
+    i_g: int, direction: qd.types.vector(3), pos: qd.types.vector(3), quat: qd.types.vector(4), dyn_info: DynInfo
 ):
     direction_in_init_frame = gu.qd_inv_transform_by_quat(direction, quat)
 
@@ -219,8 +274,8 @@ def func_geom_support(
     v = qd.Vector.zero(gs.qd_float, 3)
     vid = 0
 
-    for i_v in range(geoms_info.vert_start[i_g], geoms_info.vert_end[i_g]):
-        pos_local = verts_info.init_pos[i_v]
+    for i_v in range(dyn_info.geoms.vert_start[i_g], dyn_info.geoms.vert_end[i_g]):
+        pos_local = dyn_info.verts.init_pos[i_v]
         dot = pos_local.dot(direction_in_init_frame)
         if dot > dot_max:
             v = pos_local
@@ -232,94 +287,72 @@ def func_geom_support(
 
 
 @qd.func
-def mpr_refine_portal(
-    geoms_info: array_class.GeomsInfo,
-    collider_state: array_class.ColliderState,
-    collider_static_config: qd.template(),
-    mpr_state: array_class.MPRState,
-    mpr_info: array_class.MPRInfo,
-    support_field_info: array_class.SupportFieldInfo,
-    i_ga,
-    i_gb,
-    i_b,
-    pos_a: qd.types.vector(3),
-    quat_a: qd.types.vector(4),
-    pos_b: qd.types.vector(3),
-    quat_b: qd.types.vector(4),
-):
-    ret = 1
-    while True:
-        direction = mpr_portal_dir(mpr_state, i_ga, i_gb, i_b)
-
-        if mpr_portal_encapsules_origin(mpr_state, mpr_info, direction, i_ga, i_gb, i_b):
-            ret = 0
-            break
-
-        v, v1, v2 = compute_support(
-            geoms_info,
-            collider_state,
-            collider_static_config,
-            support_field_info,
-            direction,
-            i_ga,
-            i_gb,
-            i_b,
-            pos_a,
-            quat_a,
-            pos_b,
-            quat_b,
-        )
-
-        if not mpr_portal_can_encapsule_origin(mpr_info, v, direction) or mpr_portal_reach_tolerance(
-            mpr_state, mpr_info, v, direction, i_ga, i_gb, i_b
-        ):
-            ret = -1
-            break
-
-        mpr_expand_portal(mpr_state, v, v1, v2, i_ga, i_gb, i_b)
-    return ret
-
-
-@qd.func
-def mpr_find_pos(
-    static_rigid_sim_config: qd.template(),
-    mpr_state: array_class.MPRState,
-    mpr_info: array_class.MPRInfo,
-    i_ga,
-    i_gb,
-    i_b,
-):
+def mpr_find_pos(i_b: int, mpr_state: MPRState, mpr_info: MPRInfo, rigid_config: qd.template()):
     b = qd.Vector([0.0, 0.0, 0.0, 0.0], dt=gs.qd_float)
 
     # Only look into the direction of the portal for consistency with penetration depth computation
-    if qd.static(static_rigid_sim_config.enable_mujoco_compatibility):
-        for i in range(4):
+    if qd.static(rigid_config.enable_mujoco_compatibility):
+        for i in qd.static(range(4)):
             i1, i2, i3 = (i % 2) + 1, (i + 2) % 4, 3 * ((i + 1) % 2)
             vec = mpr_state.simplex_support.v[i1, i_b].cross(mpr_state.simplex_support.v[i2, i_b])
             b[i] = vec.dot(mpr_state.simplex_support.v[i3, i_b]) * (1 - 2 * (((i + 1) // 2) % 2))
 
     sum_ = b.sum()
 
-    if sum_ < mpr_info.CCD_EPS[None]:
-        direction = mpr_portal_dir(mpr_state, i_ga, i_gb, i_b)
+    # Must use <= so that the all-zero weights of the non-mujoco-compatible path (which skips the tetrahedron
+    # volumes above) still enter the portal-direction fallback.
+    if sum_ <= mpr_info.CCD_EPS[None] * qd.abs(b).sum():
+        direction = mpr_portal_dir(i_b, mpr_state)
         b[0] = 0.0
-        for i in range(1, 4):
+        for i in qd.static(range(1, 4)):
             i1, i2 = i % 3 + 1, (i + 1) % 3 + 1
             vec = mpr_state.simplex_support.v[i1, i_b].cross(mpr_state.simplex_support.v[i2, i_b])
             b[i] = vec.dot(direction)
         sum_ = b.sum()
 
+    # A portal spanning no volume along its own direction leaves every weight at zero, and the position is a ratio of
+    # them: weighting the three portal vertices equally puts the contact at their centroid, which lies on the portal
+    # and keeps the ratio finite.
+    if sum_ <= mpr_info.CCD_EPS[None] * qd.abs(b).sum():
+        b[0] = 0.0
+        for i in qd.static(range(1, 4)):
+            b[i] = 1.0
+        sum_ = 3.0
+
+    if qd.static(not rigid_config.enable_mujoco_compatibility):
+        # The origin projecting outside the portal triangle leaves a negative weight, which extrapolates both witnesses
+        # past the support points of their own geom, out of both geoms. The point of the triangle closest to the origin
+        # lies on one of its edges, where the weights of its two ends place each witness on a segment of its own geom.
+        if b[1] < 0.0 or b[2] < 0.0 or b[3] < 0.0:
+            dist_sqr_min = gs.qd_float(-1.0)
+            for k in qd.static(range(3)):
+                k_start, k_end = k + 1, (k + 1) % 3 + 1
+                v_start = mpr_state.simplex_support.v[k_start, i_b]
+                edge = mpr_state.simplex_support.v[k_end, i_b] - v_start
+                edge_sqr = edge.norm_sqr()
+                t = gs.qd_float(0.0)
+                if edge_sqr > 0.0:
+                    t = qd.math.clamp(-v_start.dot(edge) / edge_sqr, 0.0, 1.0)
+                dist_sqr = (v_start + t * edge).norm_sqr()
+                if dist_sqr_min < 0.0 or dist_sqr < dist_sqr_min:
+                    dist_sqr_min = dist_sqr
+                    for i in qd.static(range(4)):
+                        b[i] = 0.0
+                    b[k_start] = 1.0 - t
+                    b[k_end] = t
+            sum_ = 1.0
+
     p1 = gs.qd_vec3([0.0, 0.0, 0.0])
     p2 = gs.qd_vec3([0.0, 0.0, 0.0])
-    for i in range(4):
-        p1 += b[i] * mpr_state.simplex_support.v1[i, i_b]
-        p2 += b[i] * mpr_state.simplex_support.v2[i, i_b]
+    for i in qd.static(range(4)):
+        p1 = p1 + b[i] * mpr_state.simplex_support.v1[i, i_b]
+        p2 = p2 + b[i] * mpr_state.simplex_support.v2[i, i_b]
 
     return (0.5 / sum_) * (p1 + p2)
 
 
 @qd.func
-def mpr_find_penetr_touch(mpr_state: array_class.MPRState, i_ga, i_gb, i_b):
+def mpr_find_penetr_touch(i_b: int, mpr_state: MPRState):
     is_col = True
     penetration = gs.qd_float(0.0)
     normal = -mpr_state.simplex_support.v[0, i_b].normalized()
@@ -328,292 +361,35 @@ def mpr_find_penetr_touch(mpr_state: array_class.MPRState, i_ga, i_gb, i_b):
 
 
 @qd.func
-def mpr_find_penetr_segment(mpr_state: array_class.MPRState, i_ga, i_gb, i_b):
+def mpr_find_penetr_segment(i_b: int, mpr_state: MPRState):
     is_col = True
-    penetration = mpr_state.simplex_support.v[1, i_b].norm()
-    normal = -mpr_state.simplex_support.v[1, i_b].normalized()
+    # Anchor the contact direction to the ray (v1 - v0) rather than the raw support point: a degenerate flat-face
+    # support tie can leave v1 with an arbitrary lateral offset, making its direction noise while the ray stays
+    # meaningful. Fall back to v1 if both coincide (fully degenerate difference).
+    direction = mpr_state.simplex_support.v[1, i_b] - mpr_state.simplex_support.v[0, i_b]
+    if direction.norm_sqr() == 0.0:
+        direction = mpr_state.simplex_support.v[1, i_b]
+    direction = direction.normalized()
+    penetration = mpr_state.simplex_support.v[1, i_b].dot(direction)
+    normal = -direction
     pos = (mpr_state.simplex_support.v1[1, i_b] + mpr_state.simplex_support.v2[1, i_b]) * 0.5
 
     return is_col, normal, penetration, pos
 
 
 @qd.func
-def mpr_find_penetration(
-    geoms_info: array_class.GeomsInfo,
-    static_rigid_sim_config: qd.template(),
-    support_field_info: array_class.SupportFieldInfo,
-    collider_state: array_class.ColliderState,
-    collider_static_config: qd.template(),
-    mpr_state: array_class.MPRState,
-    mpr_info: array_class.MPRInfo,
-    i_ga,
-    i_gb,
-    i_b,
-    pos_a: qd.types.vector(3),
-    quat_a: qd.types.vector(4),
-    pos_b: qd.types.vector(3),
-    quat_b: qd.types.vector(4),
-):
-    iterations = 0
-
-    is_col = False
-    pos = gs.qd_vec3([0.0, 0.0, 0.0])
-    normal = gs.qd_vec3([0.0, 0.0, 0.0])
-    penetration = gs.qd_float(0.0)
-
-    while True:
-        direction = mpr_portal_dir(mpr_state, i_ga, i_gb, i_b)
-        v, v1, v2 = compute_support(
-            geoms_info,
-            collider_state,
-            collider_static_config,
-            support_field_info,
-            direction,
-            i_ga,
-            i_gb,
-            i_b,
-            pos_a,
-            quat_a,
-            pos_b,
-            quat_b,
-        )
-        if (
-            mpr_portal_reach_tolerance(mpr_state, mpr_info, v, direction, i_ga, i_gb, i_b)
-            or iterations > mpr_info.CCD_ITERATIONS[None]
-        ):
-            # The contact point is defined as the projection of the origin onto the portal, i.e. the closest point
-            # to the origin that lies inside the portal.
-            # Let's consider the portal as an infinite plane rather than a face triangle. This makes sense because
-            # the projection of the origin must be strictly included into the portal triangle for it to correspond
-            # to the true penetration depth.
-            # For reference about this property, see 'Collision Handling with Variable-Step Integrators' Theorem 4.2:
-            # https://modiasim.github.io/Modia3D.jl/resources/documentation/CollisionHandling_Neumayr_Otter_2017.pdf
-            #
-            # In theory, the center should have been shifted until to end up with the one and only portal satisfying
-            # this condition. However, a naive implementation of this process must be avoided because it would be
-            # very costly. In practice, assuming the portal is infinite provides a decent approximation of the true
-            # penetration depth (it is actually a lower-bound estimate according to Theorem 4.3) and normal without
-            # requiring any additional computations.
-            # See: https://github.com/danfis/libccd/issues/71#issuecomment-660415008
-            #
-            # An improved version of MPR has been proposed to find the right portal in an efficient way.
-            # See: https://arxiv.org/pdf/2304.07357
-            # Implementation: https://github.com/weigao95/mind-fcl/blob/main/include/fcl/cvx_collide/mpr.h
-            #
-            # The original paper introducing MPR algorithm is available here:
-            # https://archive.org/details/game-programming-gems-7
-            if qd.static(static_rigid_sim_config.enable_mujoco_compatibility):
-                penetration, pdir = mpr_point_tri_depth(
-                    mpr_info,
-                    gs.qd_vec3([0.0, 0.0, 0.0]),
-                    mpr_state.simplex_support.v[1, i_b],
-                    mpr_state.simplex_support.v[2, i_b],
-                    mpr_state.simplex_support.v[3, i_b],
-                )
-                normal = -pdir.normalized()
-            else:
-                penetration = direction.dot(mpr_state.simplex_support.v[1, i_b])
-                normal = -direction
-
-            is_col = True
-            pos = mpr_find_pos(static_rigid_sim_config, mpr_state, mpr_info, i_ga, i_gb, i_b)
-            break
-
-        mpr_expand_portal(mpr_state, v, v1, v2, i_ga, i_gb, i_b)
-        iterations += 1
-
-    return is_col, normal, penetration, pos
-
-
-@qd.func
-def mpr_expand_portal(mpr_state: array_class.MPRState, v, v1, v2, i_ga, i_gb, i_b):
-    v4v0 = v.cross(mpr_state.simplex_support.v[0, i_b])
-    dot = mpr_state.simplex_support.v[1, i_b].dot(v4v0)
-
-    i_s = gs.qd_int(0)
-    if dot > 0:
-        dot = mpr_state.simplex_support.v[2, i_b].dot(v4v0)
-        i_s = 1 if dot > 0 else 3
-
-    else:
-        dot = mpr_state.simplex_support.v[3, i_b].dot(v4v0)
-        i_s = 2 if dot > 0 else 1
-
-    mpr_state.simplex_support.v1[i_s, i_b] = v1
-    mpr_state.simplex_support.v2[i_s, i_b] = v2
-    mpr_state.simplex_support.v[i_s, i_b] = v
-
-
-@qd.func
-def mpr_discover_portal(
-    geoms_info: array_class.GeomsInfo,
-    support_field_info: array_class.SupportFieldInfo,
-    collider_state: array_class.ColliderState,
-    collider_static_config: qd.template(),
-    mpr_state: array_class.MPRState,
-    mpr_info: array_class.MPRInfo,
-    i_ga,
-    i_gb,
-    i_b,
-    center_a,
-    center_b,
-    pos_a: qd.types.vector(3),
-    quat_a: qd.types.vector(4),
-    pos_b: qd.types.vector(3),
-    quat_b: qd.types.vector(4),
-):
-    mpr_state.simplex_support.v1[0, i_b] = center_a
-    mpr_state.simplex_support.v2[0, i_b] = center_b
-    mpr_state.simplex_support.v[0, i_b] = center_a - center_b
-    mpr_state.simplex_size[i_b] = 1
-
-    if (qd.abs(mpr_state.simplex_support.v[0, i_b]) < mpr_info.CCD_EPS[None]).all():
-        mpr_state.simplex_support.v[0, i_b][0] += 10.0 * mpr_info.CCD_EPS[None]
-
-    direction = -mpr_state.simplex_support.v[0, i_b].normalized()
-
-    v, v1, v2 = compute_support(
-        geoms_info,
-        collider_state,
-        collider_static_config,
-        support_field_info,
-        direction,
-        i_ga,
-        i_gb,
-        i_b,
-        pos_a,
-        quat_a,
-        pos_b,
-        quat_b,
-    )
-
-    mpr_state.simplex_support.v1[1, i_b] = v1
-    mpr_state.simplex_support.v2[1, i_b] = v2
-    mpr_state.simplex_support.v[1, i_b] = v
-    mpr_state.simplex_size[i_b] = 2
-
-    dot = v.dot(direction)
-
-    ret = 0
-    if dot < mpr_info.CCD_EPS[None]:
-        ret = -1
-    else:
-        direction = mpr_state.simplex_support.v[0, i_b].cross(mpr_state.simplex_support.v[1, i_b])
-        if direction.dot(direction) < mpr_info.CCD_EPS[None]:
-            if (qd.abs(mpr_state.simplex_support.v[1, i_b]) < mpr_info.CCD_EPS[None]).all():
-                ret = 1
-            else:
-                ret = 2
-        else:
-            direction = direction.normalized()
-            v, v1, v2 = compute_support(
-                geoms_info,
-                collider_state,
-                collider_static_config,
-                support_field_info,
-                direction,
-                i_ga,
-                i_gb,
-                i_b,
-                pos_a,
-                quat_a,
-                pos_b,
-                quat_b,
-            )
-            dot = v.dot(direction)
-            if dot < mpr_info.CCD_EPS[None]:
-                ret = -1
-            else:
-                mpr_state.simplex_support.v1[2, i_b] = v1
-                mpr_state.simplex_support.v2[2, i_b] = v2
-                mpr_state.simplex_support.v[2, i_b] = v
-                mpr_state.simplex_size[i_b] = 3
-
-                va = mpr_state.simplex_support.v[1, i_b] - mpr_state.simplex_support.v[0, i_b]
-                vb = mpr_state.simplex_support.v[2, i_b] - mpr_state.simplex_support.v[0, i_b]
-                direction = va.cross(vb)
-                direction = direction.normalized()
-
-                dot = direction.dot(mpr_state.simplex_support.v[0, i_b])
-                if dot > 0:
-                    mpr_swap(mpr_state, 1, 2, i_ga, i_gb, i_b)
-                    direction = -direction
-
-                # FIXME: This algorithm may get stuck in an infinite loop if the actually penetration is smaller
-                # then `CCD_EPS` and at least one of the center of each geometry is outside their convex hull.
-                # Since this deadlock happens very rarely, a simple fix is to abort computation after a few trials.
-                num_trials = gs.qd_int(0)
-                while mpr_state.simplex_size[i_b] < 4:
-                    v, v1, v2 = compute_support(
-                        geoms_info,
-                        collider_state,
-                        collider_static_config,
-                        support_field_info,
-                        direction,
-                        i_ga,
-                        i_gb,
-                        i_b,
-                        pos_a,
-                        quat_a,
-                        pos_b,
-                        quat_b,
-                    )
-                    dot = v.dot(direction)
-                    if dot < mpr_info.CCD_EPS[None]:
-                        ret = -1
-                        break
-
-                    cont = False
-
-                    va = mpr_state.simplex_support.v[1, i_b].cross(v)
-                    dot = va.dot(mpr_state.simplex_support.v[0, i_b])
-                    if dot < -mpr_info.CCD_EPS[None]:
-                        mpr_state.simplex_support.v1[2, i_b] = v1
-                        mpr_state.simplex_support.v2[2, i_b] = v2
-                        mpr_state.simplex_support.v[2, i_b] = v
-                        cont = True
-
-                    if not cont:
-                        va = v.cross(mpr_state.simplex_support.v[2, i_b])
-                        dot = va.dot(mpr_state.simplex_support.v[0, i_b])
-                        if dot < -mpr_info.CCD_EPS[None]:
-                            mpr_state.simplex_support.v1[1, i_b] = v1
-                            mpr_state.simplex_support.v2[1, i_b] = v2
-                            mpr_state.simplex_support.v[1, i_b] = v
-                            cont = True
-
-                    if cont:
-                        va = mpr_state.simplex_support.v[1, i_b] - mpr_state.simplex_support.v[0, i_b]
-                        vb = mpr_state.simplex_support.v[2, i_b] - mpr_state.simplex_support.v[0, i_b]
-                        direction = va.cross(vb)
-                        direction = direction.normalized()
-                        num_trials = num_trials + 1
-                        if num_trials == 15:
-                            ret = -1
-                            break
-                    else:
-                        mpr_state.simplex_support.v1[3, i_b] = v1
-                        mpr_state.simplex_support.v2[3, i_b] = v2
-                        mpr_state.simplex_support.v[3, i_b] = v
-                        mpr_state.simplex_size[i_b] = 4
-
-    return ret
-
-
-@qd.func
 def guess_geoms_center(
-    geoms_info: array_class.GeomsInfo,
-    geoms_init_AABB: array_class.GeomsInitAABB,
-    rigid_global_info: array_class.RigidGlobalInfo,
-    static_rigid_sim_config: qd.template(),
-    mpr_info: array_class.MPRInfo,
-    i_ga,
-    i_gb,
+    i_ga: int,
+    i_gb: int,
     pos_a: qd.types.vector(3),
     quat_a: qd.types.vector(4),
     pos_b: qd.types.vector(3),
     quat_b: qd.types.vector(4),
-    normal_ws,
+    normal_ws: qd.types.vector(3),
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    mpr_info: MPRInfo,
+    rigid_config: qd.template(),
 ):
     # MPR algorithm was initially design to check whether a pair of convex geometries was colliding. The author
     # proposed to extend its application to collision detection as it can provide the contact normal and penetration
@@ -641,19 +417,19 @@ def guess_geoms_center(
     # is a real issue, one way to address it is to evaluate the exact signed distance of each center wrt their
     # respective geometry. If one of the center is off, its offset from the original center is divided by 2 and the
     # signed distance is computed once again until to find a valid point. This procedure should be cheap.
-    EPS = rigid_global_info.EPS[None]
+    EPS = rigid_info.EPS[None]
 
     # Transform geometry centers to world space using thread-local pos/quat
-    center_a = gu.qd_transform_by_trans_quat(geoms_info.center[i_ga], pos_a, quat_a)
-    center_b = gu.qd_transform_by_trans_quat(geoms_info.center[i_gb], pos_b, quat_b)
+    center_a = gu.qd_transform_by_trans_quat(dyn_info.geoms.center[i_ga], pos_a, quat_a)
+    center_b = gu.qd_transform_by_trans_quat(dyn_info.geoms.center[i_gb], pos_b, quat_b)
 
     # Completely different center logics if a normal guess is provided
-    if qd.static(not static_rigid_sim_config.enable_mujoco_compatibility):
+    if qd.static(not rigid_config.enable_mujoco_compatibility):
         if (qd.abs(normal_ws) > mpr_info.CCD_EPS[None]).any():
             # Must start from the center of each bounding box
-            center_a_local = 0.5 * (geoms_init_AABB[i_ga, 7] + geoms_init_AABB[i_ga, 0])
+            center_a_local = 0.5 * (rigid_info.geoms_init_AABB[i_ga, 7] + rigid_info.geoms_init_AABB[i_ga, 0])
             center_a = gu.qd_transform_by_trans_quat(center_a_local, pos_a, quat_a)
-            center_b_local = 0.5 * (geoms_init_AABB[i_gb, 7] + geoms_init_AABB[i_gb, 0])
+            center_b_local = 0.5 * (rigid_info.geoms_init_AABB[i_gb, 7] + rigid_info.geoms_init_AABB[i_gb, 0])
             center_b = gu.qd_transform_by_trans_quat(center_b_local, pos_b, quat_b)
             delta = center_a - center_b
 
@@ -672,8 +448,8 @@ def guess_geoms_center(
                     dir_offset = offset / offset_norm
                     dir_offset_local_a = gu.qd_inv_transform_by_quat(dir_offset, quat_a)
                     dir_offset_local_b = gu.qd_inv_transform_by_quat(dir_offset, quat_b)
-                    box_size_a = geoms_init_AABB[i_ga, 7] - geoms_init_AABB[i_ga, 0]
-                    box_size_b = geoms_init_AABB[i_gb, 7] - geoms_init_AABB[i_gb, 0]
+                    box_size_a = rigid_info.geoms_init_AABB[i_ga, 7] - rigid_info.geoms_init_AABB[i_ga, 0]
+                    box_size_b = rigid_info.geoms_init_AABB[i_gb, 7] - rigid_info.geoms_init_AABB[i_gb, 0]
                     length_a = box_size_a.dot(qd.abs(dir_offset_local_a))
                     length_b = box_size_b.dot(qd.abs(dir_offset_local_b))
 
@@ -687,117 +463,301 @@ def guess_geoms_center(
 
 @qd.func
 def func_mpr_contact_from_centers(
-    geoms_info: array_class.GeomsInfo,
-    static_rigid_sim_config: qd.template(),
-    collider_state: array_class.ColliderState,
-    collider_static_config: qd.template(),
-    mpr_state: array_class.MPRState,
-    mpr_info: array_class.MPRInfo,
-    support_field_info: array_class.SupportFieldInfo,
-    i_ga,
-    i_gb,
-    i_b,
-    center_a,
-    center_b,
+    i_ga: int,
+    i_gb: int,
+    i_b: int,
+    center_a: qd.types.vector(3),
+    center_b: qd.types.vector(3),
     pos_a: qd.types.vector(3),
     quat_a: qd.types.vector(4),
     pos_b: qd.types.vector(3),
     quat_b: qd.types.vector(4),
+    collider_state: ColliderState,
+    mpr_state: MPRState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    mpr_info: MPRInfo,
+    support_field_info: SupportFieldInfo,
+    rigid_config: qd.template(),
+    collider_config: qd.template(),
 ):
-    res = mpr_discover_portal(
-        geoms_info=geoms_info,
-        support_field_info=support_field_info,
-        collider_state=collider_state,
-        collider_static_config=collider_static_config,
-        mpr_state=mpr_state,
-        mpr_info=mpr_info,
-        i_ga=i_ga,
-        i_gb=i_gb,
-        i_b=i_b,
-        center_a=center_a,
-        center_b=center_b,
-        pos_a=pos_a,
-        quat_a=quat_a,
-        pos_b=pos_b,
-        quat_b=quat_b,
-    )
+    ccd_tol = mpr_info.CCD_TOLERANCE[None]
+    if qd.static(not rigid_config.enable_mujoco_compatibility):
+        ccd_tol = ccd_tol * func_compute_geom_pair_scale(i_ga, i_gb, dyn_info, rigid_info)
 
     is_col = False
     pos = gs.qd_vec3([0.0, 0.0, 0.0])
     normal = gs.qd_vec3([0.0, 0.0, 0.0])
     penetration = gs.qd_float(0.0)
 
-    # Only the refined-portal path below leaves a usable contact-face portal in simplex_support; the degenerate
-    # touch/segment paths do not.
-    mpr_state.portal_valid[i_b] = False
+    # Default for the degenerate touch/segment paths (and refine failure): a contact with no reusable refined portal.
+    # The refined-portal path classifies the portal precisely once its penetration stage ends.
+    mpr_state.portal_status[i_b] = PORTAL_STATUS.NONE
 
-    if res == 1:
-        is_col, normal, penetration, pos = mpr_find_penetr_touch(mpr_state, i_ga, i_gb, i_b)
-    elif res == 2:
-        is_col, normal, penetration, pos = mpr_find_penetr_segment(mpr_state, i_ga, i_gb, i_b)
-    elif res == 0:
-        res = mpr_refine_portal(
-            geoms_info,
-            collider_state,
-            collider_static_config,
-            mpr_state,
-            mpr_info,
-            support_field_info,
+    mpr_state.simplex_support.v1[0, i_b] = center_a
+    mpr_state.simplex_support.v2[0, i_b] = center_b
+    mpr_state.simplex_support.v[0, i_b] = center_a - center_b
+
+    # Every stage (see MPR_STAGE in constants.py) queries its support points through the single query of the loop below,
+    # each stage setting the direction of the next query and the stage it serves.
+    stage = MPR_STAGE.PORTAL_VERTEX_1
+    direction = qd.Vector.zero(gs.qd_float, 3)
+    i_axis = 0
+    best_extent = gs.qd_float(0.0)
+    best_dir = qd.Vector.zero(gs.qd_float, 3)
+    if (qd.abs(mpr_state.simplex_support.v[0, i_b]) < ccd_tol).all():
+        stage = MPR_STAGE.AXIS_PROBE
+    else:
+        direction = -mpr_state.simplex_support.v[0, i_b].normalized()
+    # Set by the stage that ends the loop (see MPR_SUPPORT_TYPE in constants.py)
+    support_type = MPR_SUPPORT_TYPE.FACE
+    # FIXME: The search of the third portal vertex can cycle when the penetration is below CCD_EPS and a geometry's
+    # center lies outside its convex hull, so it gives up after a few trials
+    n_trials = 0
+    n_iters = 0
+    while stage != MPR_STAGE.DONE:
+        if stage == MPR_STAGE.AXIS_PROBE:
+            direction = qd.Vector.zero(gs.qd_float, 3)
+            direction[i_axis] = 1.0
+        elif stage == MPR_STAGE.REFINE or stage == MPR_STAGE.PENETRATION:
+            direction = mpr_portal_dir(i_b, mpr_state)
+            if stage == MPR_STAGE.REFINE:
+                if mpr_portal_encapsules_origin(i_b, direction, mpr_state):
+                    stage = MPR_STAGE.PENETRATION
+
+        v, v1, v2 = compute_support(
             i_ga,
             i_gb,
             i_b,
+            direction,
             pos_a,
             quat_a,
             pos_b,
             quat_b,
+            collider_state,
+            dyn_info,
+            support_field_info,
+            rigid_config,
+            collider_config,
         )
-        if res >= 0:
-            mpr_state.portal_valid[i_b] = True
-            is_col, normal, penetration, pos = mpr_find_penetration(
-                geoms_info,
-                static_rigid_sim_config,
-                support_field_info,
-                collider_state,
-                collider_static_config,
-                mpr_state,
-                mpr_info,
-                i_ga,
-                i_gb,
-                i_b,
-                pos_a,
-                quat_a,
-                pos_b,
-                quat_b,
+
+        if stage == MPR_STAGE.AXIS_PROBE:
+            extent = v.dot(direction)
+            if i_axis == 0 or extent > best_extent:
+                best_extent = extent
+                best_dir = direction
+            i_axis += 1
+            if i_axis == 3:
+                mpr_state.simplex_support.v[0, i_b] = best_dir * (10.0 * ccd_tol)
+                direction = -mpr_state.simplex_support.v[0, i_b].normalized()
+                stage = MPR_STAGE.PORTAL_VERTEX_1
+        elif stage == MPR_STAGE.PORTAL_VERTEX_1:
+            mpr_state.simplex_support.v1[1, i_b] = v1
+            mpr_state.simplex_support.v2[1, i_b] = v2
+            mpr_state.simplex_support.v[1, i_b] = v
+
+            if v.dot(direction) < 0.0:
+                support_type = MPR_SUPPORT_TYPE.NONE
+                stage = MPR_STAGE.DONE
+            else:
+                direction = mpr_state.simplex_support.v[0, i_b].cross(mpr_state.simplex_support.v[1, i_b])
+                # The touch test must come first and independently: for a vanishing v1 both sides of the relative
+                # collinearity test vanish as well, which would fall through to normalizing a zero cross product.
+                if (
+                    qd.abs(mpr_state.simplex_support.v[1, i_b])
+                    < mpr_info.CCD_EPS[None] * mpr_state.simplex_support.v[0, i_b].norm()
+                ).all():
+                    support_type = MPR_SUPPORT_TYPE.VERTEX
+                    stage = MPR_STAGE.DONE
+                # Relative collinearity test: |v0 x v1|^2 = |v0|^2 * |v1|^2 * sin^2(angle). An absolute epsilon
+                # (length^4) would misclassify non-collinear cm-scale pairs as degenerate, fabricating deep contacts via
+                # the segment path. Must use <= so that an exactly zero cross product counts as degenerate.
+                elif (
+                    direction.dot(direction)
+                    <= mpr_info.CCD_EPS[None]
+                    * mpr_state.simplex_support.v[0, i_b].norm_sqr()
+                    * mpr_state.simplex_support.v[1, i_b].norm_sqr()
+                ):
+                    support_type = MPR_SUPPORT_TYPE.EDGE
+                    stage = MPR_STAGE.DONE
+                else:
+                    direction = direction.normalized()
+                    stage = MPR_STAGE.PORTAL_VERTEX_2
+        elif stage == MPR_STAGE.PORTAL_VERTEX_2:
+            if v.dot(direction) < 0.0:
+                support_type = MPR_SUPPORT_TYPE.NONE
+                stage = MPR_STAGE.DONE
+            else:
+                mpr_state.simplex_support.v1[2, i_b] = v1
+                mpr_state.simplex_support.v2[2, i_b] = v2
+                mpr_state.simplex_support.v[2, i_b] = v
+
+                va = mpr_state.simplex_support.v[1, i_b] - mpr_state.simplex_support.v[0, i_b]
+                vb = mpr_state.simplex_support.v[2, i_b] - mpr_state.simplex_support.v[0, i_b]
+                direction = va.cross(vb)
+                direction = direction.normalized()
+
+                if direction.dot(mpr_state.simplex_support.v[0, i_b]) > 0:
+                    mpr_swap(i_b, 1, 2, mpr_state)
+                    direction = -direction
+                stage = MPR_STAGE.PORTAL_VERTEX_3
+        elif stage == MPR_STAGE.PORTAL_VERTEX_3:
+            if v.dot(direction) < 0.0:
+                support_type = MPR_SUPPORT_TYPE.NONE
+                stage = MPR_STAGE.DONE
+            else:
+                is_portal_updated = False
+
+                va = mpr_state.simplex_support.v[1, i_b].cross(v)
+                if va.dot(mpr_state.simplex_support.v[0, i_b]) < 0.0:
+                    mpr_state.simplex_support.v1[2, i_b] = v1
+                    mpr_state.simplex_support.v2[2, i_b] = v2
+                    mpr_state.simplex_support.v[2, i_b] = v
+                    is_portal_updated = True
+
+                if not is_portal_updated:
+                    va = v.cross(mpr_state.simplex_support.v[2, i_b])
+                    if va.dot(mpr_state.simplex_support.v[0, i_b]) < 0.0:
+                        mpr_state.simplex_support.v1[1, i_b] = v1
+                        mpr_state.simplex_support.v2[1, i_b] = v2
+                        mpr_state.simplex_support.v[1, i_b] = v
+                        is_portal_updated = True
+
+                if is_portal_updated:
+                    va = mpr_state.simplex_support.v[1, i_b] - mpr_state.simplex_support.v[0, i_b]
+                    vb = mpr_state.simplex_support.v[2, i_b] - mpr_state.simplex_support.v[0, i_b]
+                    direction = va.cross(vb)
+                    direction = direction.normalized()
+                    n_trials += 1
+                    if n_trials == 15:
+                        support_type = MPR_SUPPORT_TYPE.NONE
+                        stage = MPR_STAGE.DONE
+                else:
+                    mpr_state.simplex_support.v1[3, i_b] = v1
+                    mpr_state.simplex_support.v2[3, i_b] = v2
+                    mpr_state.simplex_support.v[3, i_b] = v
+                    stage = MPR_STAGE.REFINE
+        else:
+            # The refinement reaches the surface of the Minkowski difference when the new support point gains less than
+            # the tolerance over at least one portal vertex along the portal normal. A portal plane through the origin
+            # makes these projections pure rounding noise, whose error scales with the operands, so the tolerance has a
+            # floor scaling with the vertices: without it a noise gap counts as progress, the portal re-adds a held
+            # vertex, and the refinement never ends.
+            portal_v1 = mpr_state.simplex_support.v[1, i_b]
+            portal_v2 = mpr_state.simplex_support.v[2, i_b]
+            portal_v3 = mpr_state.simplex_support.v[3, i_b]
+            support_dist = v.dot(direction)
+            support_gain = qd.min(
+                support_dist - portal_v1.dot(direction),
+                support_dist - portal_v2.dot(direction),
+                support_dist - portal_v3.dot(direction),
             )
+            scale = qd.max(qd.abs(v).sum(), qd.abs(portal_v1).sum(), qd.abs(portal_v2).sum(), qd.abs(portal_v3).sum())
+            is_tolerance_reached = support_gain < ccd_tol + mpr_info.CCD_EPS[None] * scale
+
+            is_portal_expanded = False
+            if stage == MPR_STAGE.REFINE:
+                if not mpr_portal_can_encapsule_origin(v, direction) or is_tolerance_reached:
+                    support_type = MPR_SUPPORT_TYPE.NONE
+                    stage = MPR_STAGE.DONE
+                else:
+                    is_portal_expanded = True
+            elif is_tolerance_reached or n_iters > mpr_info.CCD_ITERATIONS[None]:
+                # The contact point is defined as the projection of the origin onto the portal, i.e. the closest point
+                # to the origin that lies inside the portal. Let's consider the portal as an infinite plane rather than
+                # a face triangle. This makes sense because the projection of the origin must be strictly included into
+                # the portal triangle for it to correspond to the true penetration depth. For reference about this
+                # property, see 'Collision Handling with Variable-Step Integrators' Theorem 4.2:
+                # https://modiasim.github.io/Modia3D.jl/resources/documentation/CollisionHandling_Neumayr_Otter_2017.pdf
+                #
+                # In theory, the center should have been shifted to end up with the one and only portal satisfying this
+                # condition. However, a naive implementation of this process must be avoided because it would be very
+                # costly. In practice, assuming the portal is infinite provides a decent approximation of the true
+                # penetration depth (it is actually a lower-bound estimate according to Theorem 4.3) and normal without
+                # requiring any additional computations.
+                # See: https://github.com/danfis/libccd/issues/71#issuecomment-660415008
+                #
+                # An improved version of MPR has been proposed to find the right portal in an efficient way.
+                # See: https://arxiv.org/pdf/2304.07357
+                #
+                # The original paper introducing MPR algorithm is available here:
+                # https://archive.org/details/game-programming-gems-7
+                if qd.static(rigid_config.enable_mujoco_compatibility):
+                    origin = gs.qd_vec3([0.0, 0.0, 0.0])
+                    penetration, pdir = mpr_point_tri_depth(origin, portal_v1, portal_v2, portal_v3, mpr_info)
+                    normal = -pdir.normalized()
+                else:
+                    penetration = direction.dot(portal_v1)
+                    normal = -direction
+
+                # Classify what the depth is worth by where the origin projects onto the portal triangle. b1,b2,b3 are
+                # the (unnormalized) barycentric coordinates of that projection: all >= 0 means the origin projects
+                # inside, so the depth is exact (Thm 4.2 -> EXACT), otherwise it is read off the plane of the triangle
+                # (-> APPROXIMATE).
+                b1 = portal_v2.cross(portal_v3).dot(direction)
+                b2 = portal_v3.cross(portal_v1).dot(direction)
+                b3 = portal_v1.cross(portal_v2).dot(direction)
+                bsum = b1 + b2 + b3
+                babs = qd.abs(b1) + qd.abs(b2) + qd.abs(b3)
+                min_b = qd.min(b1, qd.min(b2, b3))
+                if not is_tolerance_reached:
+                    mpr_state.portal_status[i_b] = PORTAL_STATUS.UNCONVERGED
+                elif min_b >= 0.0 and bsum > mpr_info.CCD_EPS[None] * babs:
+                    # A portal spanning no area leaves every coordinate at zero, which satisfies min_b >= 0, so it is
+                    # excluded explicitly or a portal whose depth means nothing reads as exact.
+                    mpr_state.portal_status[i_b] = PORTAL_STATUS.EXACT
+                else:
+                    mpr_state.portal_status[i_b] = PORTAL_STATUS.APPROXIMATE
+
+                pos = mpr_find_pos(i_b, mpr_state, mpr_info, rigid_config)
+                is_col = True
+                stage = MPR_STAGE.DONE
+            else:
+                is_portal_expanded = True
+                n_iters += 1
+
+            if is_portal_expanded:
+                # The new support point replaces the portal vertex on the side of the origin it falls on
+                split_normal = v.cross(mpr_state.simplex_support.v[0, i_b])
+                vertex_side = mpr_state.simplex_support.v[1, i_b].dot(split_normal)
+                i_s = 0
+                if vertex_side > 0:
+                    vertex_side = mpr_state.simplex_support.v[2, i_b].dot(split_normal)
+                    i_s = 1 if vertex_side > 0 else 3
+                else:
+                    vertex_side = mpr_state.simplex_support.v[3, i_b].dot(split_normal)
+                    i_s = 2 if vertex_side > 0 else 1
+                mpr_state.simplex_support.v1[i_s, i_b] = v1
+                mpr_state.simplex_support.v2[i_s, i_b] = v2
+                mpr_state.simplex_support.v[i_s, i_b] = v
+
+    if support_type == MPR_SUPPORT_TYPE.VERTEX:
+        is_col, normal, penetration, pos = mpr_find_penetr_touch(i_b, mpr_state)
+    elif support_type == MPR_SUPPORT_TYPE.EDGE:
+        is_col, normal, penetration, pos = mpr_find_penetr_segment(i_b, mpr_state)
     return is_col, normal, penetration, pos
 
 
 @qd.func
 def func_mpr_contact(
-    geoms_info: array_class.GeomsInfo,
-    geoms_init_AABB: array_class.GeomsInitAABB,
-    rigid_global_info: array_class.RigidGlobalInfo,
-    static_rigid_sim_config: qd.template(),
-    collider_state: array_class.ColliderState,
-    collider_static_config: qd.template(),
-    mpr_state: array_class.MPRState,
-    mpr_info: array_class.MPRInfo,
-    support_field_info: array_class.SupportFieldInfo,
-    i_ga,
-    i_gb,
-    i_b,
-    normal_ws,
+    i_ga: int,
+    i_gb: int,
+    i_b: int,
+    normal_ws: qd.types.vector(3),
     pos_a: qd.types.vector(3),
     quat_a: qd.types.vector(4),
     pos_b: qd.types.vector(3),
     quat_b: qd.types.vector(4),
+    collider_state: ColliderState,
+    mpr_state: MPRState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    mpr_info: MPRInfo,
+    support_field_info: SupportFieldInfo,
+    rigid_config: qd.template(),
+    collider_config: qd.template(),
 ):
     center_a, center_b = guess_geoms_center(
-        geoms_info,
-        geoms_init_AABB,
-        rigid_global_info,
-        static_rigid_sim_config,
-        mpr_info,
         i_ga,
         i_gb,
         pos_a,
@@ -805,27 +765,27 @@ def func_mpr_contact(
         pos_b,
         quat_b,
         normal_ws,
+        dyn_info,
+        rigid_info,
+        mpr_info,
+        rigid_config,
     )
     return func_mpr_contact_from_centers(
-        geoms_info=geoms_info,
-        static_rigid_sim_config=static_rigid_sim_config,
-        collider_state=collider_state,
-        collider_static_config=collider_static_config,
-        mpr_state=mpr_state,
-        mpr_info=mpr_info,
-        support_field_info=support_field_info,
-        i_ga=i_ga,
-        i_gb=i_gb,
-        i_b=i_b,
-        center_a=center_a,
-        center_b=center_b,
-        pos_a=pos_a,
-        quat_a=quat_a,
-        pos_b=pos_b,
-        quat_b=quat_b,
+        i_ga,
+        i_gb,
+        i_b,
+        center_a,
+        center_b,
+        pos_a,
+        quat_a,
+        pos_b,
+        quat_b,
+        collider_state,
+        mpr_state,
+        dyn_info,
+        rigid_info,
+        mpr_info,
+        support_field_info,
+        rigid_config,
+        collider_config,
     )
-
-
-from genesis.utils.deprecated_module_wrapper import create_virtual_deprecated_module
-
-create_virtual_deprecated_module(__name__, "genesis.engine.solvers.rigid.mpr_decomp")

@@ -1,0 +1,424 @@
+# Larger counter-twists with the original 5 MPa dinosaur and 9-second timing.
+seed: 0
+control:
+  H: 270
+  control_freq: 30
+  simulation_substeps_per_control_step: 20
+ik:
+  respect_joint_limit: true
+  max_solver_iters: 400
+  damping: 0.01
+  pos_tol: 0.0002
+  rot_tol: 0.002
+  max_step_size: 0.05
+scene:
+  fem_linear_solver: pcg
+  sap_linear_solver: pcg
+  enable_fem_rigid_mode_deflation: true
+  enable_fem_material_coarse_preconditioner: true
+  enable_rigid_fem_snap_coarse_preconditioner: true
+  enable_rigid_fem_snap_coarse_all_materials: true
+  object_asset: dino
+  object_position_m:
+  - 0.36
+  - 0
+  - 0.06980535185
+  object_orientation_xyzw:
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  object_scale: 1.0
+  object_friction_mu: 0.9
+  rigid_coup_friction: 1.0
+  table_size_m:
+  - 2.5
+  - 2.5
+  - 0.05
+  table_position_m:
+  - 0.36
+  - 0
+  - -0.025
+  table_color_rgba:
+  - 0.63
+  - 0.66
+  - 0.7
+  - 1.0
+  rigid_sdf_cell_size_m: 0.005
+  rigid_sdf_max_resolution: 128
+  arm_position_kp: 3000.0
+  arm_position_kv: 100.0
+  finger_position_kp: 60000.0
+  finger_position_kv: 548.0
+  enable_completed_solver_health: false
+  max_rigid_fem_snap_constraints: 16
+  ambient_light_rgb:
+  - 0.26
+  - 0.26
+  - 0.26
+  directional_light_intensity_scale: 0.45
+  fill_directional_lights:
+  - direction:
+    - 0
+    - 0.8
+    - -0.3
+    color_rgb:
+    - 0.75
+    - 0.85
+    - 1.0
+    intensity: 1.5
+robots:
+- role: neck
+  entity_name: airbot_play_g2
+  base_position_m:
+  - 0.72
+  - 0.18
+  - 0
+  base_orientation_xyzw:
+  - 0
+  - 0
+  - 1
+  - 0
+  initial_arm_position_rad:
+  - 1.2035977955224662
+  - -1.5854319224798152
+  - 0.32237114221908036
+  - -0.35135392134130644
+  - -1.461843665062367
+  - 1.28241142780283
+  initial_aperture_m: 0.058
+  gripper_color_rgba:
+  - 0.91
+  - 0.59
+  - 0.14
+  - 1.0
+- role: tail
+  entity_name: airbot_play_g2_tail
+  base_position_m:
+  - 0
+  - 0.18
+  - 0
+  base_orientation_xyzw:
+  - 0
+  - 0
+  - 0
+  - 1
+  initial_arm_position_rad:
+  - -1.2044998302507195
+  - -1.8106975885809005
+  - 0.3606921815051997
+  - 0.3638738689706896
+  - 1.5276207702526465
+  - -1.4579502217844436
+  initial_aperture_m: 0.044
+  gripper_color_rgba:
+  - 0.13
+  - 0.55
+  - 0.72
+  - 1.0
+camera_resolution:
+- 1280
+- 720
+cameras:
+- name: overview
+  position_m:
+  - 0.4
+  - -0.9
+  - 0.49
+  lookat_m:
+  - 0.36
+  - 0.025
+  - 0.16
+  fov_deg: 53.0
+- name: closeup
+  position_m:
+  - 0.54
+  - -0.47
+  - 0.29
+  lookat_m:
+  - 0.36
+  - 0
+  - 0.13
+  fov_deg: 39.0
+regions:
+  neck:
+  - - -0.025
+    - -0.005
+    - 0.04
+  - - 0.025
+    - 0.035
+    - 0.08
+  tail:
+  - - -0.02
+    - -0.041
+    - -0.08
+  - - 0.02
+    - -0.012
+    - -0.04
+snap_contact:
+  attach_start_step: 30
+  attach_stop_step: 45
+  near_surface_m: 0.002
+  points_per_finger: 4
+  stiffness_per_finger_npm: 10000.0
+  damping_time_s: 0.01
+waypoints:
+  neck:
+  - step: 0
+    xyz_m:
+    - 0.4448198
+    - -0.00050518
+    - 0.08480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+    aperture_m: 0.058
+  - step: 29
+    xyz_m:
+    - 0.4448198
+    - -0.00050518
+    - 0.08480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+    aperture_m: 0.029
+  - step: 44
+    xyz_m:
+    - 0.4448198
+    - -0.00050518
+    - 0.08480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+    aperture_m: 0.029
+  - step: 89
+    xyz_m:
+    - 0.4448198
+    - -0.00050518
+    - 0.17480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+    aperture_m: 0.029
+  - step: 119
+    xyz_m:
+    - 0.4348198
+    - -0.01050518
+    - 0.19080535185
+    quat_wxyz:
+    - 0.0
+    - 0.05233595624294384
+    - 0.0
+    - 0.9986295347545739
+    aperture_m: 0.029
+  - step: 149
+    xyz_m:
+    - 0.4448198
+    - -0.02050518
+    - 0.17480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - -0.25881904510252074
+    - 0.9659258262890683
+    aperture_m: 0.029
+  - step: 179
+    xyz_m:
+    - 0.4448198
+    - 0.01949482
+    - 0.17480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - 0.3007057995042731
+    - 0.9537169507482269
+    aperture_m: 0.029
+  - step: 209
+    xyz_m:
+    - 0.4568198
+    - 0.00349482
+    - 0.16280535185
+    quat_wxyz:
+    - -0.009088043428043344
+    - -0.05154085546935876
+    - -0.17341019887450623
+    - 0.9834581082132787
+    aperture_m: 0.029
+  - step: 239
+    xyz_m:
+    - 0.4448198
+    - -0.00050518
+    - 0.17480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+    aperture_m: 0.029
+  - step: 269
+    xyz_m:
+    - 0.4448198
+    - -0.00050518
+    - 0.17480535185
+    quat_wxyz:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+    aperture_m: 0.029
+  tail:
+  - step: 0
+    xyz_m:
+    - 0.275
+    - -0.00051647
+    - 0.04343983185
+    quat_wxyz:
+    - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+    aperture_m: 0.044
+  - step: 29
+    xyz_m:
+    - 0.275
+    - -0.00051647
+    - 0.04343983185
+    quat_wxyz:
+    - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+    aperture_m: 0.018
+  - step: 44
+    xyz_m:
+    - 0.275
+    - -0.00051647
+    - 0.04343983185
+    quat_wxyz:
+    - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+    aperture_m: 0.018
+  - step: 89
+    xyz_m:
+    - 0.275
+    - -0.00051647
+    - 0.13343983185
+    quat_wxyz:
+    - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+    aperture_m: 0.018
+  - step: 119
+    xyz_m:
+    - 0.28500000000000003
+    - 0.00748353
+    - 0.12343983185
+    quat_wxyz:
+    - 0.9986295347545739
+    - 0.0
+    - -0.05233595624294384
+    - 0.0
+    aperture_m: 0.018
+  - step: 149
+    xyz_m:
+    - 0.275
+    - 0.01948353
+    - 0.13343983185
+    quat_wxyz:
+    - 0.9659258262890683
+    - -0.25881904510252074
+    - 0.0
+    - 0.0
+    aperture_m: 0.018
+  - step: 179
+    xyz_m:
+    - 0.275
+    - -0.020516470000000002
+    - 0.13343983185
+    quat_wxyz:
+    - 0.9537169507482269
+    - 0.3007057995042731
+    - 0.0
+    - 0.0
+    aperture_m: 0.018
+  - step: 209
+    xyz_m:
+    - 0.263
+    - -0.00451647
+    - 0.14743983184999998
+    quat_wxyz:
+    - 0.9834581082132786
+    - -0.17341019887450623
+    - 0.051540855469358764
+    - 0.009088043428043405
+    aperture_m: 0.018
+  - step: 239
+    xyz_m:
+    - 0.275
+    - -0.00051647
+    - 0.13343983185
+    quat_wxyz:
+    - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+    aperture_m: 0.018
+  - step: 269
+    xyz_m:
+    - 0.275
+    - -0.00051647
+    - 0.13343983185
+    quat_wxyz:
+    - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+    aperture_m: 0.018
+phases:
+- end_step: 30
+  name: close
+  label: Close grippers
+- end_step: 45
+  name: grip_hold
+  label: Secure grip
+- end_step: 90
+  name: lift
+  label: Lift
+- end_step: 120
+  name: diagonal_compress
+  label: Diagonal squeeze
+- end_step: 150
+  name: twist_left
+  label: Twist left
+- end_step: 180
+  name: twist_right
+  label: Twist right
+- end_step: 210
+  name: diagonal_stretch
+  label: Twisted diagonal stretch
+- end_step: 240
+  name: unwind
+  label: Unwind
+- end_step: 270
+  name: final_hold
+  label: Final hold
+video_keyframes:
+- 0
+- 44
+- 89
+- 119
+- 149
+- 179
+- 209
+- 269

@@ -12,6 +12,11 @@ if TYPE_CHECKING:
 
 CoupType = Literal["two_way_soft_constraint", "external_articulation", "ipc_only"]
 
+# The friction coefficients a rigid material and the geom quantities set on selections share (see 'gs.options.Geom')
+FrictionType = Annotated[ValidFloat, Field(ge=0.01, le=5.0)]
+FrictionTorsionalType = Annotated[ValidFloat, Field(ge=0.0)]
+FrictionRollingType = Annotated[ValidFloat, Field(ge=0.0)]
+
 
 class Rigid(Kinematic["RigidEntity"]):
     """
@@ -24,6 +29,8 @@ class Rigid(Kinematic["RigidEntity"]):
 
     Parameters
     ----------
+    use_visual_raycasting : bool | None, optional
+        Deprecated: use ``use_visual_raycasting`` of the entity spec (see ``gs.entities.Rigid``).
     rho : float or None, optional
         The density of the material used to estimate mass if necessary. When None, the default depends on context:
         1000 kg/m^3 if MuJoCo compatibility is enabled (``RigidOptions.enable_mujoco_compatibility``),
@@ -31,6 +38,16 @@ class Rigid(Kinematic["RigidEntity"]):
         robots. Default is None.
     friction : float, optional
         Friction coefficient within the rigid solver. If None, a default of 1.0 may be used or parsed from file.
+    friction_torsional : float, optional
+        Torsional friction coefficient, resisting relative spin about the contact normal. Expressed in meters, as it
+        stands for the effective contact patch radius over which sliding friction acts. Only effective when torsional
+        friction is enabled at the scene level (see 'RigidOptions.enable_torsional_friction'). If None, parsed from
+        file when available (MJCF), otherwise 0.005. Default is None.
+    friction_rolling : float, optional
+        Rolling friction coefficient, resisting rolling about the two contact tangent axes. Expressed in meters, like
+        the torsional coefficient. Only effective when rolling friction is enabled at the scene level (see
+        'RigidOptions.enable_rolling_friction'). If None, parsed from file when available (MJCF), otherwise 0.0001.
+        Default is None.
     needs_coup : bool, optional
         Whether the material participates in coupling with other solvers. Default is True.
     coup_friction : float, optional
@@ -38,7 +55,8 @@ class Rigid(Kinematic["RigidEntity"]):
     coup_softness : float, optional
         Softness of coupling interaction. Must be non-negative. Default is 0.002.
     coup_restitution : float, optional
-        Restitution coefficient in collision coupling. Should be between 0 and 1. Default is 0.0.
+        Restitution coefficient in collision coupling. Should be between 0 and 1. Default is 0.0. The coupling with SPH
+        liquids depends on none of these three parameters.
     sdf_cell_size : float, optional
         Cell size in SDF grid in meters. Defines grid resolution. Default is 0.005.
     sdf_min_res : int, optional
@@ -63,11 +81,11 @@ class Rigid(Kinematic["RigidEntity"]):
         in coupling; other links are excluded. Only supported with needs_coup=True and
         ``two_way_soft_constraint`` type in IPC. Default is None.
     enable_coup_collision : bool, optional
-        Whether coupler collision is enabled for this entity's links. Used by the IPC and SAP couplers.
+        Whether coupler collision is enabled for this entity's links. Used by IPC and by SAP rigid–FEM contacts.
         Unlike ``needs_coup=False`` (which removes the entity from the coupler entirely), setting this to
         False keeps the entity in the coupler for coupling forces but disables contact response. Default is True.
     coup_collision_links : tuple of str or None, optional
-        Tuple of link names whose geoms participate in coupler collision. Used by the IPC and SAP couplers.
+        Tuple of link names whose geoms participate in coupler collision. Used by IPC and SAP rigid–FEM contacts.
         Only effective when ``enable_coup_collision=True``. If None, all coupled links have collision.
         When set, only the named links get coupler collision; other links are marked no-collision.
         Default is None.
@@ -76,10 +94,10 @@ class Rigid(Kinematic["RigidEntity"]):
         ``IPCCouplerOptions.contact_resistance``. Default is None.
     """
 
-    use_visual_raycasting: StrictBool = False
-
     rho: ValidFloat | None = None
-    friction: Annotated[ValidFloat, Field(ge=0.01, le=5.0)] | None = None
+    friction: FrictionType | None = None
+    friction_torsional: FrictionTorsionalType | None = None
+    friction_rolling: FrictionRollingType | None = None
     needs_coup: StrictBool = True
     coup_friction: NonNegativeFloat = 0.1
     coup_softness: NonNegativeFloat = 0.002
@@ -130,15 +148,6 @@ class Rigid(Kinematic["RigidEntity"]):
                 "`coup_collision_links` is only effective when `enable_coup_collision=True`. "
                 "Set `enable_coup_collision=False` to disable collision for all links."
             )
-
-        if self.coup_collision_links is not None:
-            names = tuple(self.coup_collision_links)
-            if not names:
-                gs.raise_exception("`coup_collision_links` must not be empty. Use None to enable all links.")
-            if any(not name or name.strip() != name for name in names):
-                gs.raise_exception("`coup_collision_links` must contain nonempty stripped link names.")
-            if len(names) != len(set(names)):
-                gs.raise_exception("`coup_collision_links` must not contain duplicate link names.")
 
         if self.sdf_min_res > self.sdf_max_res:
             gs.raise_exception("`sdf_min_res` must be smaller than or equal to `sdf_max_res`.")

@@ -6,7 +6,7 @@ Requires the ``render`` optional extras: ``pip install 'genesis-world[render]'``
 
 import os
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
@@ -20,7 +20,6 @@ from genesis.utils.misc import tensor_to_array
 from genesis.vis.viewer_plugins import EVENT_HANDLE_STATE, EVENT_HANDLED, MouseInteractionPlugin, ViewerPlugin
 
 if TYPE_CHECKING:
-    from genesis.engine.entities.rigid_entity import RigidEntity
     from genesis.engine.scene import Scene
     from genesis.ext.pyrender.viewer import Viewer
 
@@ -91,9 +90,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
         except ImportError:
             gs.raise_exception(
                 "ImGuiOverlayPlugin requires the optional 'imgui-bundle' dependency. Install Genesis with the "
-                "'render' extras (pip install 'genesis-world[render]'). Pre-built wheels are not published for every "
-                "Python/OS combination (e.g. Python 3.10, Linux aarch64); on those platforms install manually via "
-                "'pip install imgui-bundle', which builds from source and requires CMake."
+                "'render' extras (pip install 'genesis-world[render]')."
             )
 
         super().__init__()
@@ -199,68 +196,6 @@ class ImGuiOverlayPlugin(ViewerPlugin):
         queried live. Each scene-editing control gates on its own feature and renders disabled when absent."""
         return self.interactive_scene.supported_features
 
-    def _refresh_visuals(self):
-        """Refresh render transforms after a GUI-driven mutation.
-
-        Caller must hold the render lock. Covers both the rigid and kinematic solvers, since both manage
-        KinematicEntity-based entities the browser can pose."""
-        rigid_solver = self.scene.rigid_solver
-        # Collision-geom transforms only exist on the rigid solver; visual-geom transforms apply to both.
-        if rigid_solver.is_active:
-            rigid_solver.update_geoms_render_T()
-        for solver in (rigid_solver, self.scene.kinematic_solver):
-            if solver.is_active:
-                solver.update_vgeoms()
-                solver.update_vgeoms_render_T()
-        ctx = self.viewer.gs_context
-        ctx.update_link_frame()
-        ctx.update_rigid()
-
-    def _apply_entity_vis_mode(self, entity, mode: str):
-        """Switch the entity's rendered mesh between ``"visual"`` and ``"collision"``. Removes the previous
-        render nodes from the context, swaps ``entity.surface.vis_mode``, then rebuilds nodes from the
-        appropriate geom set."""
-        from genesis.ext import pyrender
-
-        if not isinstance(entity.surface, gs.surfaces.Surface):
-            return
-        old_mode = entity.surface.vis_mode
-        if old_mode == mode:
-            return
-
-        with self.viewer.render_lock:
-            ctx = self.viewer.gs_context
-            solver = entity.solver
-
-            old_geoms = entity.vgeoms if old_mode == "visual" else entity.geoms
-            for geom in old_geoms:
-                if geom.uid in ctx.rigid_nodes:
-                    ctx.remove_node(ctx.rigid_nodes[geom.uid])
-                    del ctx.rigid_nodes[geom.uid]
-
-            entity.surface.vis_mode = mode
-            self._refresh_visuals()
-
-            is_collision = mode == "collision"
-            geoms, geoms_T = (
-                (entity.vgeoms, solver._vgeoms_render_T) if mode == "visual" else (entity.geoms, solver._geoms_render_T)
-            )
-            for geom in geoms:
-                geom_envs_idx = ctx._get_geom_active_envs_idx(geom, ctx.rendered_envs_idx)
-                if len(geom_envs_idx) == 0:
-                    continue
-                ctx.add_rigid_node(
-                    geom,
-                    pyrender.Mesh.from_trimesh(
-                        mesh=geom.get_trimesh(),
-                        poses=geoms_T[geom.idx][geom_envs_idx],
-                        smooth=geom.surface.smooth if not is_collision else False,
-                        double_sided=geom.surface.double_sided if not is_collision else False,
-                        is_floor=isinstance(entity._morph, gs.morphs.Plane),
-                        env_shared=not ctx.env_separate_rigid,
-                    ),
-                )
-
     def _init_imgui(self):
         """Initialize ImGui. Must be called from the viewer thread (e.g., in on_draw)."""
         if self._init_attempted:
@@ -327,9 +262,9 @@ class ImGuiOverlayPlugin(ViewerPlugin):
             except ImportError:
                 pass
         except ImportError:
-            print("ImGuiOverlayPlugin: imgui-bundle not found. Install with: pip install imgui-bundle")
+            gs.logger.warning("The ImGui overlay needs 'imgui-bundle'. Install it with 'pip install imgui-bundle'.")
         except Exception as e:
-            print(f"ImGuiOverlayPlugin: Failed to initialize ImGui: {e}")
+            gs.logger.warning(f"The ImGui overlay failed to initialize: {e}")
 
     def _cache_entity_data(self):
         """Cache static joint metadata from all rigid and kinematic entities.
@@ -373,21 +308,8 @@ class ImGuiOverlayPlugin(ViewerPlugin):
         editor panel. Keyed by entity name; values are the kwargs forwarded to ``scene.add_entity``."""
         self._pending_entities_kwargs = {}
         for entity in self.scene.entities:
-            # A heterogeneous entity has multiple morph variants; capture them all so a rebuild reproduces every
-            # variant instead of collapsing the entity to its first morph.
-            if isinstance(entity, gs.engine.entities.KinematicEntity):
-                morph = tuple(entity.morphs) if len(entity.morphs) > 1 else entity.main_morph
-            else:
-                morph = entity.morph
-            kwargs: dict[str, Any] = {"morph": morph}
-            # Carry the material and surface so a rebuild preserves the entity's solver (e.g. a Kinematic entity must
-            # not silently become Rigid, the add_entity default). visualize_contact is rigid-only.
-            if isinstance(entity, gs.engine.entities.KinematicEntity):
-                kwargs["material"] = entity.material
-                kwargs["surface"] = entity.surface
-                if isinstance(entity, gs.engine.entities.RigidEntity):
-                    kwargs["visualize_contact"] = entity.visualize_contact
-            self._pending_entities_kwargs[entity.name] = kwargs
+            # The rebuild re-creates an entity handed its own spec from its description (see 'InteractiveScene')
+            self._pending_entities_kwargs[entity.name] = {"spec": entity.spec}
 
     def _is_capturing(self) -> bool:
         """Check if ImGui or gizmo wants mouse/keyboard input."""
@@ -413,8 +335,9 @@ class ImGuiOverlayPlugin(ViewerPlugin):
 
     def on_mouse_scroll(self, x, y, dx, dy) -> EVENT_HANDLE_STATE:
         if self._available:
-            # imgui backend expects: on_mouse_scroll(x, y, mods, scroll)
-            self._impl.on_mouse_scroll(x, y, 0, dy)
+            # Pyglet's deltas already reflect the system's scrolling preference. Forward them directly because the
+            # imgui-bundle Pyglet backend negates the vertical delta, which reverses the configured direction.
+            self._io.add_mouse_wheel_event(dx, dy)
         return EVENT_HANDLED if self._is_capturing() else None
 
     def on_mouse_motion(self, x, y, dx, dy) -> EVENT_HANDLE_STATE:
@@ -474,7 +397,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
             self._gizmo.begin_frame()
             io = self._io
             self._gizmo.set_rect(0, 0, io.display_size.x, io.display_size.y)
-            self._gizmo.set_orthographic(not self.viewer.viewer_flags["use_perspective_cam"])
+            self._gizmo.set_orthographic(not self.viewer.is_perspective)
 
         self._render_control_panel()
 
@@ -562,8 +485,8 @@ class ImGuiOverlayPlugin(ViewerPlugin):
             imgui.pop_style_color(3)
 
         # Time display (frame count * dt = simulation time)
-        sim_time = self.scene.t * self.scene.sim.dt
-        imgui.text(f"Time: {sim_time:.3f}s  Step: {self.scene.t}")
+        step = self.scene.sim.cur_step_global
+        imgui.text(f"Time: {step * self.scene.sim.dt:.3f}s  Step: {step}")
 
         # FPS display
         if self._fps_history:
@@ -598,33 +521,55 @@ class ImGuiOverlayPlugin(ViewerPlugin):
     def _render_visualization(self):
         """Render visualization toggle controls."""
         imgui = self._imgui
-        render_flags = self.viewer.render_flags
         gs_context = self.viewer.gs_context
 
         # Shadows
-        changed, new_val = imgui.checkbox("Shadows", render_flags["shadows"])
+        changed, new_val = imgui.checkbox("Shadows", self.viewer.shadow)
         if changed:
-            render_flags["shadows"] = new_val
+            self.viewer.shadow = new_val
+
+        # Debug view, which shows each entity in its debug representation (see 'VisOptions.debug')
+        is_changed, is_debug = imgui.checkbox("Debug View", self.scene.sim.render_context.debug)
+        if is_changed:
+            self.interactive_scene.set_debug_view(is_debug)
 
         # World Frame
         changed, new_val = imgui.checkbox("World Frame", gs_context.world_frame_shown)
         if changed:
             (gs_context.on_world_frame if new_val else gs_context.off_world_frame)()
 
-        # Link Frame
-        changed, new_val = imgui.checkbox("Link Frame", gs_context.link_frame_shown)
-        if changed:
-            (gs_context.on_link_frame if new_val else gs_context.off_link_frame)()
+        # Link Frame and its size, for the links of the kinematic and rigid solvers alike
+        links_contexts = [
+            solver.render_context
+            for solver in (self.scene.sim.kinematic_solver, self.scene.sim.rigid_solver)
+            if solver.is_active
+        ]
+        if links_contexts:
+            is_changed, is_link_frames_shown = imgui.checkbox("Link Frame", self.scene.visualizer.link_frames)
+            if is_changed:
+                self.scene.visualizer.set_link_frames(is_link_frames_shown)
+            is_changed, link_frame_size = imgui.slider_float(
+                "Frame Size##link_frame_size", links_contexts[-1].link_frame_size, 0.02, 0.5, "%.2f"
+            )
+            if is_changed and link_frame_size > 0:
+                for links_context in links_contexts:
+                    links_context.set_link_frame_size(link_frame_size)
 
-        # Link Frame Size slider
-        link_size = gs_context.link_frame_size
-        changed_size, new_size = imgui.slider_float("Frame Size##link_frame_size", link_size, 0.02, 0.5, "%.2f")
-        if changed_size and link_size > 0 and new_size > 0:
-            gs_context.link_frame_mesh.vertices *= new_size / link_size
-            gs_context.link_frame_size = new_size
-            if gs_context.link_frame_shown:
-                gs_context.off_link_frame()
-                gs_context.on_link_frame()
+        # Colors of the rigid links by island and by sleep (see 'RigidVisOptions.islands')
+        rigid_solver = self.scene.sim.rigid_solver
+        if rigid_solver.is_active:
+            rigid_context = rigid_solver.render_context
+            is_changed, is_islands_shown = imgui.checkbox("Islands", rigid_context.islands)
+            if is_changed:
+                rigid_context.set_islands(is_islands_shown)
+            is_hibernation_disabled = not rigid_solver.options.use_hibernation
+            imgui.begin_disabled(is_hibernation_disabled)
+            is_changed, is_hibernation_shown = imgui.checkbox("Hibernation", rigid_context.hibernation)
+            imgui.end_disabled()
+            if is_hibernation_disabled and imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled.value):
+                imgui.set_tooltip("Requires RigidOptions.use_hibernation")
+            if is_changed:
+                rigid_context.set_hibernation(is_hibernation_shown)
 
         # Camera Frustum
         changed, new_val = imgui.checkbox("Camera Frustum", gs_context.camera_frustum_shown)
@@ -632,26 +577,21 @@ class ImGuiOverlayPlugin(ViewerPlugin):
             (gs_context.on_camera_frustum if new_val else gs_context.off_camera_frustum)()
 
         # Face Normals
-        changed, new_val = imgui.checkbox("Face Normals", render_flags["face_normals"])
+        changed, new_val = imgui.checkbox("Face Normals", self.viewer.show_face_normals)
         if changed:
-            render_flags["face_normals"] = new_val
+            self.viewer.show_face_normals = new_val
 
         # Vertex Normals
-        changed, new_val = imgui.checkbox("Vertex Normals", render_flags["vertex_normals"])
+        changed, new_val = imgui.checkbox("Vertex Normals", self.viewer.show_vertex_normals)
         if changed:
-            render_flags["vertex_normals"] = new_val
+            self.viewer.show_vertex_normals = new_val
 
         draw_separator(imgui)
 
         # Orthographic Camera
-        is_ortho = not self.viewer.viewer_flags["use_perspective_cam"]
-        changed, new_ortho = imgui.checkbox("Orthographic Camera", is_ortho)
+        changed, new_ortho = imgui.checkbox("Orthographic Camera", not self.viewer.is_perspective)
         if changed:
-            self.viewer.viewer_flags["use_perspective_cam"] = not new_ortho
-            if new_ortho:
-                self.viewer._camera_node.camera = self.viewer._default_orth_cam
-            else:
-                self.viewer._camera_node.camera = self.viewer._default_persp_cam
+            self.viewer.is_perspective = not new_ortho
 
     def _render_plugins(self):
         """Render checkboxes to attach/detach the whitelisted optional viewer plugins at runtime.
@@ -700,7 +640,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
         # ImGuizmo expects column-major (transpose for row-major numpy)
         object_matrix = Matrix16(obj_mat.T.flatten().tolist())
 
-        cam_pose = self.viewer._trackball._n_pose.copy()
+        cam_pose = self.viewer.trackball.pose.copy()
         camera_view = Matrix16(np.linalg.inv(cam_pose).T.flatten().tolist())
 
         w, h = int(self._io.display_size.x), int(self._io.display_size.y)
@@ -731,15 +671,13 @@ class ImGuiOverlayPlugin(ViewerPlugin):
         # ImGuizmo wrote the new absolute pose into object_matrix.
         new_mat = np.array(object_matrix.values).reshape(4, 4).T
         self.interactive_scene.pause()
-        with self.viewer.render_lock:
-            if self._gizmo_operation == gizmo.OPERATION.rotate:
-                quat_xyzw = R.from_matrix(new_mat[:3, :3]).as_quat()  # scipy: x,y,z,w
-                new_quat_wxyz = np.array([quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]])
-                # set_quat must be absolute (relative=False), since the KinematicEntity default is relative.
-                entity.set_quat(new_quat_wxyz, envs_idx=self._controlled_env_idx, relative=False)
-            else:
-                entity.set_pos(new_mat[:3, 3], envs_idx=self._controlled_env_idx, relative=False)
-            self._refresh_visuals()
+        if self._gizmo_operation == gizmo.OPERATION.rotate:
+            quat_xyzw = R.from_matrix(new_mat[:3, :3]).as_quat()  # scipy: x,y,z,w
+            new_quat_wxyz = np.array([quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]])
+            # set_quat must be absolute (relative=False), since the KinematicEntity default is relative.
+            entity.set_quat(new_quat_wxyz, envs_idx=self._controlled_env_idx, relative=False)
+        else:
+            entity.set_pos(new_mat[:3, 3], envs_idx=self._controlled_env_idx, relative=False)
 
     def _is_gizmo_active(self):
         """Check if the gizmo is being used (for input blocking)."""
@@ -750,13 +688,13 @@ class ImGuiOverlayPlugin(ViewerPlugin):
     def _render_camera_controls(self):
         """Render camera position, lookat, FOV controls."""
         imgui = self._imgui
-        trackball = self.viewer._trackball
+        trackball = self.viewer.trackball
 
         # Read current camera state from trackball
-        pose = trackball._n_pose
+        pose = trackball.pose
         pos = [float(pose[0, 3]), float(pose[1, 3]), float(pose[2, 3])]
-        # Use trackball's actual orbit center as lookat (not derived from z-axis)
-        target = trackball._n_target
+        # The lookat is the point that the camera orbits about
+        target = trackball.target
         lookat = [float(target[0]), float(target[1]), float(target[2])]
 
         # Position drag
@@ -771,11 +709,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
             # Build pose with fixed world-up to prevent unintuitive roll
             world_up = np.array([0.0, 0.0, 1.0])
             cam_pose = gu.pos_lookat_up_to_T(cam_pos, cam_lookat, world_up)
-            self.scene.viewer._camera_up = cam_pose[:3, 1].copy()
-            trackball.set_camera_pose(cam_pose)
-            # Sync trackball orbit center so mouse orbiting works correctly after
-            trackball._n_target = cam_lookat.copy()
-            trackball._target = cam_lookat.copy()
+            self.scene.viewer.set_camera_pose(pose=cam_pose, lookat=cam_lookat)
 
         # FOV slider
         fov_deg = float(self.camera.camera.yfov * 180.0 / np.pi)
@@ -902,7 +836,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
         # Per-entity scale editing (FileMorph only; primitives carry size/radius/height instead).
         to_remove: str | None = None
         for name, kwargs in self._pending_entities_kwargs.items():
-            morph = kwargs["morph"]
+            morph = kwargs["spec"].morph
             morph_name = type(morph).__name__
             file_name = morph.file if isinstance(morph, gs.morphs.FileMorph) else ""
 
@@ -916,7 +850,12 @@ class ImGuiOverlayPlugin(ViewerPlugin):
                 imgui.end_disabled()
                 self._maybe_show_disabled_tooltip(scale_disabled)
                 if changed and not scale_disabled:
-                    morph.scale = new_scale
+                    # A new spec rather than an edit in place, since the rebuild re-creates an entity handed its own
+                    # spec from the description resolved at the old scale (see 'InteractiveScene._apply_rebuild').
+                    # The surface of the entity carries the visualization mode the overlay may have switched since
+                    new_morph = morph.model_copy(update={"scale": new_scale})
+                    surface = self.scene.get_entity(name).surface
+                    kwargs["spec"] = kwargs["spec"].model_copy(update={"morph": new_morph, "surface": surface})
                     self._pending_dirty = True
 
                 imgui.same_line()
@@ -1055,12 +994,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
                 while name in self._pending_entities_kwargs:
                     suffix += 1
                     name = f"{base_name}_{suffix}"
-                self._pending_entities_kwargs[name] = {
-                    "morph": new_morph,
-                    "material": None,
-                    "surface": None,
-                    "visualize_contact": False,
-                }
+                self._pending_entities_kwargs[name] = {"spec": gs.entities.Rigid(morph=new_morph)}
                 self._pending_dirty = True
             imgui.unindent()
 
@@ -1090,6 +1024,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
             # matching the <ClassName> style used by the option reprs. Controls unavailable for kinematic entities are
             # disabled rather than removed, keeping the panel layout consistent across entity types.
             is_rigid = isinstance(entity, gs.engine.entities.RigidEntity)
+            render_context = entity.solver.render_context
             expanded = imgui.collapsing_header(
                 f"{data.name}  <{type(entity).__name__}>##entity_{entity_idx}",
                 flags=imgui.TreeNodeFlags_.default_open,
@@ -1102,51 +1037,52 @@ class ImGuiOverlayPlugin(ViewerPlugin):
             # DOF count display
             imgui.text(f"DOFs: {data.n_dofs}")
 
-            # Vis mode combo. The collision item is greyed out unless the entity has collision geometry (kinematic
-            # entities have none, and rigid entities can be loaded without it), so an empty mode is never selectable.
-            has_collision = is_rigid and len(entity.geoms) > 0
-            current_mode = entity.surface.vis_mode
-            if imgui.begin_combo(f"Vis Mode##vis_{entity_idx}", current_mode):
-                for mode in ("visual", "collision"):
-                    disabled = mode == "collision" and not has_collision
-                    imgui.begin_disabled(disabled)
-                    clicked = imgui.selectable(mode, current_mode == mode)[0]
+            # View of the entity in the viewer and the debug cameras: as it looks or in its debug representation, which
+            # is greyed out for an entity without one (kinematic entities, rigid ones without collision geometry).
+            is_debug = render_context.get_debug(entity)
+            if is_debug is None:
+                is_debug = self.scene.sim.render_context.debug
+            has_debug = is_rigid and entity.spec.vis.debug_vis_mode is not None and entity.n_geoms > 0
+            if imgui.begin_combo(f"View##view_{entity_idx}", "debug" if is_debug else "as it looks"):
+                for label, is_label_debug in (("as it looks", False), ("debug", True)):
+                    is_disabled = is_label_debug and not has_debug
+                    imgui.begin_disabled(is_disabled)
+                    is_clicked = imgui.selectable(label, is_debug == is_label_debug)[0]
                     imgui.end_disabled()
-                    if disabled and imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled.value):
-                        imgui.set_tooltip("No collision geometry available for this entity")
-                    if clicked and mode != current_mode:
-                        self._apply_entity_vis_mode(entity, mode)
+                    if is_disabled and imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled.value):
+                        imgui.set_tooltip("No debug representation available for this entity")
+                    if is_clicked and is_label_debug != is_debug:
+                        render_context.set_debug(entity, is_label_debug)
                 imgui.end_combo()
 
-            # Per-entity wireframe toggle. Material lives on render primitives, so we walk the active geom set (vgeoms
-            # for visual mode, geoms otherwise) and flip the flag on each.
-            is_wireframe = self._wireframe_state.get(entity_idx, False)
-            changed_wf, new_wf = imgui.checkbox(f"Wireframe##wf_{entity_idx}", is_wireframe)
-            if changed_wf:
-                self._wireframe_state[entity_idx] = new_wf
-                ctx = self.viewer.gs_context
-                geoms = entity.vgeoms if entity.surface.vis_mode == "visual" else entity.geoms
-                for geom in geoms:
-                    node = ctx.rigid_nodes.get(geom.uid)
-                    if node is None:
+            # Per-entity wireframe toggle. Material lives on render primitives, so we walk the nodes drawing the entity,
+            # found by their segmentation keys, and flip the flag on each.
+            is_changed, is_wireframe = imgui.checkbox(
+                f"Wireframe##wireframe_{entity_idx}", self._wireframe_state.get(entity_idx, False)
+            )
+            if is_changed:
+                self._wireframe_state[entity_idx] = is_wireframe
+                rasterizer_context = self.viewer.gs_context
+                for seg_keys, nodes in rasterizer_context.nodes_by_seg_keys.items():
+                    if seg_keys.entity != entity.idx:
                         continue
-                    for primitive in node.mesh.primitives:
-                        if primitive.material is not None:
-                            primitive.material.wireframe = new_wf
-                ctx._scene._meshes_updated = True
+                    for node in nodes:
+                        for primitive in node.mesh.primitives:
+                            if primitive.material is not None:
+                                primitive.material.wireframe = is_wireframe
+                rasterizer_context._scene.has_meshes_changed = True
 
             # Visualize contact toggle. Contacts only exist for dynamically simulated rigid entities; for kinematic
-            # entities the control is disabled and reads False, since they carry no visualize_contact state.
-            show_contact = entity.visualize_contact if is_rigid else False
+            # entities the control is disabled and reads False.
             imgui.begin_disabled(not is_rigid)
-            changed_contact, new_contact = imgui.checkbox(f"Show Contacts##contact_{entity_idx}", show_contact)
+            is_changed, is_contact_shown = imgui.checkbox(
+                f"Show Contacts##contact_{entity_idx}", is_rigid and render_context.get_visualize_contact(entity)
+            )
             imgui.end_disabled()
             if not is_rigid and imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled.value):
                 imgui.set_tooltip("Only available for rigid entities")
-            if changed_contact:
-                entity._visualize_contact = new_contact
-                for link in entity.links:
-                    link._visualize_contact = new_contact
+            if is_changed:
+                render_context.set_visualize_contact(entity, is_contact_shown)
 
             # Gizmo toggle to translate/rotate the entity's base link (fixed or floating base).
             if self._gizmo is not None:
@@ -1224,9 +1160,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
                             if norm > 1e-8:
                                 q /= norm
                                 new_qpos[qstart:qend] = q.tolist()
-                    with self.viewer.render_lock:
-                        entity.set_qpos(new_qpos, envs_idx=self._controlled_env_idx)
-                        self._refresh_visuals()
+                    entity.set_qpos(new_qpos, envs_idx=self._controlled_env_idx)
 
             imgui.unindent()
 
@@ -1275,9 +1209,7 @@ class ImGuiOverlayPlugin(ViewerPlugin):
                 new_dofs[5] = np.radians(new_euler_deg[2])
 
             # Use set_dofs_position for the whole entity (handles euler->quat internally)
-            with self.viewer.render_lock:
-                entity.set_dofs_position(new_dofs, envs_idx=self._controlled_env_idx)
-                self._refresh_visuals()
+            entity.set_dofs_position(new_dofs, envs_idx=self._controlled_env_idx)
 
             # Refresh new_qpos with updated free joint qpos (euler->quat conversion happened)
             fresh = tensor_to_array(entity.get_qpos())

@@ -1,14 +1,23 @@
 import os
+from collections.abc import Iterable, Sequence
 from functools import cached_property
-from typing import Annotated, Sequence, Literal, Iterable, cast
+from typing import Annotated, Literal, cast
 
 import numpy as np
+
 from PIL import Image
-from pydantic import model_validator, computed_field, BeforeValidator, Field
+from pydantic import BeforeValidator, Field, StrictBool, computed_field, model_validator
 
 import genesis as gs
 import genesis.utils.mesh as mu
-from genesis.typing import LaxUnitIntervalArrayType, LaxFArrayType, UnitIntervalArrayType, NDArrayType
+from genesis.typing import (
+    LaxFArrayType,
+    LaxUnitIntervalArrayType,
+    NDArrayType,
+    PositiveVec2IType,
+    UnitIntervalArrayType,
+)
+from genesis.utils.serialization import Exporting, Loading, SerializationMixin
 
 from .options import Options
 
@@ -29,16 +38,30 @@ class Texture(Options):
     # Pydantic disables hashing for models with a field-based __eq__; its only opt-in (model_config frozen=True) also
     # forbids the in-place edits done during setup (apply_cutoff, check_dim reassign image_array/color). Restore
     # identity hashing instead: textures are shared by reference and stable once a surface is built, so their identity
-    # is a valid key for caches such as the get_rgba cache.
+    # is a valid key for caches such as the trimesh materials cache (see 'surface_uvs_to_trimesh_visual').
     __hash__ = object.__hash__
 
     def __init__(self, **data):
         super().__init__(**data)
 
-    def check_dim(self, dim: int) -> "Texture | None":
+    @cached_property
+    def requires_uv(self) -> bool:
         raise NotImplementedError
 
-    def check_simplify(self) -> "Texture":
+
+class StaticTexture(Texture):
+    """
+    Base class for the textures holding their image at declaration, which a surface splits and simplifies as it is set.
+
+    Note
+    ----
+    This class should *not* be instantiated directly.
+    """
+
+    def check_dim(self, dim: int) -> "StaticTexture | None":
+        raise NotImplementedError
+
+    def check_simplify(self) -> "StaticTexture":
         raise NotImplementedError
 
     def apply_cutoff(self, cutoff: float) -> None:
@@ -48,12 +71,8 @@ class Texture(Options):
     def is_black(self) -> bool:
         raise NotImplementedError
 
-    @cached_property
-    def requires_uv(self) -> bool:
-        raise NotImplementedError
 
-
-class ColorTexture(Texture):
+class ColorTexture(StaticTexture):
     """
     A texture that consists of a single color.
 
@@ -92,7 +111,7 @@ class ColorTexture(Texture):
         return False
 
 
-class ImageTexture(Texture):
+class ImageTexture(StaticTexture, SerializationMixin):
     """
     A texture with a texture map (image).
 
@@ -136,6 +155,9 @@ class ImageTexture(Texture):
     @model_validator(mode="before")
     @classmethod
     def _validate_and_load(cls, data: dict) -> dict:
+        # A texture instance validated against this class, as a union of texture types does, is not raw input
+        if not isinstance(data, dict):
+            return data
         image_path, image_array = data.get("image_path"), data.get("image_array")
 
         if not ((image_path is not None) ^ (image_array is not None)):
@@ -160,7 +182,7 @@ class ImageTexture(Texture):
                 if image_path.endswith((".exr")):
                     image_path = mu.check_exr_compression(image_path)
             else:
-                image_array = np.array(Image.open(image_path))
+                image_array = mu.PIL_to_array(Image.open(image_path))
         else:
             # Normalize image array
             if not isinstance(image_array, np.ndarray):
@@ -204,12 +226,17 @@ class ImageTexture(Texture):
     def is_black(self) -> bool:
         assert gs.EPS is not None
         assert self.image_color is not None
-        if all(c < gs.EPS for c in self.image_color):
-            return True
-        assert self.image_array is not None
-        if np.max(self.image_array) == 0:
-            return True
-        return False
+        # An HDR image stays unloaded for the renderers that read the file themselves, the others drawing it white (see
+        # 'mean_color'), so that its factors alone tell whether it is black
+        if self.image_array is None:
+            return all(factor < gs.EPS for factor in self.image_color)
+        # Black when every channel's effective value (texel x factor) is zero. Testing the factor and the array
+        # independently would miss a per-channel factor that masks the only nonzero channels (e.g. a green texture
+        # scaled by a red-only factor).
+        channels = self.image_array.shape[-1] if self.image_array.ndim == 3 else 1
+        # Reducing over the rows first runs over contiguous memory, much faster than a strided reduction per channel
+        channel_peaks = self.image_array.max(axis=0).reshape(-1, channels).max(axis=0)
+        return all(factor < gs.EPS or peak == 0 for factor, peak in zip(self.image_color, channel_peaks))
 
     @computed_field
     @cached_property
@@ -233,7 +260,9 @@ class ImageTexture(Texture):
     def check_dim(self, dim: int) -> Texture | None:
         if self.image_array is not None:
             if self.channel > dim:
-                self.image_array, res_array = self.image_array[:, :, :dim], self.image_array[:, :, dim]
+                # Both parts are copied to contiguous memory once, so that hashing them never copies them again
+                res_array = np.ascontiguousarray(self.image_array[:, :, dim])
+                self.image_array = np.ascontiguousarray(self.image_array[:, :, :dim])
                 self.image_color, res_color = self.image_color[:dim], self.image_color[dim:]
                 return ImageTexture(image_array=res_array, image_color=res_color, encoding="linear").check_simplify()
         return None
@@ -241,8 +270,9 @@ class ImageTexture(Texture):
     def check_simplify(self) -> "ImageTexture | ColorTexture":
         if self.image_array is None:
             return self
-        max_color = np.max(self.image_array, axis=(0, 1))
-        min_color = np.min(self.image_array, axis=(0, 1))
+        # Reducing over the rows first runs over contiguous memory (see 'is_black')
+        max_color = self.image_array.max(axis=0).max(axis=0)
+        min_color = self.image_array.min(axis=0).min(axis=0)
         if np.all(min_color == max_color):
             return ColorTexture(color=max_color.reshape(-1) / 255.0 * self.image_color)
         return self
@@ -250,20 +280,46 @@ class ImageTexture(Texture):
     def apply_cutoff(self, cutoff):
         if cutoff is None or self.image_array is None:  # Cutoff does not apply on image file.
             return
-        self.image_array = np.where(self.image_array >= 255.0 * cutoff, 255, 0).astype(np.uint8)
+        # The cutoff applies to the texel alpha scaled by the material's alpha factor, which image_color holds
+        self.image_array = np.where(self.image_array * self.image_color >= 255.0 * cutoff, 255, 0).astype(np.uint8)
+        self.image_color = np.ones_like(self.image_color)
+
+    def export(self, exporting: Exporting) -> dict | None:
+        """Return the pixels of the image and how they are read, or None where a file can hold none of it.
+
+        A texture read from an HDR or EXR file keeps its path rather than its pixels, so nothing of it travels.
+        """
+        if self.image_array is None:
+            return None
+        return {
+            "image_path": self.image_path,
+            "image_array": exporting.array(self.image_array),
+            "image_color": exporting.value(self.image_color, UnitIntervalArrayType),
+            "encoding": self.encoding,
+        }
+
+    @classmethod
+    def load(cls, raw: dict, loading: Loading) -> "ImageTexture":
+        """Recreate the texture from the pixels a file holds, which the constructor would read from a file instead."""
+        return cls.model_construct(
+            image_path=raw["image_path"],
+            image_array=loading.array(raw["image_array"]),
+            image_color=loading.value(raw["image_color"], UnitIntervalArrayType),
+            encoding=raw["encoding"],
+        )
 
 
-class BatchTexture(Texture):
+class BatchTexture(StaticTexture):
     """
     A batch of textures for batch rendering.
 
     Parameters
     ----------
-    textures : List[Optional[Texture]]
+    textures : list[Texture | None]
         List of textures.
     """
 
-    textures: Annotated[list[Texture | None], BeforeValidator(list)] = Field(default_factory=list)
+    textures: Annotated[list[StaticTexture | None], BeforeValidator(list)] = Field(default_factory=list)
 
     @staticmethod
     def from_images(
@@ -278,13 +334,13 @@ class BatchTexture(Texture):
 
         Parameters
         ----------
-        image_paths : List[str], optional
+        image_paths : list[str], optional
             List of paths to the image files.
         image_folder : str, optional
             Path to the image folder.
-        image_arrays : List[np.ndarray], optional
+        image_arrays : list[np.ndarray], optional
             List of image arrays.
-        image_colors : List[Union[float, List[float]]], optional
+        image_colors : list[float | list[float]], optional
             List of color factors that will be multiplied with the base color, stored as tuple. Default is None.
         encoding : str, optional
             The encoding way of the image. Possible values are ['srgb', 'linear']. Default is 'srgb'.
@@ -320,9 +376,9 @@ class BatchTexture(Texture):
             gs.raise_exception("No images found.")
 
         if image_colors is not None:
-            if isinstance(image_colors[0], float):  # List[float]
+            if isinstance(image_colors[0], float):  # list[float]
                 image_colors = [image_colors for _ in range(num_images)]
-            else:  # List[List[float]]
+            else:  # list[list[float]]
                 if len(image_colors) != num_images:
                     gs.raise_exception("The number of image colors must be the same as the number of images.")
         else:
@@ -348,7 +404,7 @@ class BatchTexture(Texture):
 
         Parameters
         ----------
-        colors : List[List[float]]
+        colors : list[list[float]]
             List of colors.
         """
         return BatchTexture(textures=[ColorTexture(color=color) for color in colors])
@@ -379,3 +435,43 @@ class BatchTexture(Texture):
 
     def merge(self, other: "BatchTexture") -> None:
         self.textures.extend(other.textures)
+
+
+class DynamicTexture(Texture):
+    """
+    A texture whose image changes while the simulation runs, such as a screen or an indicator light.
+
+    It fills the diffuse or the emissive map of a surface whose mesh has texture coordinates, on a rigid, kinematic,
+    FEM, or PBD cloth or elastic entity. Each environment shows one of the variants, or its own image written with
+    ``set_texture``. Every environment shows the first variant at build and after a reset, and saved states and scene
+    files keep the declaration alone. Only the rasterizer draws it.
+
+    The diffuse map holds 8-bit sRGB images whose alpha is the opacity. The emissive map holds 16-bit linear images, at
+    twice the memory, so that an emission may exceed 1.
+
+    Parameters
+    ----------
+    resolution : tuple[int, int]
+        The resolution of every image, as (width, height) in pixels. A larger image costs more memory and more time per
+        written image, while showing a variant costs nothing.
+    variants : tuple[ColorTexture | ImageTexture | None, ...] | dict[str, ...], optional
+        The images an environment switches between, each a color or an image resized to 'resolution', or None for the
+        texture the asset gives the map, an asset giving none refusing it. A mapping names them, so that they are shown
+        by name too. Each costs the memory of one image per visual geom. Default is the texture of the asset.
+    is_batched : bool, optional
+        Whether each environment holds an image of its own that ``set_texture`` writes pixels into, at the memory of one
+        image per environment and per visual geom. Leave it off for a texture that only switches between its variants.
+        Default is False.
+    """
+
+    resolution: PositiveVec2IType
+    variants: (
+        Annotated[tuple[ColorTexture | ImageTexture | None, ...], Field(min_length=1, strict=False)]
+        | Annotated[dict[str, ColorTexture | ImageTexture | None], Field(min_length=1)]
+    ) = (None,)
+    is_batched: StrictBool = False
+
+    @computed_field
+    @cached_property
+    def requires_uv(self) -> bool:
+        return True

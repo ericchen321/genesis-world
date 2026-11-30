@@ -1,17 +1,20 @@
-import os
 import math
-import pickle as pkl
+import os
 from pathlib import Path
 
-import fast_simplification
 import numpy as np
+
+import fast_simplification
 import trimesh
 
 import genesis as gs
 from genesis.ext.isaacgym import terrain_utils as isaacgym_terrain_utils
 from genesis.options.morphs import Terrain
 
-from .mesh import get_gnd_path
+from . import serialization
+from .cache import get_gnd_path
+from .mesh import load_trimesh
+from .misc import tensor_to_array
 
 
 def parse_terrain(morph: Terrain, surface):
@@ -31,7 +34,7 @@ def parse_terrain(morph: Terrain, surface):
 
     Returns
     --------------------------
-    vmesh        : Mesh
+    vmesh        : Mesh | None, None when the morph disables visualization
     mesh         : Mesh
     height_field : np.ndarray
     """
@@ -46,6 +49,7 @@ def parse_terrain(morph: Terrain, surface):
                 morph.horizontal_scale,
                 morph.vertical_scale,
                 morph.n_subterrains,
+                morph.subterrain_parameters,
             )
         )
 
@@ -53,9 +57,9 @@ def parse_terrain(morph: Terrain, surface):
     if heightfield is None and (gnd_file_path is not None and gnd_file_path.exists()):
         gs.logger.debug(f"Pre-genenerated terrain heightmap '{morph.name}' found in cache.")
         try:
-            with open(gnd_file_path, "rb") as fd:
-                heightfield = pkl.load(fd)
-        except (EOFError, ModuleNotFoundError, pkl.UnpicklingError, TypeError, MemoryError):
+            with open(gnd_file_path, "rb") as file:
+                heightfield = serialization.load_record(file, np.ndarray)
+        except (ValueError, MemoryError):
             # Do not ignore error in case of corrupted cache, to make sure the user is aware of it
             gs.raise_exception(f"Corrupted cache for terrain heightmap: {gnd_file_path}")
 
@@ -164,9 +168,10 @@ def parse_terrain(morph: Terrain, surface):
         if gnd_file_path is not None:
             os.makedirs(os.path.dirname(gnd_file_path), exist_ok=True)
             with open(gnd_file_path, "wb") as file:
-                pkl.dump(heightfield, file)
+                serialization.export_record(file, heightfield, np.ndarray)
 
     need_uvs = getattr(surface, "diffuse_texture", None) is not None
+    heightfield = heightfield.astype(gs.np_float)
     tmesh, sdf_tmesh = convert_heightfield_to_watertight_trimesh(
         heightfield,
         horizontal_scale=morph.horizontal_scale,
@@ -174,7 +179,9 @@ def parse_terrain(morph: Terrain, surface):
         surface=surface,
         uv_scale=morph.uv_scale if need_uvs else None,
     )
-    vmesh = gs.Mesh.from_trimesh(mesh=tmesh, surface=surface, metadata={})
+    vmesh = None
+    if morph.visualization:
+        vmesh = gs.Mesh.from_trimesh(mesh=tmesh, surface=surface, metadata={})
     mesh = gs.Mesh.from_trimesh(
         mesh=tmesh,
         surface=gs.surfaces.Collision(),
@@ -305,7 +312,18 @@ def convert_heightfield_to_watertight_trimesh(
         else:
             visual = None
 
-        vmesh_single = trimesh.Trimesh(vertices_top, triangles_top, visual=visual, process=False)
+        # The normals are computed here and handed over, the way trimesh computes them, because trimesh would
+        # otherwise keep every intermediate of their computation cached on the surface, several times its size.
+        triangles = vertices_top.astype(np.float64)[triangles_top]
+        faces_normal_valid, is_face_valid = trimesh.triangles.normals(triangles)
+        faces_normal = np.zeros((len(triangles_top), 3))
+        faces_normal[is_face_valid] = faces_normal_valid
+        verts_normal = trimesh.geometry.weighted_vertex_normals(
+            len(vertices_top), triangles_top, faces_normal, trimesh.triangles.angles(triangles)
+        )
+        vmesh_single = trimesh.Trimesh(
+            vertices_top, triangles_top, vertex_normals=verts_normal, visual=visual, process=False
+        )
 
     # bottom plane
     z_min = np.min(vertices_top[:, 2]) - 1.0
@@ -385,8 +403,11 @@ def convert_heightfield_to_watertight_trimesh(
 
     sdf_mesh = trimesh.Trimesh(vertices, triangles, process=False, visual=visual)
 
-    # This is the mesh used for non-sdf purposes.
-    # It's losslessly simplified from the full mesh, to save memory cost for storing verts and faces.
+    # This is the mesh used for non-sdf purposes. A single-sided surface uses the top face alone. A double-sided surface
+    # uses the full mesh, losslessly simplified to save memory cost for storing verts and faces.
+    if not surface.double_sided:
+        return vmesh_single, sdf_mesh
+
     v_simp, f_simp = fast_simplification.simplify(sdf_mesh.vertices, sdf_mesh.faces, target_count=0, lossless=True)
 
     if uvs is not None:
@@ -399,8 +420,7 @@ def convert_heightfield_to_watertight_trimesh(
         visual = trimesh.visual.TextureVisuals(uv=uv_simp)
     vmesh_full = trimesh.Trimesh(v_simp, f_simp, visual=visual)
 
-    vmesh_out = vmesh_single if not surface.double_sided else vmesh_full
-    return vmesh_out, sdf_mesh
+    return vmesh_full, sdf_mesh
 
 
 def mesh_to_heightfield(
@@ -439,7 +459,7 @@ def mesh_to_heightfield(
     if np.isscalar(spacing):
         spacing = (spacing, spacing)
 
-    mesh = trimesh.load(path, force="mesh")
+    mesh = load_trimesh(path, force="mesh")
 
     # -------------------------------- axis handling ---------------------------
     if up_axis.lower() == "y":

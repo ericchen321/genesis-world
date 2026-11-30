@@ -3,45 +3,71 @@ import math
 import os
 
 import genesis as gs
-import genesis.vis.keybindings as kb
+from genesis.vis.keybindings import Key, KeyAction, Keybind
 
-if __name__ == "__main__":
+
+def main():
     parser = argparse.ArgumentParser(description="Mouse interaction viewer plugin example.")
+    parser.add_argument("--use-force", action="store_true", help="Apply spring forces instead of setting position")
     parser.add_argument(
-        "--use_force", "-f", action="store_true", help="Apply spring forces instead of setting position"
+        "--use-visual-geom",
+        action="store_true",
+        help="Grab entities by their visual mesh instead of their collision one",
     )
-    parser.add_argument("--num_envs", "-b", type=int, default=1, help="Number of environments to create")
+    parser.add_argument("-b", "--num-envs", type=int, default=1, help="Number of parallel environments")
     args = parser.parse_args()
 
     gs.init(backend=gs.cpu)
 
     scene = gs.Scene(
+        vis_options=gs.options.VisOptions(
+            debug=not args.use_visual_geom,
+        ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(3.5, 0.0, 2.5),
             camera_lookat=(0.0, 0.0, 0.5),
             camera_fov=40,
         ),
-        profiling_options=gs.options.ProfilingOptions(
-            show_FPS=False,
-        ),
         show_viewer=True,
     )
 
-    scene.add_entity(gs.morphs.Plane())
+    scene.add_entity(
+        gs.morphs.Plane(),
+    )
 
-    sphere = scene.add_entity(
-        morph=gs.morphs.Sphere(
-            pos=(-0.3, -0.3, 0),
-            radius=0.1,
+    # Only entities opting into visual raycasting can be grabbed with --use-visual-geom.
+    scene.add_entity(
+        spec=gs.entities.Rigid(
+            morph=gs.morphs.Sphere(
+                pos=(-0.3, -0.3, 0),
+                radius=0.1,
+            ),
+            surface=gs.surfaces.Default(),
+            use_visual_raycasting=True,
+        ),
+    )
+    scene.add_entity(
+        spec=gs.entities.Rigid(
+            morph=gs.morphs.Mesh(
+                file="meshes/duck/duck.obj",
+                pos=(0.0, 0.0, 0.5),
+                scale=0.001,
+            ),
+            surface=gs.surfaces.Default(),
+            use_visual_raycasting=True,
         ),
     )
     for i in range(6):
         angle = i * (2 * math.pi / 6)
         radius = 0.5 + i * 0.1
-        cube = scene.add_entity(
-            morph=gs.morphs.Box(
-                pos=(radius * math.cos(angle), radius * math.sin(angle), 0.1 + i * 0.1),
-                size=(0.2, 0.2, 0.2),
+        scene.add_entity(
+            spec=gs.entities.Rigid(
+                morph=gs.morphs.Box(
+                    pos=(radius * math.cos(angle), radius * math.sin(angle), 0.1 + i * 0.1),
+                    size=(0.2, 0.2, 0.2),
+                ),
+                surface=gs.surfaces.Default(),
+                use_visual_raycasting=True,
             ),
         )
 
@@ -49,6 +75,7 @@ if __name__ == "__main__":
         gs.vis.viewer_plugins.MouseInteractionPlugin(
             use_force=args.use_force,
             color=(0.1, 0.6, 0.8, 0.6),
+            use_visual_geom=args.use_visual_geom,
         )
     )
 
@@ -57,11 +84,11 @@ if __name__ == "__main__":
     is_running = True
 
     def stop():
-        global is_running
+        nonlocal is_running
         is_running = False
 
     scene.viewer.register_keybinds(
-        kb.Keybind("quit", kb.Key.ESCAPE, kb.KeyAction.RELEASE, callback=stop),
+        Keybind("quit", Key.ESCAPE, KeyAction.RELEASE, callback=stop),
     )
 
     try:
@@ -74,3 +101,7 @@ if __name__ == "__main__":
         gs.logger.info("Simulation interrupted, exiting.")
     finally:
         gs.logger.info("Simulation finished.")
+
+
+if __name__ == "__main__":
+    main()

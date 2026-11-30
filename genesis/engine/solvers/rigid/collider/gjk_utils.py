@@ -7,18 +7,18 @@ This module contains shared utility functions used by both GJK and EPA algorithm
 import quadrants as qd
 
 import genesis as gs
-import genesis.utils.array_class as array_class
 from .constants import RETURN_CODE
+from .data import GJKInfo
 from .utils import func_det3
 
 
 @qd.func
 def func_ray_triangle_intersection(
-    ray_v1,
-    ray_v2,
-    tri_v1,
-    tri_v2,
-    tri_v3,
+    ray_v1: qd.types.vector(3),
+    ray_v2: qd.types.vector(3),
+    tri_v1: qd.types.vector(3),
+    tri_v2: qd.types.vector(3),
+    tri_v3: qd.types.vector(3),
 ):
     """
     Check if the ray intersects the triangle.
@@ -47,72 +47,50 @@ def func_ray_triangle_intersection(
 
 @qd.func
 def func_triangle_affine_coords(
-    point,
-    tri_v1,
-    tri_v2,
-    tri_v3,
+    point: qd.types.vector(3), tri_v1: qd.types.vector(3), tri_v2: qd.types.vector(3), tri_v3: qd.types.vector(3)
 ):
     """
     Compute the affine coordinates of the point with respect to the triangle.
     """
-    # Compute minors of the triangle vertices
-    ms = gs.qd_vec3(0.0, 0.0, 0.0)
-    for i in qd.static(range(3)):
-        i1, i2 = (i + 1) % 3, (i + 2) % 3
-        if i == 1:
-            i1, i2 = i2, i1
+    edge_1 = tri_v2 - tri_v1
+    edge_2 = tri_v3 - tri_v1
+    point_local = point - tri_v1
+    ms = edge_1.cross(edge_2)
+    ms[1] = -ms[1]
 
-        ms[i] = (
-            tri_v2[i1] * tri_v3[i2]
-            - tri_v2[i2] * tri_v3[i1]
-            - tri_v1[i1] * tri_v3[i2]
-            + tri_v1[i2] * tri_v3[i1]
-            + tri_v1[i1] * tri_v2[i2]
-            - tri_v1[i2] * tri_v2[i1]
-        )
-
-    # Exclude one of the axes with the largest projection using the minors of the above linear system.
+    # Exclude one of the axes with the largest projection using the minors of the above linear system. The scan is
+    # unrolled so that every read of [ms] carries a compile-time index.
+    # FIXME: On the Metal backend, reading a fixed-size vector at a run-time index inside a dynamic loop returns 0.0
+    # while the comparisons in that same iteration see the correct values. Here that zero became the divisor of the
+    # affine coordinates, so a well-conditioned face yielded an infinite contact position. Restore the dynamic loop
+    # (with a 'break') once the backend indexes such a vector correctly.
     m_max = gs.qd_float(0.0)
     i_x, i_y = gs.qd_int(0), gs.qd_int(0)
     absms = qd.abs(ms)
-    for i in range(3):
-        if absms[i] >= absms[(i + 1) % 3] and absms[i] >= absms[(i + 2) % 3]:
-            # Remove the i-th row
-            m_max = ms[i]
-            i_x, i_y = (i + 1) % 3, (i + 2) % 3
-            if i == 1:
-                i_x, i_y = i_y, i_x
-            break
-
-    cs = gs.qd_vec3(0.0, 0.0, 0.0)
-    for i in range(3):
-        tv1, tv2 = tri_v2, tri_v3
+    is_found = False
+    for i in qd.static(range(3)):
+        i_x_i, i_y_i = (i + 1) % 3, (i + 2) % 3
         if i == 1:
-            tv1, tv2 = tri_v3, tri_v1
-        elif i == 2:
-            tv1, tv2 = tri_v1, tri_v2
+            i_x_i, i_y_i = i_y_i, i_x_i
+        if not is_found and absms[i] >= absms[(i + 1) % 3] and absms[i] >= absms[(i + 2) % 3]:
+            # Remove the i-th row
+            is_found = True
+            m_max = ms[i]
+            i_x, i_y = i_x_i, i_y_i
 
-        # Corresponds to the signed area of 2-simplex (triangle): (point, tv1, tv2)
-        cs[i] = (
-            point[i_x] * tv1[i_y]
-            + point[i_y] * tv2[i_x]
-            + tv1[i_x] * tv2[i_y]
-            - point[i_x] * tv2[i_y]
-            - point[i_y] * tv1[i_x]
-            - tv2[i_x] * tv1[i_y]
-        )
-
-    # Affine coordinates are computed as: [ l1, l2, l3 ] = [ C1 / m_max, C2 / m_max, C3 / m_max ]
-    return cs / m_max
+    # Relative coordinates avoid cancellation between products of translated vertices
+    c_1 = (point_local[i_x] * edge_2[i_y] - point_local[i_y] * edge_2[i_x]) / m_max
+    c_2 = (edge_1[i_x] * point_local[i_y] - edge_1[i_y] * point_local[i_x]) / m_max
+    return gs.qd_vec3(1.0 - c_1 - c_2, c_1, c_2)
 
 
 @qd.func
 def func_point_triangle_intersection(
-    gjk_info: array_class.GJKInfo,
-    point,
-    tri_v1,
-    tri_v2,
-    tri_v3,
+    point: qd.types.vector(3),
+    tri_v1: qd.types.vector(3),
+    tri_v2: qd.types.vector(3),
+    tri_v3: qd.types.vector(3),
+    gjk_info: GJKInfo,
 ):
     """
     Check if the point is inside the triangle.
@@ -133,10 +111,7 @@ def func_point_triangle_intersection(
 
 @qd.func
 def func_point_plane_same_side(
-    point,
-    plane_v1,
-    plane_v2,
-    plane_v3,
+    point: qd.types.vector(3), plane_v1: qd.types.vector(3), plane_v2: qd.types.vector(3), plane_v3: qd.types.vector(3)
 ):
     """
     Check if the point is on the same side of the plane as the origin.
@@ -158,10 +133,7 @@ def func_point_plane_same_side(
 
 @qd.func
 def func_origin_tetra_intersection(
-    tet_v1,
-    tet_v2,
-    tet_v3,
-    tet_v4,
+    tet_v1: qd.types.vector(3), tet_v2: qd.types.vector(3), tet_v3: qd.types.vector(3), tet_v4: qd.types.vector(3)
 ):
     """
     Check if the origin is inside the tetrahedron.
@@ -183,10 +155,7 @@ def func_origin_tetra_intersection(
 
 @qd.func
 def func_project_origin_to_plane(
-    gjk_info: array_class.GJKInfo,
-    v1,
-    v2,
-    v3,
+    v1: qd.types.vector(3), v2: qd.types.vector(3), v3: qd.types.vector(3), gjk_info: GJKInfo
 ):
     """
     Project the origin onto the plane defined by the simplex vertices.

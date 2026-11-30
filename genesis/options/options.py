@@ -1,11 +1,9 @@
-from typing import Any
-from typing_extensions import Self
+from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 import genesis as gs
-import genesis.utils.repr as ru
-from genesis.repr_base import RBC
+from genesis.repr_base import RBC, brief
 from genesis.styles import colors, formats
 
 
@@ -110,17 +108,21 @@ class Options(RBC, BaseModel):
         gs.raise_exception_from(trace_msg, None)
 
     def model_copy_from(self, other: BaseModel, override: bool = False) -> Self:
+        # 'dict(self)' keeps a nested option object intact, where 'model_dump' recurses it into a plain dict. The
+        # construction below performs no validation, so it would keep such a dict as a dict.
         self_fields = set(self.__class__.model_fields)
-        other_dump = other.model_dump()
-        other_dump = {k: v for k, v in other_dump.items() if k in self_fields}
-        self_dump = self.model_dump()
+        other_dump = {k: v for k, v in dict(other).items() if k in self_fields}
+        self_dump = dict(self)
         # Do not include default None
         for field, value in tuple(self_dump.items()):
             if value is None and field not in self.model_fields_set:
                 del self_dump[field]
         merged = {**self_dump, **other_dump} if override else {**other_dump, **self_dump}
-        # Cannot use 'self.model_copy(update=merged)' because it bypasses validators
-        return self.__class__(**merged)
+        # Constructing the copy would mark every merged field as set, including the ones filled in from 'other',
+        # while 'model_fields_set' tells a value the user gave from a default. 'model_construct' takes that set
+        # explicitly and still runs 'model_post_init'. It performs no validation, which the merged values have no need
+        # of: they were validated, and the defaults among them resolved, as 'self' and 'other' were built.
+        return self.__class__.model_construct(_fields_set=set(self.model_fields_set), **merged)
 
     def __repr__colorized__(self) -> str:
         repr_items = tuple(self.__repr_args__())
@@ -129,11 +131,18 @@ class Options(RBC, BaseModel):
         repr_str = f"{colors.CORN}{'─' * (max_attr_len + 3)} {formats.BOLD}{formats.ITALIC}{self.__repr_name__()}{formats.RESET} {colors.CORN}{'─' * (max_attr_len + 3)}\n"
 
         for attr, value in repr_items:
-            formatted_str = f"{colors.BLUE}'{attr}'{formats.RESET}"
+            # A field left at its default is grayed out, so that it reads apart from a value given equal to it
+            name_color, value_color = (
+                (colors.BLUE, colors.MINT) if attr in self.model_fields_set else (colors.GRAY,) * 2
+            )
+            formatted_str = f"{name_color}'{attr}'{formats.RESET}"
 
-            content = ru.brief(value)
+            content = brief(value)
             idx = content.find(">")
-            formatted_content = f"{colors.MINT}{formats.ITALIC}{content[: idx + 1]}{formats.RESET}{colors.MINT}{content[idx + 1 :]}{formats.RESET}"
+            formatted_content = (
+                f"{value_color}{formats.ITALIC}{content[: idx + 1]}{formats.RESET}"
+                f"{value_color}{content[idx + 1 :]}{formats.RESET}"
+            )
             # in case it's multi-line
             formatted_content = formatted_content.replace("\n", "\n" + " " * (max_attr_len + 4))
 

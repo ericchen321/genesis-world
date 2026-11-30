@@ -9,12 +9,10 @@ from genesis.utils.misc import tensor_to_array
 
 
 def _entity_positions(entity) -> np.ndarray:
-    if getattr(entity, "active", False):
-        positions = tensor_to_array(entity.get_state().pos)
-        if positions.ndim == 3:
-            positions = positions[0]
-        return np.asarray(positions, dtype=np.float32)
-    return np.asarray(tensor_to_array(entity.init_positions), dtype=np.float32)
+    positions = tensor_to_array(entity.get_verts_pos() if entity._is_built else entity.init_positions)
+    if positions.ndim == 3:
+        positions = positions[0]
+    return np.asarray(positions, dtype=np.float32)
 
 
 def geometry_context(entity, *, entity_name: str, frame: str = "env_local") -> dict[str, Any]:
@@ -25,7 +23,7 @@ def geometry_context(entity, *, entity_name: str, frame: str = "env_local") -> d
     bbox_max = positions.max(axis=0)
     extents = bbox_max - bbox_min
     is_cloth = isinstance(entity.material, ClothMaterial)
-    surface_triangles = getattr(entity, "_surface_tri_np", None)
+    surface_triangles = entity.surface_triangles
     element_count = int(getattr(entity, "n_elements", 0))
     payload = {
         "entity": entity_name,

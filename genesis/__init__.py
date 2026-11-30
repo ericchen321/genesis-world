@@ -1,18 +1,27 @@
+import atexit
 import io
+import logging as _logging
 import os
 import sys
-import atexit
-import logging as _logging
+import tempfile
 import traceback
 import weakref
-from typing import Callable
-from warnings import warn
+from collections.abc import Callable
 from contextlib import redirect_stdout
+from functools import partial
+from typing import Any, NamedTuple
 
 # Import quadrants while collecting its output without printing directly
 _qd_outputs = io.StringIO()
 
 os.environ.setdefault("QD_ENABLE_PYBUF", "0" if sys.stdout is sys.__stdout__ else "1")
+
+# OpenGL on macOS runs a new shader with a quick build at first, compiles it again in the background, and switches to
+# that build once it is ready, possibly between two draws of the same frame. The two builds may round differently, so
+# identical draws would give images that differ at random. Compiling synchronously keeps a single build per shader, at
+# the cost of a longer first draw. The variable has no effect once an OpenGL context exists, so it is set at import.
+if sys.platform == "darwin":
+    os.environ.setdefault("GLLLVM_SYNC_JIT", "1")
 
 with redirect_stdout(_qd_outputs):
     import quadrants as qd
@@ -26,30 +35,58 @@ except ImportError as e:
 import numpy as np
 
 from .constants import backend as _gs_backend
-from .logging import Logger
+from .logging import GenesisFormatter
+from .styles import THEME, style
+from .utils import ZeroCopyMode, get_device, redirect_libc_stderr, set_environ, set_random_seed
 from .version import __version__
-from .utils import redirect_libc_stderr, set_random_seed, get_device
 
 
-_IS_OLD_TORCH = tuple(map(int, torch.__version__.split(".")[:2])) < (2, 8)
-# FIXME: qd.Field does not support zero-copy on Metal for 'torch<=2.9.1'.
-# See: https://github.com/pytorch/pytorch/pull/168193
-_TORCH_MPS_SUPPORT_DLPACK_FIELD = tuple(map(int, torch.__version__.replace("+", ".").split(".")[:3])) > (2, 9, 1)
-if _IS_OLD_TORCH:
-    warn("'torch<2.8.0' is not supported. Please upgrade pytorch manually: https://pytorch.org/get-started/locally/")
+class _TorchSettings(NamedTuple):
+    cublas_workspace_config: str | None
+    is_deterministic: bool
+    is_deterministic_warn_only: bool
+    is_cudnn_deterministic: bool
+    is_cudnn_benchmark: bool
 
 
 # Global state
 _initialized: bool = False
+# The settings of torch global to the process that debug mode changes, as they were before, which 'destroy' restores
+_torch_settings: _TorchSettings | None = None
 _scene_registry: list[weakref.ReferenceType["Scene"]] = []
 _module_registry: set[tuple[Callable[[], None], Callable[[], None]]] = set()
-_theme: str | None = None
-logger: Logger | None = None
+logger: _logging.Logger | None = None
+# The handler printing the records of the logger, which 'destroy' removes
+_logger_handler: _logging.StreamHandler | None = None
 device: torch.device | None = None
 backend: _gs_backend | None = None
 use_ndarray: bool | None = None
-use_zerocopy: bool | None = None
+use_zerocopy: ZeroCopyMode | None = None
+use_deterministic_algorithms: bool | None = None
+debug: bool | None = None
 EPS: float | None = None
+SEED: int | None = None
+# Dtypes bound by 'init' from its precision and backend.
+# FIXME: quadrants#1123 The quadrants stub types a scalar dtype call as returning None, so these are Any for now.
+qd_float: Any
+qd_int: Any
+qd_bool: Any
+np_float: type[np.floating]
+np_int: type[np.integer]
+np_bool: type[np.generic]
+tc_float: torch.dtype
+tc_int: torch.dtype
+tc_bool: torch.dtype
+qd_vec2: qd.lang.matrix.VectorType
+qd_vec4: qd.lang.matrix.VectorType
+qd_vec6: qd.lang.matrix.VectorType
+qd_vec7: qd.lang.matrix.VectorType
+qd_vec18: qd.lang.matrix.VectorType
+qd_mat3: qd.lang.matrix.MatrixType
+qd_mat4: qd.lang.matrix.MatrixType
+qd_ivec2: qd.lang.matrix.VectorType
+qd_ivec3: qd.lang.matrix.VectorType
+qd_ivec4: qd.lang.matrix.VectorType
 
 
 ########################## init ##########################
@@ -64,6 +101,7 @@ def init(
     theme="dark",
     logger_verbose_time=False,
     performance_mode=False,
+    use_deterministic_algorithms=None,
 ):
     global _initialized
     if _initialized:
@@ -72,35 +110,29 @@ def init(
     # Make sure everything is properly destroyed, just in case initialization failed previously
     destroy()
 
-    # Update theme if valid
-    global _theme
-    if theme not in ("dark", "light", "dumb"):
-        raise_exception(f"Unsupported theme: ~~<{theme}>~~")
-    _theme = theme
-
     # Make sure that specified arch and precision are supported
     if precision not in ("32", "64"):
-        raise_exception(f"Unsupported precision type: ~~<{precision}>~~")
+        raise_exception(f"Unsupported precision type: ~<{precision}>~")
 
-    # Initialize the logger and print greeting message
-    global logger
+    # Initialize the logger. The theme is set before the formatter is created, which reads the colors of its levels once
+    # and for all.
+    global logger, _logger_handler
     if logging_level is None:
         logging_level = _logging.DEBUG if debug else _logging.INFO
-    logger = Logger(logging_level, logger_verbose_time)
-
-    try:
-        columns, _lines = os.get_terminal_size()
-    except OSError:
-        columns = 80
-    wave_width = (columns - logger.INFO_length - 11) // 2
-    if wave_width % 2 == 0:
-        wave_width -= 1
-    wave_width = max(0, min(38, wave_width))
-    bar_width = wave_width * 2 + 9
-    wave = ("┈┉" * wave_width)[:wave_width]
-    logger.info(f"~<╭{'─' * (bar_width)}╮>~")
-    logger.info(f"~<│{wave}>~ ~~~~<Genesis>~~~~ ~<{wave}│>~")
-    logger.info(f"~<╰{'─' * (bar_width)}╯>~")
+    elif isinstance(logging_level, str):
+        logging_level = logging_level.upper()
+    if theme not in THEME:
+        raise_exception(f"Unsupported theme: ~<{theme}>~")
+    style.theme = THEME(theme)
+    logger = _logging.getLogger("genesis")
+    logger.setLevel(logging_level)
+    # Records are already printed by the handler added below. Propagating them to the root logger would print them a
+    # second time, unformatted, whenever the application configures root logging (e.g. 'logging.basicConfig').
+    logger.propagate = False
+    _logger_handler = _logging.StreamHandler(sys.stdout)
+    _logger_handler.setLevel(logging_level)
+    _logger_handler.setFormatter(GenesisFormatter(logger_verbose_time))
+    logger.addHandler(_logger_handler)
 
     # Get device and backend
     global device
@@ -117,13 +149,34 @@ def init(
         try:
             device, device_name, total_mem, _backend = get_device(_backend)
             if backend == _gs_backend.gpu and _backend == _gs_backend.cpu:
-                logger.warning(f"Backend ~~<{backend}>~~ not available on this machine. Falling back to CPU.")
+                logger.warning(f"Backend ~<{backend}>~ not available on this machine. Falling back to CPU.")
             backend = _backend
             break
         except GenesisException as e:
             if not backend_candidates:
-                raise_exception_from(f"Backend ~~<{_backend}>~~ not available on this machine.", e)
+                raise_exception_from(f"Backend ~<{_backend}>~ not available on this machine.", e)
     globals()["backend"] = backend
+
+    # Genesis requires:
+    # * torch 2.8.0: writes in place through integer index tensors into zero-copy views.
+    # * torch 2.10.0 on Apple Metal: supports the zero-copy of 'qd.Field'.
+    #   See https://github.com/pytorch/pytorch/pull/168193
+    # * torch 2.11.0 on AMD GPU: exposes the shared memory per compute unit, which sizes the shared tiles.
+    #   See https://github.com/pytorch/pytorch/pull/170572
+    # * torch 2.12.0 on Apple Metal: fills uint64 tensors, as deterministic algorithms do on every allocation.
+    #   See https://github.com/pytorch/pytorch/pull/179230
+    torch_requirements = {
+        _gs_backend.cpu: ("CPU", (2, 8)),
+        _gs_backend.cuda: ("NVIDIA GPU", (2, 8)),
+        _gs_backend.amdgpu: ("AMD GPU", (2, 11)),
+        _gs_backend.metal: ("Apple Metal", (2, 12)),
+    }
+    backend_name, (major, minor) = torch_requirements[backend]
+    if tuple(map(int, torch.__version__.split(".")[:2])) < (major, minor):
+        raise_exception(
+            f"'torch<{major}.{minor}.0' is not supported on {backend_name}. Please upgrade pytorch manually: "
+            "https://pytorch.org/get-started/locally/"
+        )
 
     # Fallback to Torch CPU device if requested
     if backend != _gs_backend.cpu and os.environ.get("GS_TORCH_FORCE_CPU_DEVICE") == "1":
@@ -138,8 +191,6 @@ def init(
     # Unlike dynamic vs static array mode, and fastcache, zero-copy can be toggle on/off between init without issue
     _use_zerocopy = bool(int(os.environ["GS_ENABLE_ZEROCOPY"])) if "GS_ENABLE_ZEROCOPY" in os.environ else None
     if _use_zerocopy:
-        if backend == _gs_backend.metal and not _use_ndarray and not _TORCH_MPS_SUPPORT_DLPACK_FIELD:
-            raise_exception("Zero-copy not supported for static array mode on Apple Metal if 'torch<=2.9.1'.")
         if (backend == _gs_backend.metal and device.type != "mps") or (
             backend in (_gs_backend.cuda, _gs_backend.amdgpu) and device.type != "cuda"
         ):
@@ -151,14 +202,24 @@ def init(
     if (
         (backend == gs.cpu and device.type == "cpu")
         or (backend in (_gs_backend.cuda, _gs_backend.amdgpu) and device.type == "cuda")
-        or (backend == _gs_backend.metal and device.type == "mps" and (_use_ndarray or _TORCH_MPS_SUPPORT_DLPACK_FIELD))
+        or (backend == _gs_backend.metal and device.type == "mps")
     ):
         if _use_zerocopy is None:
             _use_zerocopy = True
     else:
         if _use_zerocopy:
             raise_exception(f"Zero-copy not supported on {backend} backend.")
-    use_zerocopy = bool(_use_zerocopy)
+    use_zerocopy = ZeroCopyMode(_use_zerocopy)
+
+    # Deterministic algorithms make a rollout repeat bit for bit from one run to the next, and keep environments in the
+    # same state identical. On GPU, they settle the choices the simulation would otherwise measure at runtime and sum in
+    # a fixed order what the threads would add in any order, at the cost of speed and memory, most of all when the
+    # environments drift apart. If None, it is resolved from the array mode: disabled in performance mode (static
+    # arrays), enabled otherwise.
+    if use_deterministic_algorithms is None:
+        use_deterministic_algorithms = _use_ndarray
+    globals()["use_deterministic_algorithms"] = use_deterministic_algorithms
+    globals()["debug"] = debug
 
     # Define the right dtypes in accordance with selected backend and precision
     global qd_float, np_float, tc_float
@@ -192,22 +253,18 @@ def init(
         tc_bool = torch.bool
 
     # Let's use GLSL convention: https://learnwebgl.brown37.net/12_shader_language/glsl_data_types.html
-    global qd_vec2, qd_vec3, qd_vec4, qd_vec6, qd_vec7, qd_vec11, qd_mat3, qd_mat4, qd_ivec2, qd_ivec3, qd_ivec4
+    global qd_vec2, qd_vec3, qd_vec4, qd_vec6, qd_vec7, qd_vec18, qd_mat3, qd_mat4, qd_ivec2, qd_ivec3, qd_ivec4
     qd_vec2 = qd.types.vector(2, qd_float)
     qd_vec3 = qd.types.vector(3, qd_float)
     qd_vec4 = qd.types.vector(4, qd_float)
     qd_vec6 = qd.types.vector(6, qd_float)
     qd_vec7 = qd.types.vector(7, qd_float)
-    qd_vec11 = qd.types.vector(11, qd_float)
+    qd_vec18 = qd.types.vector(18, qd_float)
     qd_mat3 = qd.types.matrix(3, 3, qd_float)
     qd_mat4 = qd.types.matrix(4, 4, qd_float)
     qd_ivec2 = qd.types.vector(2, qd_int)
     qd_ivec3 = qd.types.vector(3, qd_int)
     qd_ivec4 = qd.types.vector(4, qd_int)
-
-    # Update torch default dtype and device, just in case
-    torch.set_default_device(device)
-    torch.set_default_dtype(tc_float)
 
     # Define smallest float that is considered non-zero
     global EPS
@@ -228,6 +285,13 @@ def init(
     if debug:
         if backend != _gs_backend.cpu:
             logger.warning("Debug mode is partially supported for GPU backend.")
+        globals()["_torch_settings"] = _TorchSettings(
+            cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+            is_deterministic=torch.are_deterministic_algorithms_enabled(),
+            is_deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+            is_cudnn_deterministic=torch.backends.cudnn.deterministic,
+            is_cudnn_benchmark=torch.backends.cudnn.benchmark,
+        )
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         torch.use_deterministic_algorithms(True)
         torch.backends.cudnn.deterministic = True
@@ -247,63 +311,106 @@ def init(
             cpu_max_num_threads=1,
         )
 
+    # The kernels compiled for a couple of scenes outgrow the default size bound of the offline cache of Quadrants, past
+    # which a quarter of the cached kernels are evicted every time Quadrants shuts down, to be compiled again by the
+    # next session.
+    # FIXME: quadrants#980 - The bound is a 32-bit integer, which caps it at 2 GiB, so a working set larger than that
+    # still gets evicted.
+    if "QD_OFFLINE_CACHE_MAX_SIZE_OF_FILES" not in os.environ:
+        qd_init_kwargs.update(
+            offline_cache_max_size_of_files=2**31 - 1,
+        )
+
+    # A loop sized at run time launches every block of the grid whatever its size, so the grid holds two waves of
+    # blocks, a wave being as many blocks as the compute units of the GPU run at once. Small batches and small scenes,
+    # whose loops hold far fewer items than a wave, then spend far less of each launch scheduling empty blocks, while
+    # large batches, whose loops fill the GPU anyway, run as fast as with a larger grid. A single wave would slow them
+    # down, leaving no block to start while the slowest blocks of the wave finish.
+    # FIXME: quadrants#929 - such a grid ignores the bound of its loop, and the default of Quadrants spans four waves.
+    if backend in (_gs_backend.cuda, _gs_backend.amdgpu) and "QD_SATURATING_GRID_DIM" not in os.environ:
+        device_props = torch.cuda.get_device_properties()
+        threads_per_wave = device_props.multi_processor_count * device_props.max_threads_per_multi_processor
+        block_dim = int(os.environ.get("QD_DEFAULT_GPU_BLOCK_DIM", qd.lang.impl.default_cfg().default_gpu_block_dim))
+        qd_init_kwargs.update(
+            saturating_grid_dim=2 * threads_per_wave // block_dim,
+        )
+
+    # Environment variables read by Quadrants while initializing, set for the duration of its initialization only.
+    # FIXME: quadrants#983 - Buffers from the HIP memory pool fault on their first write on RDNA4 GPUs (gfx12), so
+    # Quadrants allocates through plain hipMalloc there, at the cost of reserving its device memory budget at init.
+    qd_init_environ = {}
+    if (
+        backend == _gs_backend.amdgpu
+        and "QD_ENABLE_HIP_MEMPOOL" not in os.environ
+        and torch.cuda.get_device_properties().gcnArchName.startswith("gfx12")
+    ):
+        qd_init_environ["QD_ENABLE_HIP_MEMPOOL"] = "0"
+
+    global SEED
+    SEED = seed
     if seed is not None:
-        global SEED
-        SEED = seed
         set_random_seed(SEED)
         qd_init_kwargs.update(
             random_seed=seed,
         )
 
+    # Level of Genesis each level of the messages of Quadrants is logged at, one step below to unify logging management.
+    # Its native logger starts every message with the first letter of the level name, as in '[W 10/19/26 10:07:01 ...'.
+    qd_log_levels = {
+        "trace": _logging.DEBUG,
+        "debug": _logging.DEBUG,
+        "info": _logging.DEBUG,
+        "warn": _logging.INFO,
+        "error": _logging.WARNING,
+        "critical": _logging.ERROR,
+    }
+    qd_native_log_levels = {qd_name[0].upper(): level for qd_name, level in qd_log_levels.items()}
+
     # init quadrants
     qd_debug = debug and (os.environ.get("QD_DEBUG") != "0")
-    with redirect_stdout(_qd_outputs):
-        qd.init(
-            arch=getattr(qd, backend.name),
-            enable_fallback=False,
-            # Add a (hidden) mechanism to forcible disable Quadrants debug mode as it is still a bit experimental
-            debug=qd_debug and backend == _gs_backend.cpu,
-            # Forcibly disabling out of bound checks on GPU because memory usage is blowing up (x10)
-            check_out_of_bound=debug and backend == gs.cpu,  # backend != _gs_backend.metal,
-            # force_scalarize_matrix=True for speeding up kernel compilation
-            # FIXME: Turning off 'force_scalarize_matrix' is causing numerical instabilities ('nan') on MacOS
-            force_scalarize_matrix=True,
-            # FIXME: Turning off 'advanced_optimization' is causing issues on MacOS
-            advanced_optimization=True,
-            # This improves runtime speed by around 1%-5%, while it makes compilation up to 6x slower
-            cfg_optimization=False,
-            fast_math=not debug,
-            default_ip=qd_int,
-            default_fp=qd_float,
-            # This feature is necessary to support auto-diff with non-static for-loop:
-            # * Up to 500MiB static upper-bound mem alloc per kernel before switching to tight runtime-based bound
-            ad_stack_sparse_threshold_bytes=200_000_000,
-            ad_stack_experimental_enabled=True,
-            **qd_init_kwargs,
-        )
+    # The native logger of Quadrants writes to the stderr file descriptor directly, before its Python logger is
+    # redirected to ours below, so what it prints while initializing is collected there as well, except on Windows where
+    # it writes to the standard error handle of the process (see 'redirect_libc_stderr').
+    with tempfile.TemporaryFile(mode="w+") as qd_errors:
+        with redirect_stdout(_qd_outputs), redirect_libc_stderr(qd_errors), set_environ(qd_init_environ):
+            qd.init(
+                arch=getattr(qd, backend.name),
+                enable_fallback=False,
+                # Add a (hidden) mechanism to forcible disable Quadrants debug mode as it is still a bit experimental
+                debug=qd_debug and backend == _gs_backend.cpu,
+                check_out_of_bound=debug and backend != _gs_backend.metal,
+                # force_scalarize_matrix=True for speeding up kernel compilation
+                # FIXME: Turning off 'force_scalarize_matrix' is causing numerical instabilities ('nan') on MacOS
+                force_scalarize_matrix=True,
+                # FIXME: Turning off 'advanced_optimization' is causing issues on MacOS
+                advanced_optimization=True,
+                # This improves runtime speed by around 1%-5%, while it makes compilation up to 6x slower
+                cfg_optimization=False,
+                fast_math=not debug,
+                default_ip=qd_int,
+                default_fp=qd_float,
+                # This feature is necessary to support auto-diff with non-static for-loop:
+                # * Up to 500MiB static upper-bound mem alloc per kernel before switching to tight runtime-based bound
+                ad_stack_sparse_threshold_bytes=200_000_000,
+                ad_stack_experimental_enabled=True,
+                **qd_init_kwargs,
+            )
+        for qd_output in _qd_outputs.getvalue().splitlines():
+            logger.debug(qd_output)
+        # A line without the letter of a level is part of an error (see 'qd_native_log_levels')
+        qd_errors.seek(0)
+        for qd_error in qd_errors.read().splitlines():
+            level_letter = qd_error[1:2] if qd_error.startswith("[") else None
+            logger.log(qd_native_log_levels.get(level_letter, _logging.WARNING), qd_error)
+    _qd_outputs.truncate(0)
+    _qd_outputs.seek(0)
 
     # Disable debug checks for quadrants
     qd.lang._template_mapper.__builtins__["__debug__"] = qd_debug
 
-    logger.info(
-        f"Running on ~~<[{device_name}]>~~ with backend ~~<{backend}>~~. Device memory: ~~<{total_mem:.2f}>~~ GB."
-    )
-
-    for qd_output in _qd_outputs.getvalue().splitlines():
-        logger.debug(qd_output)
-    _qd_outputs.truncate(0)
-    _qd_outputs.seek(0)
-
-    # Redirect Quadrants logging messages to unify logging management
-    for qd_name, gs_name in (
-        ("debug", "debug"),
-        ("trace", "debug"),
-        ("info", "debug"),
-        ("warn", "info"),
-        ("error", "warning"),
-        ("critical", "error"),
-    ):
-        setattr(qd._logging, qd_name, getattr(logger, gs_name))
+    # Redirect Quadrants logging messages to unify logging management (see 'qd_log_levels')
+    for qd_name, level in qd_log_levels.items():
+        setattr(qd._logging, qd_name, partial(logger.log, level))
 
     # Dealing with default backend
     if use_ndarray:
@@ -311,29 +418,36 @@ def init(
     if backend == _gs_backend.amdgpu:
         logger.debug("[Quadrants] Beware AMD GPU backend is still experimental and may be unstable.")
 
-    if _IS_OLD_TORCH:
-        logger.warning(
-            "'torch<2.8.0' is not supported. Please upgrade pytorch manually: https://pytorch.org/get-started/locally/"
-        )
-    elif backend == _gs_backend.metal and not _TORCH_MPS_SUPPORT_DLPACK_FIELD:
-        logger.warning(
-            "'torch<2.9.1' does not supported zero-copy on Apple Metal. Consider upgrading pytorch to improve "
-            "runtime performance: https://pytorch.org/get-started/locally/"
-        )
-
+    # The greeting banner, followed by the device and the options. The raw theme leaves out the box and the emojis.
+    is_decorated = style.theme is not THEME.raw
+    if is_decorated:
+        try:
+            columns, _lines = os.get_terminal_size()
+        except OSError:
+            columns = 80
+        wave_width = (columns - _logger_handler.formatter.INFO_length - 11) // 2
+        if wave_width % 2 == 0:
+            wave_width -= 1
+        wave_width = max(0, min(38, wave_width))
+        bar_width = wave_width * 2 + 9
+        wave = ("┈┉" * wave_width)[:wave_width]
+        logger.info(f"~<╭{'─' * (bar_width)}╮>~")
+        logger.info(f"~<│{wave}>~ ~~~~<Genesis>~~~~ ~<{wave}│>~")
+        logger.info(f"~<╰{'─' * (bar_width)}╯>~")
+    logger.info(f"Running on ~<[{device_name}]>~ with backend ~<{backend}>~. Device memory: ~<{total_mem:.2f}>~ GB.")
     msg_options = ", ".join(
-        f"{name}: ~~<{val}>~~"
-        for name, val in (
-            ("🔖 version", __version__),
-            ("🎨 theme", theme),
-            ("🌱 seed", seed),
-            ("🐛 debug", bool(debug)),
-            ("📏 precision", precision),
-            ("🔥 performance", bool(performance_mode)),
-            ("💬 verbose", _logging.getLevelName(logger.level)),
+        f"{f'{emoji} ' if is_decorated else ''}{name}: ~<{val}>~"
+        for emoji, name, val in (
+            ("🔖", "version", __version__),
+            ("🎨", "theme", style.theme.name),
+            ("🌱", "seed", seed),
+            ("🐛", "debug", bool(debug)),
+            ("📏", "precision", precision),
+            ("🔥", "performance", bool(performance_mode)),
+            ("💬", "verbose", _logging.getLevelName(logger.level)),
         )
     )
-    logger.info(f"🚀 Genesis initialized. {msg_options}")
+    logger.info(f"{'🚀 ' if is_decorated else ''}Genesis initialized. {msg_options}")
 
     if _use_zerocopy is None:
         logger.warning(
@@ -359,6 +473,20 @@ def destroy():
 
     Note that gs.init() needs to be called again to re-initialize Genesis after destroy.
     """
+    # Restore the settings of torch that debug mode changed, an initialization that failed included
+    global _torch_settings
+    if _torch_settings is not None:
+        if _torch_settings.cublas_workspace_config is None:
+            os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
+        else:
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = _torch_settings.cublas_workspace_config
+        torch.use_deterministic_algorithms(
+            _torch_settings.is_deterministic, warn_only=_torch_settings.is_deterministic_warn_only
+        )
+        torch.backends.cudnn.deterministic = _torch_settings.is_cudnn_deterministic
+        torch.backends.cudnn.benchmark = _torch_settings.is_cudnn_benchmark
+        _torch_settings = None
+
     # Early return if not initialized
     global _initialized
     if not _initialized:
@@ -372,9 +500,9 @@ def destroy():
     atexit.unregister(destroy)
 
     # Display any buffered error message if logger is configured
-    global logger
+    global logger, _logger_handler
     if logger:
-        logger.info("💤 Exiting Genesis and caching compiled kernels...")
+        logger.info(f"{'💤 ' if style.theme is not THEME.raw else ''}Exiting Genesis and caching compiled kernels...")
 
     # Destroy all scenes. A weakref that no longer resolves means the scene was already garbage-collected (and its
     # resources released), so there is nothing left to destroy - skip it rather than asserting.
@@ -407,12 +535,12 @@ def destroy():
         setattr(qd._logging, qd_name, qd._logging._get_logging(qd_level))
 
     # Delete logger
-    logger.removeHandler(logger.handler)
+    logger.removeHandler(_logger_handler)
+    _logger_handler = None
     logger = None
 
     # Clear global state
-    global _theme, device, backend, EPS
-    _theme = None
+    global device, backend, EPS
     device = None
     backend = None
     EPS = None
@@ -461,7 +589,7 @@ sys.excepthook = _custom_excepthook
 
 from .ext import _trimesh_patch
 from .utils.misc import get_src_dir as _get_src_dir
-from .utils.misc import clear_caches as _clear_caches
+from .utils.cache import clear_caches as _clear_caches
 
 # Eagerly load native extensions under redirected stderr to silence dlopen-time noise (e.g. macOS
 # objc duplicate-class warnings when several libraries ship their own copy of GLFW).
@@ -495,7 +623,11 @@ from .constants import (
     INACTIVE,
     integrator,
     constraint_solver,
+    friction_cone,
+    contact_resolution,
     broadphase_traversal,
+    link_ref_frame,
+    TEXTURE_MAP_TYPE,
 )
 
 from .utils.uid import UID
@@ -503,6 +635,7 @@ from .utils import tools
 from .utils.geom import *
 from .utils.misc import assert_built, assert_unbuilt, assert_initialized, raise_exception, raise_exception_from
 
+from .options import entities, indices
 from .options import morphs
 from .options import sensors
 from .options import renderers
@@ -510,7 +643,6 @@ from .options import surfaces
 from .options import textures
 
 from .datatypes import List
-from .grad.creation_ops import *
 
 from .engine import states, materials, force_fields
 from .engine.mesh import Mesh

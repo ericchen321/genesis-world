@@ -1,50 +1,139 @@
-from dataclasses import replace
-from typing import TYPE_CHECKING
+import functools
 import math
 import os
-import time
+import textwrap
+from collections.abc import Iterator
+from enum import auto
+from typing import TYPE_CHECKING, NamedTuple
+
+import numpy as np
+import torch
 
 import igl
-import numpy as np
+
 import quadrants as qd
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
-import torch
+from quadrants.algorithms import sort as radix_sort
+from quadrants.algorithms import sort_scratch_slots
 
 import genesis as gs
 import genesis.utils.element as eu
-import genesis.utils.array_class as array_class
 import genesis.utils.geom as gu
-from genesis.utils.misc import qd_to_torch
+import genesis.utils.simt as su
 from genesis.constants import IntEnum
 from genesis.engine.bvh import (
-    AABB,
-    FEMSurfaceTetLBVH,
-    RigidLocalTriBVHForest,
-    RigidTetLBVH,
+    BVH_NODES,
+    BVHLeaves,
+    BVHQueryResults,
+    BVHState,
+    BoxQuery,
+    InstancesQuery,
+    build_bvh,
+    build_packed_instances,
+    func_aabb_intersects_aabb,
+    func_bvh_query_leaves,
+    func_bvh_traverse,
+    get_bvh_data,
+    get_meshes_trees,
+    kernel_build_instances_tree,
 )
-from genesis.engine.rigid_fem_contact import (
-    RigidFEMContactBatch,
-    RigidFEMContactMode,
-    RigidFEMContactNotReadyError,
-    RigidFEMContactOwnershipReceipt,
-    RigidFEMContactUnavailableError,
-    RigidFEMWhitelistEntry,
-    RigidFEMWhitelistReceipt,
+from genesis.engine.couplers.sap_contact_patch import ContactPatchSolveData
+from genesis.engine.couplers.sap_contact_readback import (
+    FEMFEMContactReadback,
+    RigidFEMContactReadback,
+    RigidFEMReadbackMode,
+    SAPContactReadbackState,
+    measure_sap_direct_step,
 )
+from genesis.engine.couplers.sap_contact_schur import ContactSchurSettings, SAPContactSchurSolver
+from genesis.engine.couplers.sap_enriched_pcg import weighted_rigid_modes
+from genesis.engine.couplers.sap_material_coarse import (
+    MATERIAL_COARSE,
+    SAPMaterialCoarseInfo,
+    SAPMaterialCoarseState,
+    build_material_coarse_layout,
+    func_material_coarse_residual,
+    func_prepare_material_coarse,
+    func_region_basis,
+    func_region_has_vertex,
+)
+from genesis.engine.rigid_fem_contact import RigidFEMContactUnavailableError
 from genesis.engine.solver_health import (
-    FEMSubstepSafetyExtrema,
-    ImplicitFEMSubstepHealth,
-    PositiveJFeasibleStep,
     SAPSubstepSolverHealth,
     SolverHealthNotReadyError,
     SolverHealthUnavailableError,
 )
+from genesis.engine.solvers.base_solver import CheckpointMixin, ErrnoMixin, ErrorCode
+from genesis.engine.solvers.fem_solver import (
+    ELEMENTS,
+    SURFACE_ELEMENTS,
+    VERTICES,
+    FEMInfo,
+    FEMState,
+    FEMVertexConstraints,
+    func_accumulate_vertices,
+    func_elastic_product,
+    func_element_energy_gradient_damped,
+    func_element_mapping_matrix,
+    func_is_vertex_free,
+)
+from genesis.engine.solvers.rigid.abd.forward_kinematics import kernel_update_all_verts
+from genesis.engine.solvers.rigid.collider.broadphase import func_is_link_pair_bound
+from genesis.engine.solvers.rigid.constraint.data import ConstraintState
+from genesis.engine.solvers.rigid.constraint.solver import func_equality_link_rows, func_mark_link_constrained
+from genesis.engine.solvers.rigid.data import (
+    DOFS,
+    GEOMS,
+    LINKS,
+    DofsState,
+    DynInfo,
+    DynState,
+    EntitiesInfo,
+    EqualitiesInfo,
+    FacesInfo,
+    GeomsInfo,
+    GeomsState,
+    JointsInfo,
+    LinksInfo,
+    LinksState,
+    RigidInfo,
+    VertsInfo,
+    VertsState,
+)
 from genesis.options.solvers import SAPCouplerOptions
 from genesis.repr_base import RBC
+from genesis.utils.data import (
+    ENVS,
+    Config,
+    Data,
+    DataItem,
+    DataKind,
+    Size,
+    eoa,
+    field,
+    iter_data,
+)
+from genesis.utils.misc import (
+    BatchedMixin,
+    BuildableMixin,
+    get_gpu_block_shared_memory_bytes,
+    qd_to_numpy,
+    qd_to_torch,
+    tensor_to_array,
+)
 
 if TYPE_CHECKING:
     from genesis.engine.simulator import Simulator
+
+
+class SAPErrorCode(ErrorCode):
+    """The error flags the SAP coupler writes in its errno (see 'ErrnoMixin.register_errors')."""
+
+    OVERFLOW_CANDIDATE_CONTACTS = auto()
+    OVERFLOW_CONTACTS = auto()
+    INVALID_SOLVE = auto()
+    # The box overlaps a query keeps, before its candidate test, past their share in an environment
+    OVERFLOW_QUERY_RESULTS = auto()
+
 
 MARCHING_TETS_EDGE_TABLE = (
     (-1, -1, -1, -1),
@@ -74,169 +163,1200 @@ TET_EDGES = (
     (2, 3),
 )
 
-# Cosine threshold for whether two vectors are considered to be in the same direction. Set to zero for strictly positive.
-COS_ANGLE_THRESHOLD = math.cos(math.pi * 5.0 / 8.0)
+# Slope of the cost along a Newton step below which the line search takes the full step, at the round-off level of the
+# cost: the relative bound of double precision, scaled to the precision of the simulation. A looser bound takes full
+# steps that increase the cost, and the Newton iterations cycle.
+LINESEARCH_COST_ATOL = 1e-30
+LINESEARCH_COST_RTOL = 1e-15
 
-# An estimate of the maximum number of contact pairs per AABB query.
-MAX_N_QUERY_RESULT_PER_AABB = 32
-DEVELOPMENT_POSITIVE_J_FLOOR = 0.20
-DEVELOPMENT_POSITIVE_J_SCHEDULE_LENGTH = 8
-CONTACT_PATCH_MGS_RELATIVE_NORM_SQUARED = 64.0 * np.finfo(np.float64).eps
-CONTACT_TET_SCHWARZ_DIMENSION = 12
-CONTACT_TET_SCHWARZ_PACKED_SIZE = 78
-CONTACT_TET_SCHWARZ_PAIR_DIMENSION = 18
-CONTACT_TET_SCHWARZ_PAIR_PACKED_SIZE = 171
-CONTACT_TET_SCHWARZ_LINK_DIMENSION = 6
-CONTACT_TET_SCHWARZ_LINK_PACKED_SIZE = 21
+# Smallest component of the pressure gradient of a tet along the normal of its contact, towards the inside of its body,
+# relative to the norm of that gradient and in units of the precision of the simulation, below which the component is
+# round-off. The stiffness of a contact is its area times this component, harmonically averaged over both sides, so
+# that a contact without a pressure increasing into a side has no stiffness.
+CONTACT_GRADIENT_RTOL = 4.0
+
+# Smallest pivot of the Cholesky factorization of the Hessian restricted to the rigid motions of a FEM entity, relative
+# to its diagonal entry and in units of the precision of the simulation, below which the pivot is round-off and its
+# rigid motion depends on the previous ones (see func_inverse_psd6). The rounding of an n x n factorization perturbs each
+# diagonal entry by up to n + 1 units of the precision times that entry, 7 here, which the bound multiplies by 4 for the
+# growth of the factors of the previous pivots.
+COARSE_PIVOT_RTOL = 28.0
+
+# Smallest area of a contact polygon, stiffness of a contact and largest signed distance of a contact, in SI units,
+# below which (above which for the distance) a contact transmits no force a solve resolves. These are physical floors,
+# the same in both precisions, whereas the round-off bounds above scale with the precision. In single precision, the
+# separation floor lies below the resolution of a position, so that it reads as any separation at all.
+CONTACT_AREA_MIN = 1e-10
+CONTACT_STIFFNESS_MIN = 1e-10
+CONTACT_SEPARATION_MAX = 1e-10
+
+# Stiffness of the contact of each vertex of a rigid body with the floor, in N/m, whatever the mass of the body and its
+# number of vertices. The softer of it and the near-rigid regularization of the contact (see 'sap_beta' in
+# SAPCouplerOptions) sets the compliance of the contact, this stiffness for heavy bodies.
+RIGID_FLOOR_VERT_STIFFNESS = 1.0e6
+
+# Near-rigid threshold of the equality constraints: the regularization keeps the period of a constraint above
+# EQUALITY_BETA substeps, so that the solve resolves it as rigid as it can, and the stiffness of a joint equality (see
+# compute_regularization of JointEqualityHandler and regularize of LinkEqualityHandler).
+EQUALITY_BETA = 0.1
+EQUALITY_STIFFNESS = 1.0e8
+
+# Largest residual of a SAP solve stopped at its Newton iteration cap, relative to the momentum and the impulses of each
+# of its bodies (see func_update_envs_active): a momentum left unbalanced above a tenth of them leaves velocities off by
+# as much, which inject energy into the contacts, while a solve stopped below it, as on a rare spike of the iterations,
+# keeps a meaningful output.
+CAP_RESIDUAL_MAX = 0.1
+
+# Default tolerance of a SAP solve on its gradient relative to the momentum of its environment, by precision: double
+# precision solves for accuracy, single precision for speed (see SAPCouplerOptions).
+CONVERGENCE_RTOL_DEFAULT = {np.float64: 1e-4, np.float32: 1e-3}
+
+# The items of a chunk, the unit of work whose sums every per-environment total adds up in a fixed order, so that the
+# solve is reproducible bitwise: the lanes of a GPU subgroup take one item each and sum them along a fixed tree, a CPU
+# thread takes them in a row. The vertices, dofs, elements and constraints of each environment split into chunks.
+CHUNK_SIZE = 32
+# The sums a chunk of FEM vertices or rigid dofs holds, and a chunk of constraints (see VertexDofSum, ConstraintSum).
+N_VERTEX_DOF_SUMS = 8
+N_CONSTRAINT_SUMS = 3
+# The shares of the contacts of a rigid link that the subgroups of a link sum apart on GPU, so that a link with many
+# contacts takes several subgroups, and that each dof adds up in order (see func_compute_link_wrench).
+N_LINK_WRENCH_SHARES = 2
+# The most dofs of the kinematic chain of a contact the kernels hold in registers, by scene (see SAPConfig)
+CHAIN_DOFS_SIZES = (16, 64)
 
 
-def _build_rigid_fem_face_whitelist(rigid_solver):
-    """Resolve material link filters to a closed rigid-face mask and receipt."""
-    face_enabled = np.zeros((rigid_solver.n_faces,), dtype=np.bool_)
-    entries = []
-    for entity in rigid_solver.entities:
-        links = tuple(entity.links)
-        links_by_name = {}
-        for link in links:
-            links_by_name.setdefault(link.name, []).append(link)
+class ConstraintOp(IntEnum):
+    """Enum for the operations of the SAP solve on its constraints, the contact pairs and the equality constraints."""
 
-        requested = entity.material.coup_collision_links
-        if not entity.material.enable_coup_collision:
-            selected_links = ()
-        elif requested is None:
-            selected_links = links
-        else:
-            selected = []
-            for name in requested:
-                matches = links_by_name.get(name, ())
-                if len(matches) != 1:
-                    gs.raise_exception(
-                        f"SAP `coup_collision_links` name {name!r} on rigid entity {entity.name!r} "
-                        f"resolved {len(matches)} times; expected exactly once."
-                    )
-                selected.append(matches[0])
-            selected_links = tuple(selected)
+    GRADIENT_HESSIAN = auto()
+    """Impulse and Hessian of each constraint at the current velocities."""
+    MATRIX_VECTOR_PRODUCT = auto()
+    """Product of the Hessian of each constraint with the Jacobian of the search direction."""
+    SEARCH_DIRECTION = auto()
+    """Change of the constraint velocities along the Newton step."""
+    LINE_DERIVATIVES = auto()
+    """First and second derivatives of the cost along the Newton step."""
+    ENERGY = auto()
+    """Cost of the constraints at the start of the line search."""
 
-        resolved_geoms = []
-        entity_enabled_faces = 0
-        for link in selected_links:
-            for geom in link.geoms:
-                if geom.face_start < 0 or geom.face_end > rigid_solver.n_faces:
-                    gs.raise_exception("Rigid geom face range is outside the SAP face mask.")
-                face_enabled[geom.face_start : geom.face_end] = True
-                resolved_geoms.append(geom.idx)
-                entity_enabled_faces += geom.n_faces
-        entries.append(
-            RigidFEMWhitelistEntry(
-                rigid_entity_idx=entity.idx,
-                rigid_entity_name=entity.name,
-                collision_enabled=bool(entity.material.enable_coup_collision),
-                requested_link_names=None if requested is None else tuple(requested),
-                resolved_link_indices=tuple(link.idx for link in selected_links),
-                resolved_link_names=tuple(link.name for link in selected_links),
-                resolved_geom_indices=tuple(resolved_geoms),
-                enabled_face_count=entity_enabled_faces,
-                total_face_count=entity.n_faces,
-            )
+
+class VertexDofOp(IntEnum):
+    """Enum for the operations of the SAP solve on the FEM vertices and the rigid dofs."""
+
+    GRADIENT = auto()
+    """Gradient with the impulses of the constraints, preconditioner, and the norms of convergence."""
+    PCG_INIT = auto()
+    """Residual and preconditioned residual at the start of the conjugate gradient, and their product."""
+    PCG_SEARCH_DIRECTION = auto()
+    """Search direction, and the product of the mass matrix with it."""
+    PCG_PTAP = auto()
+    """Product of the Hessian with the search direction, and of the search direction with it."""
+    PCG_UPDATE = auto()
+    """Solution, residual and preconditioned residual stepped along the search direction."""
+    LINESEARCH_INIT = auto()
+    """Velocities at the start of the line search, and the slope of the cost along the Newton step."""
+    ENERGY = auto()
+    """Free motion part of the cost at the start of the line search."""
+    LINESEARCH_D2ELLA = auto()
+    """Second derivative of the free motion part of the cost along the Newton step."""
+    LINESEARCH_VELOCITY = auto()
+    """Velocities at the current step size, and the free motion part of the slope of the cost."""
+
+
+class VertexDofSum(IntEnum):
+    """
+    The sums of the chunks of vertices and dofs (see func_compute_vertices_dofs).
+
+    Each operation writes its own, which the operations that read them consume before another operation writes them
+    again: the norms of convergence, then r^T z and the residual restricted to the rigid motions of the entity of the
+    chunk, p^T A p, then the slope, energy and second derivative of the free motion part of the cost along the Newton
+    step at its start, and its first derivative.
+    """
+
+    GRADIENT_NORM = 0
+    MOMENTUM_NORM = 1
+    IMPULSE_NORM = 2
+    RTZ = 0
+    COARSE_RHS = 1
+    PTAP = 7
+    SLOPE = 0
+    ENERGY = 1
+    ENERGY_SCALE = 4
+    D2ELLA = 2
+    DELL = 3
+
+    @staticmethod
+    def of_op(op: VertexDofOp) -> tuple[int, ...]:
+        """Return the sums an operation writes (see VertexDofOp)."""
+        coarse_rhs = tuple(range(VertexDofSum.COARSE_RHS, VertexDofSum.COARSE_RHS + 6))
+        match op:
+            case VertexDofOp.GRADIENT:
+                return (VertexDofSum.GRADIENT_NORM, VertexDofSum.MOMENTUM_NORM, VertexDofSum.IMPULSE_NORM)
+            case VertexDofOp.PCG_INIT | VertexDofOp.PCG_UPDATE:
+                return (VertexDofSum.RTZ, *coarse_rhs)
+            case VertexDofOp.PCG_SEARCH_DIRECTION:
+                return ()
+            case VertexDofOp.PCG_PTAP:
+                return (VertexDofSum.PTAP,)
+            case VertexDofOp.LINESEARCH_INIT:
+                return (VertexDofSum.SLOPE,)
+            case VertexDofOp.ENERGY:
+                return (VertexDofSum.ENERGY, VertexDofSum.ENERGY_SCALE)
+            case VertexDofOp.LINESEARCH_D2ELLA:
+                return (VertexDofSum.D2ELLA,)
+            case VertexDofOp.LINESEARCH_VELOCITY:
+                return (VertexDofSum.DELL,)
+
+
+class ConstraintSum(IntEnum):
+    """
+    The sums of the chunks of constraints (see func_compute_constraints): the first and second derivatives of their cost
+    along the Newton step, and their cost at its start.
+    """
+
+    DELL = 0
+    D2ELL = 1
+    ENERGY = 2
+
+    @staticmethod
+    def of_op(op: ConstraintOp) -> tuple[int, ...]:
+        """Return the sums an operation writes (see ConstraintOp)."""
+        match op:
+            case ConstraintOp.LINE_DERIVATIVES:
+                return (ConstraintSum.DELL, ConstraintSum.D2ELL)
+            case ConstraintOp.ENERGY:
+                return (ConstraintSum.ENERGY,)
+            case ConstraintOp.GRADIENT_HESSIAN | ConstraintOp.MATRIX_VECTOR_PRODUCT | ConstraintOp.SEARCH_DIRECTION:
+                return ()
+
+
+# The vertices and elements of the tetrahedral volume meshes of the rigid geoms
+RIGID_VOLUME_VERTS = Size("rigid_volume_verts")
+RIGID_VOLUME_ELEMS = Size("rigid_volume_elems")
+# The FEM entities, the chunks of the FEM vertices then of the rigid dofs, and of the FEM elements (see CHUNK_SIZE)
+FEM_ENTITIES = Size("fem_entities")
+VERTEX_CHUNKS = Size("vertex_chunks")
+VERTEX_DOF_CHUNKS = Size("vertex_dof_chunks")
+ELEMENT_CHUNKS = Size("element_chunks")
+# The constraint handlers, the slots of their constraints over all environments, the chunks of the sorted constraints of
+# every environment, and the scratch of the device radix sort of their keys.
+CONSTRAINT_HANDLERS = Size("constraint_handlers")
+CONSTRAINT_SLOTS = Size("constraint_slots")
+CONSTRAINT_UNITS = Size("constraint_units")
+CONSTRAINT_SORT_SLOTS = Size("constraint_sort_slots")
+# The entries of the lists of the contacts of the FEM vertices and of the rigid links, and the wrench shares of a link
+FEM_INCIDENCE = Size("fem_incidence")
+LINK_INCIDENCE = Size("link_incidence")
+LINK_WRENCH_SHARES = Size("link_wrench_shares")
+# The contact pairs of each environment over every kind of contact
+SAP_ENV_CONTACTS = Size("sap_env_contacts")
+# The entries of the mass blocks of the rigid dofs, each block holding the square of its dofs
+MASS_BLOCK_ENTRIES = Size("mass_block_entries")
+# The slots of the two kinematic chains of a contact of every CPU thread (see func_link_point_delassus)
+CHAIN_SLOTS = Size("chain_slots")
+
+# Labels of the arrays that the solvers and the contact types of a scene leave unused
+FEM = "fem"
+RIGID = "rigid"
+FEM_PRESSURE = "fem_pressure"
+RIGID_VOLUME = "rigid_volume"
+TET_TABLES = "tet_tables"
+LINK_CONSTRAINTS = "link_constraints"
+HOST_SORT = "host_sort"
+DEVICE_SORT = "device_sort"
+LAGGED_FRICTION = "lagged_friction"
+CHAIN_SCRATCH = "chain_scratch"
+
+
+class SAPFEMVertices(Data, kind=DataKind.SCRATCH, shape=(VERTICES, ENVS)):
+    """The velocities of the FEM vertices that the SAP solve iterates on, with the vectors of its solves."""
+
+    v: qd.Tensor = field((float, 3))
+    # Difference of the velocity with the reference one (see kernel_init_sap_solve)
+    v_diff: qd.Tensor = field((float, 3))
+    gradient: qd.Tensor = field((float, 3))
+    impulse: qd.Tensor = field((float, 3))
+    # Gradient of the cost at the reference velocity (see kernel_init_sap_solve)
+    gradient_ref: qd.Tensor = field((float, 3))
+    # Diagonal 3x3 block of the Hessian, whose inverse `prec` is the preconditioner
+    diag3x3: qd.Tensor = field((float, (3, 3)))
+    prec: qd.Tensor = field((float, (3, 3)))
+    # The vectors of the preconditioned conjugate gradient (PCG) solve
+    x: qd.Tensor = field((float, 3))
+    r: qd.Tensor = field((float, 3))
+    z: qd.Tensor = field((float, 3))
+    p: qd.Tensor = field((float, 3))
+    Ap: qd.Tensor = field((float, 3))
+    # Velocity the line search starts from
+    x_prev: qd.Tensor = field((float, 3))
+    # Product of the Hessian of the free motion with the Newton step
+    dp: qd.Tensor = field((float, 3))
+    # Optional uncoupled FEM velocity, retained across the start-of-step contact regularization.
+    predictor_velocity: qd.Tensor = field((float, 3), labels="fem_predictor")
+
+
+class SAPRigidDofs(Data, kind=DataKind.SCRATCH, shape=(DOFS, ENVS)):
+    """The velocities of the rigid dofs that the SAP solve iterates on, with the vectors of its solves."""
+
+    v: qd.Tensor = field(float)
+    # Difference of the velocity with the free-motion one, and its product with the mass matrix
+    v_diff: qd.Tensor = field(float)
+    mass_v_diff: qd.Tensor = field(float)
+    gradient: qd.Tensor = field(float)
+    impulse: qd.Tensor = field(float)
+    # The vectors of the preconditioned conjugate gradient (PCG) solve, `Mp` the product of the mass matrix with `p`
+    x: qd.Tensor = field(float)
+    r: qd.Tensor = field(float)
+    z: qd.Tensor = field(float)
+    p: qd.Tensor = field(float)
+    Mp: qd.Tensor = field(float)
+    Ap: qd.Tensor = field(float)
+    # Velocity the line search starts from
+    x_prev: qd.Tensor = field(float)
+    # Product of the mass matrix with the Newton step
+    dp: qd.Tensor = field(float)
+
+
+class SAPEnvs(Data, kind=DataKind.SCRATCH, shape=(ENVS,)):
+    """The convergence state of the SAP solve of each environment, with the scalars of its solves."""
+
+    is_active: qd.Tensor = field(bool)
+    is_pcg_active: qd.Tensor = field(bool)
+    is_linesearch_active: qd.Tensor = field(bool)
+    # Largest residual of the bodies at the last convergence check, each relative to its momentum and its impulses
+    relative_residual: qd.Tensor = field(float)
+    # The scalars of the preconditioned conjugate gradient (PCG) solve, those of the FEM vertices when it solves the
+    # rigid dofs apart (see is_pcg_coupled)
+    rTz: qd.Tensor = field(float)
+    rTz_fem_threshold: qd.Tensor = field(float)
+    rTz_rigid_threshold: qd.Tensor = field(float)
+    beta: qd.Tensor = field(float)
+    # Cost at the start of the line search and its scale, then at the start of that of the previous Newton iteration
+    prev_energy: qd.Tensor = field(float)
+    energy_newton_prev: qd.Tensor = field(float)
+    # Step size, and slope of the cost along the Newton step
+    step_size: qd.Tensor = field(float)
+    m: qd.Tensor = field(float)
+    # First and second derivatives of the cost along the step, the latter of its free motion alone too
+    dell_dalpha: qd.Tensor = field(float)
+    d2ellA_dalpha2: qd.Tensor = field(float)
+    d2ell_dalpha2: qd.Tensor = field(float)
+    dell_scale: qd.Tensor = field(float)
+    # Bracket of the step size and its tolerance
+    alpha_min: qd.Tensor = field(float)
+    alpha_max: qd.Tensor = field(float)
+    alpha_tol: qd.Tensor = field(float)
+    # Scaled derivative of the cost at the bounds of the bracket and at the step, and the last two bracket widths
+    f_lower: qd.Tensor = field(float)
+    f_upper: qd.Tensor = field(float)
+    f: qd.Tensor = field(float)
+    df: qd.Tensor = field(float)
+    minus_dalpha: qd.Tensor = field(float)
+    minus_dalpha_prev: qd.Tensor = field(float)
+    # Whether a constraint couples the FEM vertices with the rigid dofs, the conjugate gradient solving them together.
+    # Otherwise it solves each part apart, with the scalars of the rigid dofs below (see func_init_pcg_solve).
+    is_pcg_coupled: qd.Tensor = field(bool)
+    is_pcg_fem_active: qd.Tensor = field(bool)
+    is_pcg_rigid_active: qd.Tensor = field(bool)
+    rTz_rigid: qd.Tensor = field(float)
+    beta_rigid: qd.Tensor = field(float)
+    health_started: qd.Tensor = field(bool, labels="solver_health")
+    health_norms: qd.Tensor = field((float, 3), labels="solver_health")
+    health_pcg_started: qd.Tensor = field(bool, labels="solver_health")
+    health_pcg_rtz: qd.Tensor = field(float, labels="solver_health")
+    health_pcg_exhausted: qd.Tensor = field(bool, labels="solver_health")
+    health_linesearch_exhausted: qd.Tensor = field(bool, labels="solver_health")
+
+
+class SAPFEMCoarse(Data, kind=DataKind.SCRATCH, shape=(FEM_ENTITIES, ENVS)):
+    """The rigid motions of each FEM entity, the coarse space that solves at once what a stiff contact couples."""
+
+    # Point the rotations of the entity are about
+    x_ref: qd.Tensor = field((float, 3))
+    # Moments of order 0, 1 and 2 of the inertia of the vertices about `x_ref`
+    mass: qd.Tensor = field(float)
+    mass_first: qd.Tensor = field((float, 3))
+    mass_second: qd.Tensor = field((float, (3, 3)))
+    # Generalized inverse of the Hessian of the cost restricted to the rigid motions, which is singular when the free
+    # vertices of the entity do not span them, as when all of them but one are constrained (see func_inverse_psd6).
+    A_inv: qd.Tensor = field((float, (6, 6)))
+    # Rigid motion solving the residual restricted to the rigid motions
+    sol: qd.Tensor = field((float, 6))
+
+
+class SAPConstraintOrder(Data, kind=DataKind.SCRATCH):
+    """The sorted constraints of every environment, their chunks, and the contacts of each vertex and link."""
+
+    # Start of the constraints of each handler in their concatenation, then their total
+    handlers_n_constraints: qd.Tensor = field(int, shape=(CONSTRAINT_HANDLERS + 1,))
+    # Sort key of each constraint, and the slot of each sorted one in `order` (see kernel_order_constraints)
+    key: qd.Tensor = field(qd.u64, shape=(CONSTRAINT_SLOTS,))
+    key_scratch: qd.Tensor = field(qd.u64, shape=(CONSTRAINT_SLOTS,))
+    order: qd.Tensor = field(int, shape=(CONSTRAINT_SLOTS,))
+    order_scratch: qd.Tensor = field(int, shape=(CONSTRAINT_SLOTS,))
+    # Scratch of the device radix sort, then of the host one
+    sort_scratch: qd.Tensor = field(qd.u32, shape=(CONSTRAINT_SORT_SLOTS,), labels=DEVICE_SORT)
+    sort_histogram: qd.Tensor = field(int, shape=(256, ENVS), labels=HOST_SORT)
+    envs_cursor: qd.Tensor = field(int, shape=(ENVS,), labels=HOST_SORT)
+    n_sorted: qd.Tensor = field(int, shape=())
+    # Start of the sorted constraints of each environment
+    envs_constraint_start: qd.Tensor = field(int, shape=(ENVS + 1,))
+    # Environment and start of each chunk of CHUNK_SIZE sorted constraints, and those of each environment
+    units_env: qd.Tensor = field(int, shape=(CONSTRAINT_UNITS,))
+    units_start: qd.Tensor = field(int, shape=(CONSTRAINT_UNITS,))
+    n_units: qd.Tensor = field(int, shape=())
+    envs_unit_start: qd.Tensor = field(int, shape=(ENVS + 1,))
+    # Start of the list of the contacts of each FEM vertex, then of each rigid link
+    fem_incidence_start: qd.Tensor = field(int, shape=(VERTICES + 1, ENVS), labels=FEM)
+    fem_incidence: qd.Tensor = field(int, shape=(FEM_INCIDENCE,), labels=FEM)
+    link_incidence_start: qd.Tensor = field(int, shape=(LINKS + 1, ENVS), labels=LINK_CONSTRAINTS)
+    link_incidence: qd.Tensor = field(int, shape=(LINK_INCIDENCE,), labels=LINK_CONSTRAINTS)
+    # Wrench of each share of the contacts of each link (see func_compute_link_wrench)
+    links_wrench_force: qd.Tensor = field((float, 3), shape=(LINK_WRENCH_SHARES, ENVS), labels=LINK_CONSTRAINTS)
+    links_wrench_torque: qd.Tensor = field((float, 3), shape=(LINK_WRENCH_SHARES, ENVS), labels=LINK_CONSTRAINTS)
+    # Patch key of each sorted constraint, and the rank of each one sorted by it in the sorted constraints (see
+    # kernel_sum_contact_patches)
+    patch_key: qd.Tensor = field(qd.u64, shape=(CONSTRAINT_SLOTS,))
+    patch_order: qd.Tensor = field(int, shape=(CONSTRAINT_SLOTS,))
+    # Hessian of the cost of the contacts of each share of each link with respect to its spatial velocity, about the
+    # root of its kinematic tree (see func_compute_link_wrench)
+    links_wrench_hessian: qd.Tensor = field((float, (6, 6)), shape=(LINK_WRENCH_SHARES, ENVS), labels=LINK_CONSTRAINTS)
+
+
+class SAPSolveLoops(Data, kind=DataKind.SCRATCH, shape=()):
+    """The iterations left to each loop of the SAP solve, which runs on the device (see kernel_sap_solve)."""
+
+    # Iterations left past the current one, which the counter takes back once an environment iterates on. The first
+    # thread of the first loop of each pass takes them from the counter (see kernel_sap_solve).
+    n_newton_next: qd.Tensor = field(int)
+    n_pcg_next: qd.Tensor = field(int)
+    n_linesearch_next: qd.Tensor = field(int)
+    # Ndarrays on every backend, since graph.do_while takes the same ndarray on every call
+    newton_counter: qd.Tensor = field(qd.i32, ndarray=True)
+    pcg_counter: qd.Tensor = field(qd.i32, ndarray=True)
+    linesearch_counter: qd.Tensor = field(qd.i32, ndarray=True)
+
+
+class SAPState(Data, kind=DataKind.SCRATCH):
+    """The data of the SAP coupler that a substep writes: the iterates of its solve and the posed pressure fields."""
+
+    fem_vertices: SAPFEMVertices = field(labels=FEM)
+    rigid_dofs: SAPRigidDofs = field(labels=RIGID)
+    envs: SAPEnvs
+    fem_coarse: SAPFEMCoarse = field(labels=FEM)
+    constraint_order: SAPConstraintOrder
+    loops: SAPSolveLoops
+    # Sums of each chunk of the vertices then of the dofs, of the elements, and of the constraints, added up in order
+    vertices_dofs_partials: qd.Tensor = field(float, shape=(VERTEX_DOF_CHUNKS, N_VERTEX_DOF_SUMS, ENVS))
+    elements_partials: qd.Tensor = field(float, shape=(ELEMENT_CHUNKS, ENVS), labels=FEM)
+    constraints_partials: qd.Tensor = field(float, shape=(CONSTRAINT_UNITS, N_CONSTRAINT_SUMS))
+    # Force of each element at each corner, by vertex (see func_compute_fem_corner_force)
+    fem_corner_forces: qd.Tensor = field((float, 3), shape=(4 * ELEMENTS, ENVS), labels=FEM)
+    fem_pressure_gradient: qd.Tensor = field(
+        (float, 3), shape=(ELEMENTS, ENVS), kind=DataKind.DERIVED, labels=FEM_PRESSURE
+    )
+    rigid_volume_verts: qd.Tensor = field(
+        (float, 3), shape=(RIGID_VOLUME_VERTS, ENVS), kind=DataKind.DERIVED, labels=RIGID_VOLUME
+    )
+    rigid_pressure_gradient: qd.Tensor = field(
+        (float, 3), shape=(RIGID_VOLUME_ELEMS, ENVS), kind=DataKind.DERIVED, labels=RIGID_VOLUME
+    )
+    # Inverse of the Hessian of the cost of each mass block of the rigid dofs, and that Hessian, factored in place into
+    # its LDL^T factor, column by column (see dofs_mass_inv_start in SAPInfo and func_invert_rigid_hessian)
+    rigid_mass_inv: qd.Tensor = field(float, shape=(MASS_BLOCK_ENTRIES, ENVS), labels=RIGID)
+    rigid_hessian: qd.Tensor = field(float, shape=(MASS_BLOCK_ENTRIES, ENVS), labels=RIGID)
+    # The dofs of the two kinematic chains of the contact each CPU thread takes, and their rows of L^-T J^T (see
+    # func_link_point_delassus)
+    chains_dof: qd.Tensor = field(int, shape=(CHAIN_SLOTS,), labels=CHAIN_SCRATCH)
+    chains_w: qd.Tensor = field(float, shape=(3 * CHAIN_SLOTS,), labels=CHAIN_SCRATCH)
+    material_coarse: SAPMaterialCoarseState = field(labels=MATERIAL_COARSE)
+
+
+class SAPLaggedFriction(Data, kind=DataKind.STATE):
+    """The contact pairs of the last SAP solve of each environment, whose normal impulses scale the next friction."""
+
+    n_contacts: qd.Tensor = field(int, shape=(ENVS,))
+    # Sorted keys of the contact pairs, and the normal impulse of each
+    key: qd.Tensor = field(qd.u64, shape=(SAP_ENV_CONTACTS, ENVS))
+    normal_impulse: qd.Tensor = field(float, shape=(SAP_ENV_CONTACTS, ENVS))
+
+
+class SAPInfo(Data, kind=DataKind.CONSTANT):
+    """The model of the SAP coupler: hydroelastic pressure fields, rigid volume meshes, solve layout and constants."""
+
+    fem_pressure: qd.Tensor = field(float, shape=(VERTICES,), labels=FEM_PRESSURE)
+    rigid_volume_verts_rest: qd.Tensor = field((float, 3), shape=(RIGID_VOLUME_VERTS,), labels=RIGID_VOLUME)
+    rigid_volume_verts_geom_idx: qd.Tensor = field(int, shape=(RIGID_VOLUME_VERTS,), labels=RIGID_VOLUME)
+    rigid_pressure_field: qd.Tensor = field(float, shape=(RIGID_VOLUME_VERTS,), labels=RIGID_VOLUME)
+    rigid_volume_elems: qd.Tensor = field((int, 4), shape=(RIGID_VOLUME_ELEMS,), labels=RIGID_VOLUME)
+    rigid_volume_elems_geom_idx: qd.Tensor = field(int, shape=(RIGID_VOLUME_ELEMS,), labels=RIGID_VOLUME)
+    rigid_pressure_gradient_rest: qd.Tensor = field((float, 3), shape=(RIGID_VOLUME_ELEMS,), labels=RIGID_VOLUME)
+    # The edges of a tet cut by a plane, by the code of the vertices above it, and the vertices of the edges of a tet
+    marching_tets_edge_table: qd.Tensor = field((int, 4), shape=(len(MARCHING_TETS_EDGE_TABLE),), labels=TET_TABLES)
+    tet_edges: qd.Tensor = field((int, 2), shape=(len(TET_EDGES),), labels=TET_TABLES)
+    # Range of each chunk of the FEM vertices, and the first chunk of each entity
+    chunks_vertex_start: qd.Tensor = field(int, shape=(VERTEX_CHUNKS,), labels=FEM)
+    chunks_vertex_end: qd.Tensor = field(int, shape=(VERTEX_CHUNKS,), labels=FEM)
+    entities_chunk_start: qd.Tensor = field(int, shape=(FEM_ENTITIES + 1,), labels=FEM)
+    # Entity of each FEM vertex, and rank of each element corner in the corners of the vertices
+    fem_vertices_entity_idx: qd.Tensor = field(int, shape=(VERTICES,), labels=FEM)
+    fem_corners_rank: qd.Tensor = field(int, shape=(4 * ELEMENTS,), labels=FEM)
+    # End of the subtree of each link in depth-first order, and the link and tree root of each dof
+    links_subtree_end: qd.Tensor = field(int, shape=(LINKS,), labels=LINK_CONSTRAINTS)
+    dofs_link_idx: qd.Tensor = field(int, shape=(DOFS,), labels=LINK_CONSTRAINTS)
+    dofs_root_link_idx: qd.Tensor = field(int, shape=(DOFS,), labels=LINK_CONSTRAINTS)
+    # First constraint slot of each handler
+    handlers_slot_start: qd.Tensor = field(int, shape=(CONSTRAINT_HANDLERS + 1,))
+    n_vertex_chunks: qd.Tensor = field(int, shape=())
+    n_element_chunks: qd.Tensor = field(int, shape=())
+    n_env_fem_entries: qd.Tensor = field(int, shape=())
+    n_env_link_entries: qd.Tensor = field(int, shape=())
+    # Bits where the handler then the environment start in a constraint key (see kernel_order_constraints)
+    constraints_key_shift: qd.Tensor = field(int, shape=())
+    constraints_env_shift: qd.Tensor = field(int, shape=())
+    # The kinematic trees of the rigid solver, the bits of a body, and the bits where the handler then the environment
+    # start in a patch key (see kernel_sum_contact_patches)
+    n_rigid_trees: qd.Tensor = field(int, shape=())
+    patches_body_bits: qd.Tensor = field(int, shape=())
+    patches_handler_shift: qd.Tensor = field(int, shape=())
+    patches_env_shift: qd.Tensor = field(int, shape=())
+    # The most dofs a link and its ancestors hold, the slots of a kinematic chain of the scratch (see CHAIN_SLOTS)
+    n_chain_dofs: qd.Tensor = field(int, shape=())
+    # The rigid ground plane, -1 without one (see 'SAPCoupler.build')
+    ground_geom_idx: qd.Tensor = field(int, shape=())
+    substep_dt: qd.Tensor = field(float, shape=())
+    dt2: qd.Tensor = field(float, shape=())
+    n_newton_iterations: qd.Tensor = field(int, shape=())
+    n_pcg_iterations: qd.Tensor = field(int, shape=())
+    n_linesearch_iterations: qd.Tensor = field(int, shape=())
+    convergence_atol: qd.Tensor = field(float, shape=())
+    convergence_rtol: qd.Tensor = field(float, shape=())
+    taud: qd.Tensor = field(float, shape=())
+    sigma: qd.Tensor = field(float, shape=())
+    # The near-rigid factor of the contact regularization, beta^2 / (4 pi^2)
+    beta_factor: qd.Tensor = field(float, shape=())
+    pcg_threshold: qd.Tensor = field(float, shape=())
+    linesearch_ftol: qd.Tensor = field(float, shape=())
+    linesearch_max_step_size: qd.Tensor = field(float, shape=())
+    linesearch_cost_atol: qd.Tensor = field(float, shape=())
+    linesearch_cost_rtol: qd.Tensor = field(float, shape=())
+    hydroelastic_stiffness: qd.Tensor = field(float, shape=())
+    rigid_floor_vert_stiffness: qd.Tensor = field(float, shape=())
+    # See CONTACT_GRADIENT_RTOL, COARSE_PIVOT_RTOL, CONTACT_AREA_MIN and CAP_RESIDUAL_MAX
+    contact_gradient_rtol: qd.Tensor = field(float, shape=())
+    coarse_pivot_rtol: qd.Tensor = field(float, shape=())
+    contact_area_min: qd.Tensor = field(float, shape=())
+    contact_stiffness_min: qd.Tensor = field(float, shape=())
+    contact_separation_max: qd.Tensor = field(float, shape=())
+    cap_residual_max: qd.Tensor = field(float, shape=())
+    stiction_tolerance: qd.Tensor = field(float, shape=())
+    # Relative precision of the simulation, below which a ratio of lengths or a norm is round-off
+    precision: qd.Tensor = field(float, shape=())
+    # Offset of the column of each rigid dof in the matrices of its mass block, its entry at the row of dof i lying at the
+    # offset plus i, the blocks following each other (see rigid_mass_inv in SAPState)
+    dofs_mass_inv_start: qd.Tensor = field(int, shape=(DOFS,), labels=RIGID)
+    material_regions: SAPMaterialCoarseInfo = field(labels=MATERIAL_COARSE)
+
+
+# The contact pairs and the candidate pairs of a contact handler over every environment, the joint equalities of an
+# environment and of every environment, and the equalities coupling two links of every environment.
+CONTACT_PAIRS = Size("contact_pairs")
+CONTACT_CANDIDATES = Size("contact_candidates")
+ENV_JOINT_EQUALITIES = Size("env_joint_equalities")
+JOINT_EQUALITIES = Size("joint_equalities")
+LINK_EQUALITIES = Size("link_equalities")
+# The tets of the geoms of the rigid-rigid contacts
+RIGID_RIGID_TETS = Size("rigid_rigid_tets")
+
+
+class SAPContactInfo(Data, kind=DataKind.SCRATCH):
+    """The regularized model of each contact pair, and the iterates of the solve at it."""
+
+    # Stiffness and signed distance at the start of the substep
+    k: qd.Tensor = field(float)
+    phi0: qd.Tensor = field(float)
+    # Regularization of the normal and of the tangential impulses, and their inverses
+    Rn: qd.Tensor = field(float)
+    Rt: qd.Tensor = field(float)
+    Rn_inv: qd.Tensor = field(float)
+    Rt_inv: qd.Tensor = field(float)
+    # Stabilization velocity of the normal
+    vn_hat: qd.Tensor = field(float)
+    # Friction coefficient, its regularized value, and 1 / (1 + mu * mu_hat)
+    mu: qd.Tensor = field(float)
+    mu_hat: qd.Tensor = field(float)
+    mu_factor: qd.Tensor = field(float)
+    # Friction coefficient times the lagged normal impulse, and the stiction velocity of the lagged friction (see
+    # compute_contact_cost_gamma_G)
+    mu_n0: qd.Tensor = field(float)
+    vs: qd.Tensor = field(float)
+    # Impulse, its Hessian, the product of the Hessian with the Jacobian of the search direction, and the change of the
+    # contact velocity along the Newton step.
+    gamma: qd.Tensor = field((float, 3))
+    G: qd.Tensor = field((float, (3, 3)))
+    GJp: qd.Tensor = field((float, 3))
+    dvc: qd.Tensor = field((float, 3))
+    # Total stiffness of the patch of the pair (see kernel_sum_contact_patches)
+    k_patch: qd.Tensor = field(float)
+
+
+class SAPContactPairs(Data, kind=DataKind.SCRATCH, shape=(CONTACT_PAIRS,)):
+    """The contact pairs of a contact handler over every environment, each handler appending its own fields."""
+
+    # Pairs in use, in total and by environment, the latter past its share of the capacity on overflow (see
+    # func_add_slot)
+    n_pairs: qd.Tensor = field(int, shape=())
+    envs_n_pairs: qd.Tensor = field(int, shape=(ENVS,))
+    # Environment of each pair, and its key, unique among the pairs of the environment (see kernel_order_constraints)
+    batch_idx: qd.Tensor = field(int)
+    key: qd.Tensor = field(qd.u64)
+    contact_pos: qd.Tensor = field((float, 3))
+    contact_info: SAPContactInfo
+
+
+class SAPContactCandidates(Data, kind=DataKind.SCRATCH, shape=(CONTACT_CANDIDATES,)):
+    """The candidate pairs of a contact handler over every environment, each handler appending its own fields."""
+
+    # Candidates in use, in total and by environment (see func_add_slot)
+    n_candidates: qd.Tensor = field(int, shape=())
+    envs_n_candidates: qd.Tensor = field(int, shape=(ENVS,))
+    batch_idx: qd.Tensor = field(int)
+
+
+class SAPFramedContactPairs(SAPContactPairs):
+    """The contact pairs whose contact plane has its own normal, with the tangents completing its frame."""
+
+    normal: qd.Tensor = field((float, 3))
+    tangent0: qd.Tensor = field((float, 3))
+    tangent1: qd.Tensor = field((float, 3))
+
+
+class SAPTetTetCandidates(SAPContactCandidates):
+    """The pairs of tets crossing their equal-pressure plane."""
+
+    # Tets, and the code of the vertices of the first one above the plane
+    geom_idx0: qd.Tensor = field(int)
+    geom_idx1: qd.Tensor = field(int)
+    intersection_code0: qd.Tensor = field(int)
+    # Normal of the equal-pressure plane and a point of it, and the signed distances of the vertices of the first tet
+    normal: qd.Tensor = field((float, 3))
+    x: qd.Tensor = field((float, 3))
+    distance0: qd.Tensor = field((float, 4))
+
+
+class FEMSelfPairs(SAPFramedContactPairs):
+    """The contact pairs of two FEM tets."""
+
+    # Tets, and the barycentric coordinates of the contact point in each
+    geom_idx0: qd.Tensor = field(int)
+    geom_idx1: qd.Tensor = field(int)
+    barycentric0: qd.Tensor = field((float, 4))
+    barycentric1: qd.Tensor = field((float, 4))
+
+
+class FEMSelfCandidates(SAPTetTetCandidates):
+    """The pairs of FEM tets crossing their equal-pressure plane."""
+
+
+class FEMFloorPairs(SAPContactPairs):
+    """The contact pairs of the FEM surface vertices below the floor."""
+
+    # Vertex
+    geom_idx: qd.Tensor = field(int)
+
+
+class FEMFloorEntities(Data, kind=DataKind.CONSTANT):
+    """The stiffness of the contact of each FEM entity with the floor, per unit area under its surface vertices."""
+
+    stiffness: qd.Tensor = field(float, shape=(FEM_ENTITIES,))
+
+
+class RigidFloorPairs(SAPContactPairs):
+    """The contact pairs of the rigid vertices below the floor."""
+
+    # Link of the vertex
+    link_idx: qd.Tensor = field(int)
+
+
+class RigidFEMPairs(SAPFramedContactPairs):
+    """The contact pairs of a rigid triangle and a FEM tet."""
+
+    # Tet, the barycentric coordinates of the contact point in it, and the link of the triangle
+    geom_idx0: qd.Tensor = field(int)
+    barycentric0: qd.Tensor = field((float, 4))
+    link_idx: qd.Tensor = field(int)
+
+
+class RigidFEMSnapBindings(Data, kind=DataKind.STATE, shape=(CONTACT_PAIRS,)):
+    """Persistent attachments, stored in public row order across environments."""
+
+    n_rows: qd.Tensor = field(int, shape=())
+    batch_idx: qd.Tensor = field(int)
+    fem_entity_idx: qd.Tensor = field(int)
+    vertex_idx: qd.Tensor = field(int)
+    link_idx: qd.Tensor = field(int)
+    local_anchor: qd.Tensor = field((float, 3))
+    stiffness: qd.Tensor = field(float)
+    damping_time: qd.Tensor = field(float)
+    capture_pos: qd.Tensor = field((float, 3))
+
+
+class RigidFEMSnapCost(Data, kind=DataKind.SCRATCH):
+    """The values the generic SAP solve reads and writes for a bilateral constraint."""
+
+    gamma: qd.Tensor = field((float, 3))
+    G: qd.Tensor = field((float, (3, 3)))
+    GJp: qd.Tensor = field((float, 3))
+    dvc: qd.Tensor = field((float, 3))
+
+
+class RigidFEMSnapPairs(Data, kind=DataKind.SCRATCH, shape=(CONTACT_PAIRS,)):
+    n_pairs: qd.Tensor = field(int, shape=())
+    envs_n_pairs: qd.Tensor = field(int, shape=(ENVS,))
+    batch_idx: qd.Tensor = field(int)
+    key: qd.Tensor = field(qd.u64)
+    link_idx: qd.Tensor = field(int)
+    contact_pos: qd.Tensor = field((float, 3))
+    link_origin: qd.Tensor = field((float, 3))
+    vertex_pos: qd.Tensor = field((float, 3))
+    target_velocity: qd.Tensor = field((float, 3))
+    weight: qd.Tensor = field(float)
+    contact_info: RigidFEMSnapCost
+
+
+class RigidFEMSnapData(Data):
+    bindings: RigidFEMSnapBindings
+    pairs: RigidFEMSnapPairs
+
+
+class RigidFEMTetClipPlanes(Data, kind=DataKind.SCRATCH, shape=(SURFACE_ELEMENTS, ENVS)):
+    """Clip planes and vertices of FEM surface tets crossing a rigid triangle this substep."""
+
+    active: qd.Tensor = field(int)
+    vertices: qd.Tensor = field((float, (3, 4)))
+    face_normals: qd.Tensor = field((float, (3, 4)))
+
+
+class RigidFEMCandidates(SAPContactCandidates):
+    """The pairs of a FEM tet and a rigid triangle crossing it."""
+
+    # Index among the FEM surface tets, then the rigid triangle and its vertices
+    surface_tet_idx: qd.Tensor = field(int)
+    geom_idx1: qd.Tensor = field(int)
+    vert_idx1: qd.Tensor = field((int, 3))
+    # Normal of the contact plane and a point of it
+    normal: qd.Tensor = field((float, 3))
+    x: qd.Tensor = field((float, 3))
+
+
+class RigidRigidPairs(SAPFramedContactPairs):
+    """The contact pairs of two rigid tets."""
+
+    # Links of the two tets
+    link_idx0: qd.Tensor = field(int)
+    link_idx1: qd.Tensor = field(int)
+
+
+class RigidRigidCandidates(SAPTetTetCandidates):
+    """The pairs of rigid tets crossing their equal-pressure plane."""
+
+
+class FEMSurfaceTets(Data, kind=DataKind.CONSTANT):
+    """The entity of each surface tet of the FEM entities, and its box in the rest configuration."""
+
+    entity_idx: qd.Tensor = field(int, shape=(SURFACE_ELEMENTS,))
+    # Bounds of the box of each surface tet over the rest positions of its vertices (see FEMSurfaceTetsQuery)
+    rest_aabb_min: qd.Tensor = field((float, 3), shape=(SURFACE_ELEMENTS,))
+    rest_aabb_max: qd.Tensor = field((float, 3), shape=(SURFACE_ELEMENTS,))
+    # Whether the pairs of tets of one entity are kept, all of them with 'has_neutral_collision' and otherwise those
+    # whose boxes are apart in the rest configuration (see FEMSurfaceTetsQuery)
+    has_self_collision: qd.Tensor = field(bool, shape=())
+    has_neutral_collision: qd.Tensor = field(bool, shape=())
+
+
+class FEMSurfaceTetNodes(Data, kind=DataKind.SCRATCH, shape=(BVH_NODES, ENVS)):
+    """The bounds of the surface tets under each node of the tree of the FEM surface tets of each environment."""
+
+    # The entity of the surface tets of each node, -1 for several
+    entity_idx: qd.Tensor = field(int)
+    # The largest lower bound and the smallest upper bound of the rest boxes of its surface tets, so that every one of
+    # them meets a box exactly when the box meets these two bounds as a box (see func_aabb_intersects_aabb)
+    rest_aabb_min_max: qd.Tensor = field((float, 3))
+    rest_aabb_max_min: qd.Tensor = field((float, 3))
+    # The smallest index of its surface tets
+    surface_tet_idx_min: qd.Tensor = field(int)
+
+
+class RigidRigidGeoms(Data, kind=DataKind.CONSTANT):
+    """The geoms of the tets of the rigid-rigid contacts, and the pairs of geoms that may collide."""
+
+    tets_geom_idx: qd.Tensor = field(int, shape=(RIGID_RIGID_TETS,))
+    # From the collision pairs of the rigid collider at build (see ColliderInfo)
+    geoms_is_pair: qd.Tensor = field(bool, shape=(GEOMS, GEOMS))
+
+
+class SAPConstraintInfo(Data, kind=DataKind.SCRATCH):
+    """The regularized model of each joint equality constraint, and the iterates of the solve at it."""
+
+    # Regularization and its inverse, and the stabilization velocity
+    R: qd.Tensor = field(float)
+    R_inv: qd.Tensor = field(float)
+    v_hat: qd.Tensor = field(float)
+    # Impulse, its Hessian, the product of the Hessian with the Jacobian of the search direction, and the change of the
+    # constraint velocity along the Newton step.
+    gamma: qd.Tensor = field(float)
+    G: qd.Tensor = field(float)
+    GJp: qd.Tensor = field(float)
+    dvc: qd.Tensor = field(float)
+
+
+JOINT_LIMIT_ROWS = Size("joint_limit_rows")
+
+
+class SAPJointLimitRows(Data, kind=DataKind.SCRATCH, shape=(JOINT_LIMIT_ROWS,)):
+    batch_idx: qd.Tensor = field(int)
+    dof_idx: qd.Tensor = field(int)
+    tree_dof_start: qd.Tensor = field(int)
+    is_upper: qd.Tensor = field(bool)
+    constraint_info: SAPConstraintInfo
+
+
+class SAPJointLimits(Data, kind=DataKind.SCRATCH):
+    n_rows: qd.Tensor = field(int, shape=())
+    envs_n_rows: qd.Tensor = field(int, shape=(ENVS,))
+    dof_rows: qd.Tensor = field((int, 2), shape=(DOFS, ENVS))
+    rows: SAPJointLimitRows
+    # A row of L^-T e_d, enough to evaluate e_d^T M^-1 e_d.
+    inverse_factor_rows: qd.Tensor = field(float, shape=(JOINT_LIMIT_ROWS, DOFS))
+    stiffness: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
+    beta: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
+
+
+class SAPJointEqualityConstraints(Data, kind=DataKind.CONSTANT, shape=(JOINT_EQUALITIES,)):
+    """The joint equality constraints of every environment, the same in all of them."""
+
+    # Environment of each constraint, its equality, and the dofs and the joint positions it binds, the second ones being
+    # -1 for an equality without second joint.
+    batch_idx: qd.Tensor = field(int)
+    i_eq: qd.Tensor = field(int)
+    i_dof1: qd.Tensor = field(int)
+    i_dof2: qd.Tensor = field(int)
+    i_qpos1: qd.Tensor = field(int)
+    i_qpos2: qd.Tensor = field(int)
+    # Jacobian entry of the second dof, the first one being 1, at the current joint positions
+    jac_dof2: qd.Tensor = field(float, kind=DataKind.SCRATCH)
+    constraint_info: SAPConstraintInfo
+
+
+class SAPJointEqualities(Data, kind=DataKind.CONSTANT):
+    """The joint equality constraints of the rigid solver, which the SAP coupler solves with the contacts."""
+
+    # See EQUALITY_STIFFNESS and EQUALITY_BETA
+    stiffness: qd.Tensor = field(float, shape=())
+    beta: qd.Tensor = field(float, shape=())
+    # Joint equalities of the rigid solver that each environment holds
+    joint_equalities_idx: qd.Tensor = field(int, shape=(ENV_JOINT_EQUALITIES,))
+    constraints: SAPJointEqualityConstraints
+    # Mass matrix solved against the transposed Jacobian of every constraint
+    M_inv_Jt: qd.Tensor = field(float, shape=(JOINT_EQUALITIES, DOFS), kind=DataKind.SCRATCH)
+
+
+class SAPLinkEqualityConstraints(Data, kind=DataKind.SCRATCH, shape=(LINK_EQUALITIES,)):
+    """The equality constraints coupling two links of every environment, with their rows (see func_equality_link_rows).
+
+    The rows past those of a constraint are zero.
+    """
+
+    # Environment of each constraint, its equality, and the links it couples, the second one being -1 for the world
+    batch_idx: qd.Tensor = field(int)
+    equality_idx: qd.Tensor = field(int)
+    link_idx0: qd.Tensor = field(int)
+    link_idx1: qd.Tensor = field(int)
+    # Point of each link the rows constrain, and the directions of the rows in the linear and angular velocities
+    point0: qd.Tensor = field((float, 3))
+    point1: qd.Tensor = field((float, 3))
+    lin_dirs: qd.Tensor = field((float, (6, 3)))
+    ang_dirs: qd.Tensor = field((float, (6, 3)))
+    # Stabilization velocity of the rows, the Hessian of the cost of the rows, the inverse of their regularization, and
+    # that Hessian mapped to the velocity of the point and the angular velocity of the links, D^T G D for the directions
+    # D of the rows (see side_hessian)
+    v_hat: qd.Tensor = field((float, 6))
+    G: qd.Tensor = field((float, (6, 6)))
+    K: qd.Tensor = field((float, (6, 6)))
+    # Impulse of the rows, the product of the Hessian with the Jacobian of the search direction, the change of the
+    # velocity of the rows along the Newton step, and the product of the Hessian with it
+    gamma: qd.Tensor = field((float, 6))
+    GJp: qd.Tensor = field((float, 6))
+    dvc: qd.Tensor = field((float, 6))
+    G_dvc: qd.Tensor = field((float, 6))
+
+
+class SAPLinkEqualities(Data, kind=DataKind.SCRATCH):
+    """The equality constraints coupling two links that the environments hold, solved with the contacts."""
+
+    # See EQUALITY_BETA
+    beta: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
+    # Constraints in use, in total and by environment
+    n_constraints: qd.Tensor = field(int, shape=())
+    envs_n_constraints: qd.Tensor = field(int, shape=(ENVS,))
+    constraints: SAPLinkEqualityConstraints
+
+
+class SAPData(Data):
+    """Every array of the SAP coupler, allocated once its scene is built (see 'SAPCoupler.build')."""
+
+    sap_info: SAPInfo
+    sap_state: SAPState
+    lagged_friction: SAPLaggedFriction = field(labels=LAGGED_FRICTION)
+    errno: qd.Tensor = field(int, shape=(ENVS,), kind=DataKind.STATE)
+
+
+class RigidVolume(NamedTuple):
+    """The tetrahedral volume of a rigid geom, in the frame of the geom."""
+
+    geom_idx: int
+    verts: np.ndarray
+    elems: np.ndarray
+
+
+# FIXME: quadrants#1039 - the fastcache key misses what the qd.func methods of a handler and of its query read through
+# self, so these read the counts and options of the scene from arrays at runtime, keeping class constants alone static.
+# FIXME: quadrants#1040 - a tuple argument hides the ndarrays of its items, so every kernel takes one named parameter
+# per handler and rebuilds this tuple statically, back to a single handlers argument once the issue is fixed.
+class SAPHandlers(NamedTuple):
+    """The handlers of the constraints of the SAP coupler in the order the kernels run them, None for an absent one."""
+
+    fem_floor: "FEMFloorContactHandler | None"
+    fem_self: "FEMSelfContactHandler | None"
+    rigid_floor: "RigidFloorContactHandler | None"
+    rigid_rigid: "RigidRigidContactHandler | None"
+    rigid_fem: "RigidFEMContactHandler | None"
+    rigid_fem_snap: "RigidFEMSnapHandler | None"
+    link_equality: "LinkEqualityHandler | None"
+    joint_equality: "JointEqualityHandler | None"
+    joint_limit: "JointLimitHandler | None"
+
+    @property
+    def contacts(self) -> tuple["BaseContactHandler", ...]:
+        """The contact handlers that are present, in order."""
+        return tuple(handler for handler in self if isinstance(handler, BaseContactHandler) and not handler.is_bilateral)
+
+    @property
+    def joints(self) -> tuple["JointEqualityHandler | JointLimitHandler", ...]:
+        """The constraints that act directly on rigid dofs."""
+        return tuple(handler for handler in (self.joint_equality, self.joint_limit) if handler is not None)
+
+    @property
+    def constraints(
+        self,
+    ) -> tuple["BaseContactHandler | LinkEqualityHandler | JointEqualityHandler | JointLimitHandler", ...]:
+        """The handlers that are present, in order, the contact handlers first."""
+        return tuple([handler for handler in self if handler is not None])
+
+
+class ContactIncidence(NamedTuple):
+    """The lists of the contacts of the FEM vertices or of the rigid links (see kernel_order_constraints)."""
+
+    starts: qd.Tensor
+    entries: qd.Tensor
+    # Capacity of the lists of an environment
+    n_env_entries: qd.Tensor
+    # Most entries of a contact, its corners at the FEM vertices or its sides on the rigid links
+    n_entries_max: int
+    is_fem: bool
+
+
+class ChainStorage(IntEnum):
+    """
+    Enum for where the kinematic chains of a contact live while its Delassus operator is computed.
+    """
+
+    REGISTERS = 0  # Registers of the thread of the contact
+    SHARED = 1  # Shared memory of a group of lanes per contact
+    SCRATCH = 2  # Scratch of the CPU thread of the contact
+
+
+class SAPConfig(Config):
+    """The compile-time configuration of the kernels of the SAP coupler."""
+
+    has_fem: bool
+    has_rigid: bool
+    has_link_equalities: bool
+    has_joint_equalities: bool
+    has_fem_contacts: bool
+    use_fem_free_motion_predictor: bool
+    use_material_coarse: bool
+    use_all_materials: bool
+    has_link_constraints: bool
+    enable_lagged_friction: bool
+    enable_completed_solver_health: bool
+    batch_links_info: bool
+    # Whether the lanes of a GPU subgroup take the items of a chunk together (see CHUNK_SIZE), a link summing the wrench
+    # of its contacts in several shares (see N_LINK_WRENCH_SHARES), where one CPU thread takes them in a row.
+    enable_cooperative_kernels: bool
+    # Where the kinematic chains of a contact live while its Delassus operator is computed, and the most dofs a chain
+    # holds in registers or in shared memory (see func_link_point_delassus)
+    chain_storage: ChainStorage
+    n_max_chain_dofs: int
+    # Key bits the device radix sort orders, and the base-256 logarithm of the key count
+    constraints_sort_end_bit: int
+    constraints_sort_log256: int
+    # Key bits the device radix sort orders in a patch key (see kernel_sum_contact_patches)
+    patches_sort_end_bit: int
+
+
+@qd.data_oriented
+class FEMSurfaceTetsQuery(BoxQuery):
+    """The visitor of the box query of the FEM surface tets against their own tree, keeping each unordered pair once.
+
+    It keeps the pairs of tets of distinct entities. Without self-collision, it drops every pair of tets of one entity.
+    With it, it keeps the pairs of distant parts of one entity folding onto each other, and drops the pairs whose boxes
+    overlap in the rest configuration of the entity, tets sharing a vertex included, as the rigid collider drops the
+    pairs of links colliding in their neutral configuration, unless neutral collision keeps them too. It reads the
+    surface tets of the FEM entities and these options (see FEMSurfaceTets).
+
+    It fits the bounds of the surface tets under each node as the tree is built (see FEMSurfaceTetNodes), and skips the
+    nodes whose every pair it drops, a leaf node bounding its single tet, so that the walk never reaches the tets of
+    the entity of the query it drops.
+    """
+
+    def __init__(
+        self,
+        results: BVHQueryResults,
+        surface_tets: FEMSurfaceTets,
+        nodes: FEMSurfaceTetNodes,
+    ) -> None:
+        super().__init__(results)
+        self.surface_tets = surface_tets
+        self.nodes = nodes
+
+    @qd.func
+    def fit_leaf(self, i_t: int, i_n: int, i_a: int):
+        self.nodes.entity_idx[i_n, i_t] = self.surface_tets.entity_idx[i_a]
+        self.nodes.rest_aabb_min_max[i_n, i_t] = self.surface_tets.rest_aabb_min[i_a]
+        self.nodes.rest_aabb_max_min[i_n, i_t] = self.surface_tets.rest_aabb_max[i_a]
+        self.nodes.surface_tet_idx_min[i_n, i_t] = i_a
+
+    @qd.func
+    def fit_node(self, i_t: int, i_n: int, i_left: int, i_right: int):
+        i_e = self.nodes.entity_idx[i_left, i_t]
+        if i_e != self.nodes.entity_idx[i_right, i_t]:
+            i_e = -1
+        self.nodes.entity_idx[i_n, i_t] = i_e
+        self.nodes.rest_aabb_min_max[i_n, i_t] = qd.max(
+            self.nodes.rest_aabb_min_max[i_left, i_t], self.nodes.rest_aabb_min_max[i_right, i_t]
         )
-    receipt = RigidFEMWhitelistReceipt(
-        entries=tuple(entries),
-        enabled_face_count=int(np.count_nonzero(face_enabled)),
-        total_face_count=rigid_solver.n_faces,
-        face_enabled_by_index={index: bool(enabled) for index, enabled in enumerate(face_enabled)},
-    )
-    return face_enabled, receipt
+        self.nodes.rest_aabb_max_min[i_n, i_t] = qd.min(
+            self.nodes.rest_aabb_max_min[i_left, i_t], self.nodes.rest_aabb_max_min[i_right, i_t]
+        )
+        self.nodes.surface_tet_idx_min[i_n, i_t] = qd.min(
+            self.nodes.surface_tet_idx_min[i_left, i_t], self.nodes.surface_tet_idx_min[i_right, i_t]
+        )
+
+    @qd.func
+    def is_node_hit(
+        self,
+        i_t: int,
+        i_q: int,
+        i_n: int,
+        node_min: qd.types.vector(3),
+        node_max: qd.types.vector(3),
+        query,
+        bound: float,
+    ) -> bool:
+        # Each unordered pair is kept once, by the tet of higher index
+        is_hit = self.nodes.surface_tet_idx_min[i_n, i_t] < i_q
+        if is_hit:
+            is_hit = func_aabb_intersects_aabb(node_min, node_max, query.aabb_min, query.aabb_max)
+        if is_hit and self.nodes.entity_idx[i_n, i_t] == self.surface_tets.entity_idx[i_q]:
+            is_dropped = True
+            if self.surface_tets.has_neutral_collision[None]:
+                is_dropped = False
+            elif self.surface_tets.has_self_collision[None]:
+                is_dropped = func_aabb_intersects_aabb(
+                    self.nodes.rest_aabb_min_max[i_n, i_t],
+                    self.nodes.rest_aabb_max_min[i_n, i_t],
+                    self.surface_tets.rest_aabb_min[i_q],
+                    self.surface_tets.rest_aabb_max[i_q],
+                )
+            if is_dropped:
+                is_hit = False
+        return is_hit
 
 
-def _rigid_fem_contact_sort_order(
-    env_idx,
-    rigid_entity_idx,
-    rigid_link_idx,
-    rigid_geom_idx,
-    fem_entity_idx,
-    fem_element_idx_local,
-    rigid_face_idx,
-    point_m,
-):
-    """Return the canonical public order, including the internal face tie-break."""
-    return np.asarray(
-        sorted(
-            range(len(env_idx)),
-            key=lambda row: (
-                int(env_idx[row]),
-                int(rigid_entity_idx[row]),
-                int(rigid_link_idx[row]),
-                int(rigid_geom_idx[row]),
-                int(fem_entity_idx[row]),
-                int(fem_element_idx_local[row]),
-                int(rigid_face_idx[row]),
-                *map(float, point_m[row]),
-            ),
-        ),
-        dtype=np.int64,
-    )
+@qd.data_oriented
+class RigidTetsQuery(BoxQuery):
+    """The visitor of the box query of a rigid tet against the tets of the other geoms of the rigid-rigid contacts.
 
-
-class FEMFloorContactType(IntEnum):
-    """
-    Enum for FEM floor contact types.
-    """
-
-    NONE = 0  # No contact
-    TET = 1  # Tetrahedral contact
-    VERT = 2  # Vertex contact
-
-
-class RigidFloorContactType(IntEnum):
-    """
-    Enum for rigid floor contact types.
+    Each pair of geoms that may collide is found once, the tet of the higher geom querying the tree of the lower one.
+    The query is the four vertices of the tet, one per row, and their box, which tests the nodes. It reads the geom of
+    each queried tet and the pairs of geoms that may collide (see RigidRigidGeoms), less those of the links a dynamic
+    weld or screw holds in the environment (see func_is_link_pair_bound), as the collider drops them.
     """
 
-    NONE = 0  # No contact
-    VERT = 1  # Vertex contact
-    TET = 2  # Tetrahedral contact
+    def __init__(
+        self,
+        results: BVHQueryResults,
+        rigid_geoms: RigidRigidGeoms,
+        constraint_state: ConstraintState,
+        geoms_info: GeomsInfo,
+        equalities_info: EqualitiesInfo,
+        rigid_info: RigidInfo,
+    ) -> None:
+        super().__init__(results)
+        self.rigid_geoms = rigid_geoms
+        self.constraint_state = constraint_state
+        self.geoms_info = geoms_info
+        self.equalities_info = equalities_info
+        self.rigid_info = rigid_info
+        self.Query = qd.types.struct(
+            verts=qd.types.matrix(4, 3, gs.qd_float),
+            aabb_min=qd.types.vector(3, gs.qd_float),
+            aabb_max=qd.types.vector(3, gs.qd_float),
+        )
+
+    @qd.func
+    def is_instance_kept(self, i_t: int, i_q: int, i_k: int) -> bool:
+        i_g = self.rigid_geoms.tets_geom_idx[i_q]
+        is_kept = i_k < i_g and self.rigid_geoms.geoms_is_pair[i_k, i_g]
+        if is_kept:
+            i_la = self.geoms_info.link_idx[i_k]
+            i_lb = self.geoms_info.link_idx[i_g]
+            is_kept = not func_is_link_pair_bound(
+                i_la, i_lb, i_t, self.constraint_state, self.equalities_info, self.rigid_info
+            )
+        return is_kept
+
+    @qd.func
+    def to_frame(self, query, pos: qd.types.vector(3), quat: qd.types.vector(4)):
+        verts = qd.Matrix.zero(gs.qd_float, 4, 3)
+        aabb_min = qd.Vector([qd.math.inf, qd.math.inf, qd.math.inf], dt=gs.qd_float)
+        aabb_max = -aabb_min
+        for i in qd.static(range(4)):
+            vert = gu.qd_inv_transform_by_trans_quat(query.verts[i, :], pos, quat)
+            verts[i, :] = vert
+            aabb_min = qd.min(aabb_min, vert)
+            aabb_max = qd.max(aabb_max, vert)
+        return self.Query(verts=verts, aabb_min=aabb_min, aabb_max=aabb_max)
 
 
-class RigidRigidContactType(IntEnum):
+@qd.data_oriented
+class RigidFacesQuery(BoxQuery):
+    """The visitor of the box query of a FEM surface tet against the triangles of the meshes of the rigid geoms, keeping
+    the pairs whose tet crosses the plane of the triangle.
+
+    The test is the one the candidates of the pairs repeat (see RigidFEMContactHandler), so that the box overlaps
+    of a large triangle with the tets far from its plane fill no results. It reads the FEM vertices and the vertices of
+    the rigid meshes.
     """
-    Enum for rigid-rigid contact types.
-    """
 
-    NONE = 0  # No contact
-    TET = 1  # Tetrahedral contact
+    def __init__(
+        self,
+        results: BVHQueryResults,
+        fem_state: FEMState,
+        free_verts_state: VertsState,
+        fixed_verts_state: VertsState,
+        fem_info: FEMInfo,
+        verts_info: VertsInfo,
+        faces_info: FacesInfo,
+    ) -> None:
+        super().__init__(results)
+        self.fem_state = fem_state
+        self.free_verts_state = free_verts_state
+        self.fixed_verts_state = fixed_verts_state
+        self.fem_info = fem_info
+        self.verts_info = verts_info
+        self.faces_info = faces_info
+
+    @qd.func
+    def is_kept(self, i_t: int, i_q: int, i_k: int, i_a: int) -> bool:
+        tri_vertices = qd.Matrix.zero(gs.qd_float, 3, 3)
+        for i in qd.static(range(3)):
+            i_v = self.faces_info.verts_idx[i_a][i]
+            i_fv = self.verts_info.verts_state_idx[i_v]
+            if self.verts_info.is_fixed[i_v]:
+                tri_vertices[:, i] = self.fixed_verts_state.pos[i_fv]
+            else:
+                tri_vertices[:, i] = self.free_verts_state.pos[i_fv, i_t]
+        pos_v0 = tri_vertices[:, 0]
+        # The side of each vertex of the tet, which the length of the normal leaves unchanged
+        normal = (tri_vertices[:, 1] - pos_v0).cross(tri_vertices[:, 2] - pos_v0)
+        i_e = self.fem_info.surface_elements[i_q]
+        intersection_code = qd.int32(0)
+        for i in qd.static(range(4)):
+            i_v = self.fem_info.elements.el2v[i_e][i]
+            if (self.fem_state.vertices.pos[i_v, i_t] - pos_v0).dot(normal) > 0.0:
+                intersection_code |= 1 << i
+        return intersection_code != 0 and intersection_code != 15
+
+
+def get_contact_capacities(options: SAPCouplerOptions, n_contacts_max: int, n_candidates_max: int) -> tuple[int, int]:
+    """
+    Return the contacts and the candidate contacts a contact handler holds in each environment.
+
+    Each is the capacity option of the coupler ('max_contacts' and 'max_collision_pairs'), capped by the most the scene
+    can produce, `n_contacts_max` and `n_candidates_max`.
+    """
+    return min(options.max_contacts, n_contacts_max), min(options.max_collision_pairs, n_candidates_max)
 
 
 @qd.func
-def tri_barycentric(p, tri_vertices, normal):
+def func_inverse_psd6(A: qd.types.matrix(6, 6), pivot_rtol: float):
+    """Return a generalized inverse of a 6x6 symmetric positive semi-definite matrix, by Cholesky factorization.
+
+    A pivot at most `pivot_rtol` times its diagonal entry marks a direction that depends on the previous ones, which the
+    factorization drops. The result inverts the matrix on its range, and is its inverse when no pivot is dropped.
     """
-    Compute the barycentric coordinates of point p with respect to the triangle defined by tri_vertices.
+    L = qd.Matrix.zero(gs.qd_float, 6, 6)
+    for j in qd.static(range(6)):
+        d = A[j, j]
+        for k in qd.static(range(j)):
+            d = d - L[j, k] * L[j, k]
+        if d > pivot_rtol * A[j, j]:
+            L[j, j] = qd.sqrt(d)
+            for i in qd.static(range(j + 1, 6)):
+                l = A[i, j]
+                for k in qd.static(range(j)):
+                    l = l - L[i, k] * L[j, k]
+                L[i, j] = l / L[j, j]
+    # The inverse of L by forward substitution, then L^-T L^-1, the rows of the dropped directions being zero
+    L_inv = qd.Matrix.zero(gs.qd_float, 6, 6)
+    for j in qd.static(range(6)):
+        for i in qd.static(range(j, 6)):
+            if L[i, i] > 0.0:
+                l = gs.qd_float(qd.static(float(i == j)))
+                for k in qd.static(range(j, i)):
+                    l = l - L[i, k] * L_inv[k, j]
+                L_inv[i, j] = l / L[i, i]
+    return L_inv.transpose() @ L_inv
 
-    Parameters
-    ----------
-    p:
-        The point in space for which to compute barycentric coordinates.
-    tri_vertices:
-        a matrix of shape (3, 3) where each column is a vertex of the triangle.
-    normal:
-        the normal vector of the triangle.
 
-    Notes
-    -----
-    This function assumes that the triangle is not degenerated.
+@qd.func
+def func_add_slot(
+    i_b: int, envs_n: qd.Tensor, n: qd.Tensor, n_max_per_env: int, code: qd.template(), errno: qd.Tensor
+) -> int:
     """
-    v0 = tri_vertices[:, 0]
-    v1 = tri_vertices[:, 1]
-    v2 = tri_vertices[:, 2]
+    Return the slot of a new item of an environment in a list of items of all environments, -1 once it is full.
 
-    # Compute the areas of the triangles formed by the vertices
-    area_tri_inv = 1.0 / (v1 - v0).cross((v2 - v0)).dot(normal)
+    The environment is i_b. `envs_n` counts the items of each environment and `n` those of the list. Each environment
+    owns `n_max_per_env` slots of the list, so that an environment past its share drops its new items alone, which flags
+    `code` in its errors, while the list stays within its capacity.
+    """
+    i_s = -1
+    if qd.atomic_add(envs_n[i_b], 1) < n_max_per_env:
+        i_s = qd.atomic_add(n[None], 1)
+    else:
+        errno[i_b] = errno[i_b] | code
+    return i_s
 
-    # Compute the barycentric coordinates
-    b0 = (v2 - v1).cross(p - v1).dot(normal) * area_tri_inv
-    b1 = (v0 - v2).cross(p - v2).dot(normal) * area_tri_inv
-    b2 = 1.0 - b0 - b1
 
-    return gs.qd_vec3(b0, b1, b2)
+@qd.func
+def func_flag_query_overflow(query_results: BVHQueryResults, errno: qd.Tensor):
+    """Flag the environments whose tree outgrew its share of the results of a box query (see func_bvh_query_aabb)."""
+    n_tree_results_max = query_results.triplets.shape[0] // query_results.trees_count.shape[0]
+    for i_b in range(query_results.trees_count.shape[0]):
+        if query_results.trees_count[i_b] > n_tree_results_max:
+            errno[i_b] = errno[i_b] | SAPErrorCode.OVERFLOW_QUERY_RESULTS
 
 
 @qd.func
@@ -262,8 +1382,31 @@ def tet_barycentric(p, tet_vertices):
     return qd.Vector([b0, b1, b2, b3], dt=gs.qd_float)
 
 
-@qd.data_oriented
-class SAPCoupler(RBC):
+def compute_surface_depth(verts: np.ndarray, surface_verts: np.ndarray, surface_faces: np.ndarray) -> np.ndarray:
+    """Return the unsigned distance from each vertex of `verts` to the surface mesh `surface_verts`, `surface_faces`."""
+    depth, *_ = igl.signed_distance(verts, surface_verts, surface_faces, sign_type=igl.SIGNED_DISTANCE_TYPE_UNSIGNED)
+    return depth.astype(gs.np_float, copy=False)
+
+
+def compute_pressure_field(depth: np.ndarray, modulus: float) -> np.ndarray:
+    """Return the hydroelastic pressure field of a volume mesh at its vertices, from their depth below its surface.
+
+    The field grows linearly with the depth, from zero on the surface to `modulus` at the deepest vertex. See
+    https://drake.mit.edu/doxygen_cxx/group__hydroelastic__user__guide.html
+    """
+    depth_max = np.max(depth)
+    if depth_max < gs.EPS:
+        gs.raise_exception(
+            textwrap.dedent(
+                f"""\
+                Pressure field max distance is too small: {depth_max}. This might be due to a mesh having no internal
+                vertices."""
+            )
+        )
+    return depth / depth_max * modulus
+
+
+class SAPCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC):
     """
     This class handles all the coupling between different solvers using the
     Semi-Analytic Primal (SAP) contact solver used in Drake.
@@ -276,6526 +1419,5696 @@ class SAPCoupler(RBC):
     Code reference: https://github.com/RobotLocomotion/drake/blob/d7a5096c6d0f131705c374390202ad95d0607fd4/multibody/plant/sap_driver.cc
     """
 
+    # Its whole state lives in the arrays 'data' yields (see 'CheckpointMixin')
+    is_checkpointable = True
+    # Whether the coupler supports a scene with `requires_grad` (see 'Solver.is_differentiable')
+    is_differentiable = False
+
     # ------------------------------------------------------------------------------------
     # --------------------------------- Initialization -----------------------------------
     # ------------------------------------------------------------------------------------
 
-    def __init__(
-        self,
-        simulator: "Simulator",
-        options: "SAPCouplerOptions",
-    ) -> None:
+    def __init__(self, simulator: "Simulator", options: "SAPCouplerOptions") -> None:
         self.sim = simulator
         self.options = options
         self.rigid_solver = self.sim.rigid_solver
         self.fem_solver = self.sim.fem_solver
-        self._linear_solver = getattr(options, "linear_solver", "pcg")
-        self._use_original_momentum_objective = self._linear_solver in (
-            "sparse_direct",
-            "enriched_pcg",
-            "contact_schur",
-        )
-        self._n_sap_iterations = options.n_sap_iterations
-        self._n_pcg_iterations = options.n_pcg_iterations
-        self._enriched_pcg_rtol = options.enriched_pcg_rtol
-        self._enriched_pcg_max_iterations = options.enriched_pcg_max_iterations
-        self._enriched_max_partitions_per_component = options.enriched_max_partitions_per_component
-        self._enriched_target_tets_per_partition = options.enriched_target_tets_per_partition
-        self._enriched_pou_smoothing_steps = options.enriched_pou_smoothing_steps
-        self._enriched_qr_rtol = options.enriched_qr_rtol
-        self._contact_schur_max_rows = options.contact_schur_max_rows
-        self._contact_schur_regularization = options.contact_schur_regularization
-        self._contact_schur_true_residual_rtol = options.contact_schur_true_residual_rtol
-        self._contact_schur_true_residual_atol = options.contact_schur_true_residual_atol
-        self._contact_schur_max_refinement_steps = options.contact_schur_max_refinement_steps
-        self._contact_schur_compliance_cache_substeps = options.contact_schur_compliance_cache_substeps
-        self._contact_schur_compliance_cache_max_bytes = options.contact_schur_compliance_cache_max_bytes
-        self._n_linesearch_iterations = options.n_linesearch_iterations
-        self._sap_convergence_atol = options.sap_convergence_atol
+        self._sap_convergence_atol = 0.0 if options.sap_convergence_atol is None else options.sap_convergence_atol
         self._sap_convergence_rtol = options.sap_convergence_rtol
-        self._sap_taud = options.sap_taud
-        self._sap_beta = options.sap_beta
-        self._sap_sigma = options.sap_sigma
-        self._pcg_threshold = options.pcg_threshold
-        self._linesearch_ftol = options.linesearch_ftol
-        self._linesearch_max_step_size = options.linesearch_max_step_size
-        self._hydroelastic_stiffness = options.hydroelastic_stiffness
-        self._point_contact_stiffness = options.point_contact_stiffness
-        self._enable_qualification_post_final_sap_health = options.enable_qualification_post_final_sap_health
-        self._enable_development_positive_j_feasible_step = options.enable_development_positive_j_feasible_step
-        self._enable_completed_solver_health = options.enable_completed_solver_health
-        self._enable_development_positive_j_alpha_one_only = (
-            options.enable_development_positive_j_alpha_one_only
-        )
-        self._enable_development_direct_replay_finger_contact_flags = (
-            options.enable_development_direct_replay_finger_contact_flags
-        )
-        self._development_direct_replay_finger_contact_flags = None
-        self._development_direct_replay_finger_link_indices = None
-        self._last_completed_solver_health: SAPSubstepSolverHealth | None = None
-        self._legacy_sap_health_fields = None
-        self._post_final_sap_health_fields = None
-        self._direct_sap_iterations = 0
-        self._direct_final_original_momentum_norm = 0.0
-        self._direct_converged = False
-        self._direct_sap_iterations_by_batch = ()
-        self._direct_final_original_momentum_norm_by_batch = ()
-        self._direct_converged_by_batch = ()
-        self._direct_assembly_seconds = 0.0
-        self._direct_factor_seconds = 0.0
-        self._direct_solve_seconds = 0.0
-        self._direct_transfer_seconds = 0.0
-        self._direct_assembly_seconds_total = 0.0
-        self._direct_factor_seconds_total = 0.0
-        self._direct_solve_seconds_total = 0.0
-        self._direct_transfer_seconds_total = 0.0
-        self._enriched_sap_iterations_by_batch = ()
-        self._enriched_final_original_momentum_norm_by_batch = ()
-        self._enriched_sap_converged_by_batch = ()
-        self._enriched_geometry_columns_by_batch = ()
-        self._enriched_response_columns_by_batch = ()
-        self._enriched_retained_columns_by_batch = ()
-        self._enriched_iterations_by_batch = ()
-        self._enriched_true_residual_norm_by_batch = ()
-        self._enriched_linear_converged_by_batch = ()
-        self._enriched_setup_seconds = 0.0
-        self._enriched_solve_seconds = 0.0
-        self._enriched_transfer_seconds = 0.0
-        self._enriched_setup_seconds_total = 0.0
-        self._enriched_solve_seconds_total = 0.0
-        self._enriched_transfer_seconds_total = 0.0
-        self._enriched_substep_cache = ()
-        self._enriched_static_cache = None
-        self._contact_schur_sap_iterations_by_batch = ()
-        self._contact_schur_final_original_momentum_norm_by_batch = ()
-        self._contact_schur_sap_converged_by_batch = ()
-        self._contact_schur_rows_by_batch = ()
-        self._contact_schur_true_residual_norm_by_batch = ()
-        self._contact_schur_linear_converged_by_batch = ()
-        self._contact_schur_setup_seconds = 0.0
-        self._contact_schur_solve_seconds = 0.0
-        self._contact_schur_transfer_seconds = 0.0
-        self._contact_schur_setup_seconds_total = 0.0
-        self._contact_schur_solve_seconds_total = 0.0
-        self._contact_schur_transfer_seconds_total = 0.0
-        self._last_contact_overflow = False
-        self._enable_sap_joint_limits = False
-        self.has_active_joint_limit = False
-        if gs.qd_float == qd.f32:
-            gs.raise_exception(
-                "SAPCoupler does not support 32bits precision. Please specify precision='64' when initializing Genesis."
-            )
-        if options.fem_floor_contact_type == "tet":
-            self._fem_floor_contact_type = FEMFloorContactType.TET
-        elif options.fem_floor_contact_type == "vert":
-            self._fem_floor_contact_type = FEMFloorContactType.VERT
-        elif options.fem_floor_contact_type == "none":
-            self._fem_floor_contact_type = FEMFloorContactType.NONE
-        else:
-            gs.raise_exception(
-                f"Invalid FEM floor contact type: {options.fem_floor_contact_type}. "
-                "Must be one of 'tet', 'vert', or 'none'."
-            )
-        self._enable_fem_self_tet_contact = options.enable_fem_self_tet_contact
-        if options.rigid_floor_contact_type == "vert":
-            self._rigid_floor_contact_type = RigidFloorContactType.VERT
-        elif options.rigid_floor_contact_type == "tet":
-            self._rigid_floor_contact_type = RigidFloorContactType.TET
-        elif options.rigid_floor_contact_type == "none":
-            self._rigid_floor_contact_type = RigidFloorContactType.NONE
-        else:
-            gs.raise_exception(
-                f"Invalid rigid floor contact type: {options.rigid_floor_contact_type}. "
-                "Must be one of 'vert' or 'none'."
-            )
-        self._enable_rigid_fem_contact = options.enable_rigid_fem_contact
-        self._max_rigid_fem_snap_constraints = options.max_rigid_fem_snap_constraints
-        self.rigid_fem_snap = None
-        self._enable_rigid_fem_snap_coarse_preconditioner = options.enable_rigid_fem_snap_coarse_preconditioner
-        self._enable_rigid_fem_snap_coarse_all_materials = options.enable_rigid_fem_snap_coarse_all_materials
-        self.rigid_fem_snap_coarse = None
-        self._enable_rigid_fem_contact_patch_preconditioner = (
-            options.enable_rigid_fem_contact_patch_preconditioner
-        )
-        self._enable_rigid_fem_contact_tet_schwarz_preconditioner = (
-            options.enable_rigid_fem_contact_tet_schwarz_preconditioner
-        )
-        self._rigid_fem_contact_completed = None
-        self._rigid_fem_whitelist_receipt = None
-        self._rigid_fem_public_capacity = 0
-        self._rigid_fem_public_i32 = None
-        self._rigid_fem_public_f64 = None
-        self._rigid_fem_public_i32_host = None
-        self._rigid_fem_public_f64_host = None
-
-        if options.rigid_rigid_contact_type == "tet":
-            self._rigid_rigid_contact_type = RigidRigidContactType.TET
-        elif options.rigid_rigid_contact_type == "none":
-            self._rigid_rigid_contact_type = RigidRigidContactType.NONE
-        else:
-            gs.raise_exception(
-                f"Invalid rigid-rigid contact type: {options.rigid_rigid_contact_type}. Must be one of 'tet' or 'none'."
-            )
+        if self._sap_convergence_rtol is None:
+            self._sap_convergence_rtol = CONVERGENCE_RTOL_DEFAULT[gs.np_float]
+        self._enable_lagged_friction = options.enable_lagged_friction
+        self._direct_solvers: tuple[SAPContactSchurSolver, ...] = ()
+        self._enriched_weights: torch.Tensor | None = None
+        self._contact_schur_width = 0
+        self._has_rigid_fem_contact = False
 
         self._rigid_compliant = False
+        self._has_fem_pressure = False
+        self._has_joint_equalities = False
+        self._has_link_equalities = False
+        self.sap_data: SAPData | None = None
+        self.sap_state: SAPState | None = None
+        self.sap_info: SAPInfo | None = None
+        self.sap_config: SAPConfig | None = None
+        # The handlers as the kernels take them, one argument each (see SAPHandlers)
+        self.handlers: SAPHandlers | None = None
+        self._rigid_fem_readback: RigidFEMContactReadback | None = None
+        self._fem_fem_readback: FEMFEMContactReadback | None = None
+        self._last_completed_solver_health: SAPSubstepSolverHealth | None = None
+        self._health_schur_step = None
+        self._health_schur_iterations = 0
 
-    # ------------------------------------------------------------------------------------
-    # --------------------------------- Initialization -----------------------------------
-    # ------------------------------------------------------------------------------------
+    @gs.assert_unbuilt
+    def build(self, n_envs: int) -> None:
+        super().build(n_envs)
+        # Distinct FEM entities always collide, an entity with itself on demand
+        self._has_fem_tet_contact = self.fem_solver.is_active and (
+            len(self.fem_solver.entities) > 1 or self.options.enable_fem_self_collision
+        )
 
-    def build(self) -> None:
-        self._B = self.sim._B
-        self.contact_handlers = []
-        if self._linear_solver in ("enriched_pcg", "contact_schur") and (
-            not self.fem_solver.is_active or self.fem_solver._linear_solver != "sparse_direct"
-        ):
-            gs.raise_exception(
-                f"SAP {self._linear_solver} requires an active FEM solver with linear_solver='sparse_direct'."
+        # The floor contacts model a horizontal floor at the current height of the rigid ground plane of each
+        # environment, whose orientation is checked at build only, and every other contact leaves that plane out. A
+        # scene without one has no floor contact.
+        ground_geom_idx = -1
+        ground_geoms = [
+            geom for geom in self.rigid_solver.geoms if geom.type in (gs.GEOM_TYPE.PLANE, gs.GEOM_TYPE.TERRAIN)
+        ]
+        if ground_geoms:
+            ground_geom, *other_ground_geoms = ground_geoms
+            ground_quat = self.rigid_solver.get_geoms_quat(ground_geom.idx)[..., 0, :]
+            ground_normal = gu.transform_by_quat(ground_quat.new_tensor(ground_geom.data[:3]), ground_quat)
+            if (
+                other_ground_geoms
+                or ground_geom.type == gs.GEOM_TYPE.TERRAIN
+                or not ground_geom.is_fixed
+                or not (ground_normal[..., 2] > 1.0 - gs.EPS).all()
+            ):
+                gs.raise_exception(
+                    textwrap.dedent(
+                        f"""\
+                        {type(self).__name__} supports a single fixed plane facing up in every environment as
+                        ground, got {[(type(geom.entity.morph).__name__, geom.type) for geom in ground_geoms]}."""
+                    )
+                )
+            ground_geom_idx = ground_geom.idx
+
+        rigid_fem_faces_range = None
+        if self.options.enable_rigid_fem_contact and self.rigid_solver.is_active and self.fem_solver.is_active:
+            coupled_geoms = set()
+            for entity in self.rigid_solver.entities:
+                material = entity.material
+                if material.needs_coup and material.enable_coup_collision:
+                    link_names = material.coup_collision_links
+                    links = entity.links if link_names is None else (entity.get_link(name) for name in link_names)
+                    coupled_geoms.update(
+                        geom.idx for link in links for geom in link.geoms if geom.idx != ground_geom_idx
+                    )
+            rigid_fem_faces_range = tuple(
+                (geom.face_start, geom.face_end if geom.idx in coupled_geoms else geom.face_start)
+                for geom in self.rigid_solver.geoms
             )
-        if self._linear_solver == "contact_schur" and self._B != 1:
-            gs.raise_exception("SAP contact_schur currently requires a single simulation environment.")
-        self._enable_rigid_fem_contact &= self.rigid_solver.is_active and self.fem_solver.is_active
-        if self._enable_rigid_fem_contact_patch_preconditioner and not self._enable_rigid_fem_contact:
-            gs.raise_exception(
-                "The rigid--FEM contact-patch preconditioner requires active rigid and FEM solvers "
-                "with SAP rigid--FEM contact enabled."
-            )
-        if (
-            self._enable_rigid_fem_contact_tet_schwarz_preconditioner
-            and not self._enable_rigid_fem_contact_patch_preconditioner
-        ):
-            gs.raise_exception(
-                "The rigid--FEM contact-tet Schwarz preconditioner requires the balanced "
-                "rigid--FEM contact-patch preconditioner."
-            )
-        self._enable_fem_self_tet_contact &= self.fem_solver.is_active
-        if self._enable_rigid_fem_contact_tet_schwarz_preconditioner:
-            if self._enable_fem_self_tet_contact:
-                gs.raise_exception("The contact-tet Schwarz preconditioner does not support FEM self-tet contact.")
-            if self._fem_floor_contact_type == FEMFloorContactType.VERT:
-                gs.raise_exception("The contact-tet Schwarz preconditioner does not support FEM floor-vertex contact.")
+        self._has_rigid_fem_contact = rigid_fem_faces_range is not None and any(
+            end > start for start, end in rigid_fem_faces_range
+        )
 
-        init_tet_tables = False
-
+        has_tet_tables = False
         if self.fem_solver.is_active:
             if self.fem_solver._use_implicit_solver is False:
                 gs.raise_exception(
-                    "SAPCoupler requires FEM to use implicit solver. "
-                    "Please set `use_implicit_solver=True` in FEM options."
+                    textwrap.dedent(
+                        f"""\
+                        {type(self).__name__} requires FEM to use implicit solver. Please set
+                        `use_implicit_solver=True` in FEM options."""
+                    )
                 )
-            if (
-                self._fem_floor_contact_type == FEMFloorContactType.TET
-                or self._enable_fem_self_tet_contact
-                or self._enable_rigid_fem_contact
-            ):
-                init_tet_tables = True
-                self._init_hydroelastic_fem_fields_and_info()
+            has_tet_tables = self._has_fem_tet_contact
+            # The rigid-FEM handler reads the FEM pressure field and gradient as the hydroelastic FEM handlers do
+            self._has_fem_pressure = has_tet_tables or self._has_rigid_fem_contact
 
-            if self._fem_floor_contact_type == FEMFloorContactType.TET:
-                self.fem_floor_tet_contact = FEMFloorTetContactHandler(self.sim)
-                self.contact_handlers.append(self.fem_floor_tet_contact)
-
-            if self._fem_floor_contact_type == FEMFloorContactType.VERT:
-                self.fem_floor_vert_contact = FEMFloorVertContactHandler(self.sim)
-                self.contact_handlers.append(self.fem_floor_vert_contact)
-
-            if self._enable_fem_self_tet_contact:
-                self.fem_self_tet_contact = FEMSelfTetContactHandler(self.sim)
-                self.contact_handlers.append(self.fem_self_tet_contact)
-
-            self._init_fem_fields()
-
+        volume_geoms, rigid_rigid_geoms, collision_pair_idx = [], [], None
         if self.rigid_solver.is_active:
-            self._enable_sap_joint_limits = (
-                self.rigid_solver._enable_joint_limit and self.rigid_solver.n_dofs > 0
+            # Every geom with a collision mask touches the floor, the ground excepted, and those colliding with another
+            # geom take the volume meshes of the rigid-rigid contacts. A handler left without geoms is dropped, so that
+            # no buffer is sized for contacts that cannot occur.
+            volume_geoms = [
+                geom
+                for geom in self.rigid_solver.geoms
+                if (geom.contype or geom.conaffinity) and geom.idx != ground_geom_idx
+            ]
+            collision_pair_idx = qd_to_numpy(
+                self.rigid_solver.collider.collider_info.collision_pair_idx, transpose=True
             )
-            if (
-                self._rigid_floor_contact_type == RigidFloorContactType.TET
-                or self._rigid_rigid_contact_type == RigidRigidContactType.TET
-            ):
-                init_tet_tables = True
-                self._init_hydroelastic_rigid_fields_and_info()
-
-            self._init_rigid_fields()
-            if self._rigid_floor_contact_type == RigidFloorContactType.VERT:
-                self.rigid_floor_vert_contact = RigidFloorVertContactHandler(self.sim)
-                self.contact_handlers.append(self.rigid_floor_vert_contact)
-            elif self._rigid_floor_contact_type == RigidFloorContactType.TET:
-                self.rigid_floor_tet_contact = RigidFloorTetContactHandler(self.sim)
-                self.contact_handlers.append(self.rigid_floor_tet_contact)
-
-            if self._rigid_rigid_contact_type == RigidRigidContactType.TET:
-                self.rigid_rigid_tet_contact = RigidRigidTetContactHandler(self.sim)
-                self.contact_handlers.append(self.rigid_rigid_tet_contact)
-
-            # TODO: Dynamically added constraints are not supported for now
-            if self.rigid_solver.n_equalities > 0:
-                self._init_equality_constraint()
-            if self._enable_sap_joint_limits:
-                self.joint_limit_constraint_handler = RigidJointLimitConstraintHandler(self.sim)
-
-        if self._max_rigid_fem_snap_constraints:
-            if not (self.rigid_solver.is_active and self.fem_solver.is_active):
-                gs.raise_exception("Rigid/FEM snap capacity requires both solvers to be active")
-            self.rigid_fem_snap = RigidFEMVertexSnapHandler(self.sim, self._max_rigid_fem_snap_constraints)
-            self.contact_handlers.append(self.rigid_fem_snap)
-
-        if self._enable_rigid_fem_contact:
-            face_enabled, self._rigid_fem_whitelist_receipt = _build_rigid_fem_face_whitelist(self.rigid_solver)
-            self.rigid_fem_face_enabled = qd.field(gs.qd_bool, shape=(self.rigid_solver.n_faces,))
-            self.rigid_fem_face_enabled.from_numpy(face_enabled)
-            compact_to_global_face = np.flatnonzero(face_enabled).astype(np.int32, copy=False)
-            self.n_rigid_fem_faces = len(compact_to_global_face)
-            self.rigid_fem_compact_to_global_face = qd.field(
-                gs.qd_int, shape=(self.n_rigid_fem_faces,), needs_grad=False
-            )
-            self.rigid_fem_compact_to_global_face.from_numpy(compact_to_global_face)
-            self.rigid_fem_contact = RigidFemTriTetContactHandler(self.sim)
-            self.contact_handlers.append(self.rigid_fem_contact)
-            if self._enable_development_direct_replay_finger_contact_flags:
-                links_by_name = {}
-                for link in self.rigid_solver.links:
-                    links_by_name.setdefault(link.name, []).append(link)
-                selected = []
-                for name in ("g2_left_link", "g2_right_link"):
-                    matches = links_by_name.get(name, ())
-                    if len(matches) != 1:
-                        gs.raise_exception(
-                            "development direct-replay finger contact flags require exactly one "
-                            f"rigid link named {name!r}; found {len(matches)}"
-                        )
-                    selected.append(int(matches[0].idx))
-                self._development_direct_replay_finger_link_indices = tuple(selected)
-                self._development_direct_replay_finger_contact_flags = qd.field(
-                    gs.qd_int, shape=(self.sim._B, 2), needs_grad=False
+            if self.options.rigid_rigid_contact_type == "tet":
+                # An empty selection keeps its integer type to index the table
+                geoms_idx = np.array([geom.idx for geom in volume_geoms], dtype=gs.np_int)
+                pairs_idx = collision_pair_idx[np.ix_(geoms_idx, geoms_idx)]
+                assert (np.diagonal(pairs_idx) == -1).all()
+                # The table only fills the entry of each pair whose first geom is the lower one
+                is_paired = ((pairs_idx >= 0) | (pairs_idx.T >= 0)).any(axis=-1)
+                rigid_rigid_geoms = [geom for geom, is_geom_paired in zip(volume_geoms, is_paired) if is_geom_paired]
+            self._rigid_compliant = len(rigid_rigid_geoms) > 0
+            has_tet_tables |= self._rigid_compliant
+            # The rigid solver leaves its equality constraints to this coupler, unless constraints are disabled. The
+            # joint equalities are those of the scene, while the slots of the equalities coupling two links also take
+            # the ones added after the build (see 'RigidSolver.add_weld_constraint').
+            if not self.rigid_solver.options.disable_constraint:
+                equalities_type = [equality.type for equality in self.rigid_solver.equalities]
+                self._has_joint_equalities = gs.EQUALITY_TYPE.JOINT in equalities_type
+                self._has_link_equalities = (
+                    any([eq_type != gs.EQUALITY_TYPE.JOINT for eq_type in equalities_type])
+                    or self.rigid_solver.options.max_dynamic_constraints > 0
                 )
-        elif self._enable_development_direct_replay_finger_contact_flags:
-            gs.raise_exception(
-                "development direct-replay finger contact flags require SAP rigid--FEM contact"
-            )
-        self._contact_handlers_without_rigid_fem = (
-            tuple(self.contact_handlers[:-1])
-            if self._enable_rigid_fem_contact
-            else tuple(self.contact_handlers)
+
+        # The floor holds each FEM entity as a rigid half-space holds it in hydroelastic contact, the pressure growing
+        # with depth at the rate of its pressure field (the modulus over its deepest vertex), which the hydroelastic
+        # stiffness bounds. An entity without inner vertex takes the bound alone.
+        fem_pressure, fem_floor_stiffness = [], []
+        if self._has_fem_pressure or (self.fem_solver.is_active and ground_geom_idx >= 0):
+            for fem_entity in self.fem_solver.entities:
+                init_positions = tensor_to_array(fem_entity.init_positions)
+                depth = compute_surface_depth(init_positions, init_positions, fem_entity.surface_triangles)
+                modulus = fem_entity.material.hydroelastic_modulus
+                if self._has_fem_pressure:
+                    fem_pressure.append(compute_pressure_field(depth, modulus))
+                fem_floor_stiffness.append(1.0 / (1.0 / self.options.hydroelastic_stiffness + np.max(depth) / modulus))
+
+        # The geoms of the rigid-rigid contacts come first, their tets spanning the first elements
+        rigid_volume = dict(verts=[], elems=[], verts_geom_idx=[], elems_geom_idx=[], pressure_field=[])
+        rigid_rigid_volumes = []
+        n_rigid_volume_verts = n_rigid_volume_elems = 0
+        if self._rigid_compliant:
+            for geom in rigid_rigid_geoms:
+                volume = geom.trimesh.volume
+                tet_cfg = {"nobisect": False, "maxvolume": volume / 100}
+                mesh_verts, mesh_elems = eu.mesh_to_elements(geom.trimesh, tet_cfg=tet_cfg)
+                verts, elems = eu.split_all_surface_tets(mesh_verts, mesh_elems)
+                rigid_volume["verts"].append(verts)
+                rigid_volume["elems"].append(elems + n_rigid_volume_verts)
+                rigid_volume["verts_geom_idx"].append(np.full(len(verts), geom.idx, dtype=gs.np_int))
+                rigid_volume["elems_geom_idx"].append(np.full(len(elems), geom.idx, dtype=gs.np_int))
+                depth = compute_surface_depth(verts, geom.init_verts, geom.init_faces)
+                rigid_volume["pressure_field"].append(
+                    compute_pressure_field(depth, self.options.hydroelastic_stiffness)
+                )
+                rigid_rigid_volumes.append(RigidVolume(geom.idx, verts, elems))
+                n_rigid_volume_verts += len(verts)
+                n_rigid_volume_elems += len(elems)
+        rigid_volume_elems_geom_idx = np.concatenate([np.zeros(0, dtype=gs.np_int), *rigid_volume["elems_geom_idx"]])
+
+        # The contact handlers accumulate into the same gradients, so their order sets the rounding of the solve
+        options = self.options
+        fem_floor = fem_self = rigid_floor = rigid_rigid = rigid_fem = rigid_fem_snap = None
+        link_equality = joint_equality = joint_limit = None
+        if self.fem_solver.is_active:
+            if ground_geom_idx >= 0:
+                fem_floor = FEMFloorContactHandler(self.sim, options, fem_floor_stiffness)
+            if self._has_fem_tet_contact:
+                fem_self = FEMSelfContactHandler(self.sim, options)
+        if self.rigid_solver.is_active:
+            if self.options.enable_rigid_floor_contact and ground_geom_idx >= 0 and volume_geoms:
+                rigid_floor = RigidFloorContactHandler(self.sim, options)
+            if rigid_rigid_geoms:
+                rigid_rigid = RigidRigidContactHandler(
+                    self.sim, options, n_rigid_volume_elems, rigid_rigid_volumes, collision_pair_idx
+                )
+        if self._has_rigid_fem_contact:
+            rigid_fem = RigidFEMContactHandler(self.sim, options, ground_geom_idx, rigid_fem_faces_range)
+        if options.max_rigid_fem_snap_constraints:
+            if not self.fem_solver.is_active or not self.rigid_solver.is_active:
+                gs.raise_exception("Rigid–FEM snap capacity requires both solvers to be active.")
+            rigid_fem_snap = RigidFEMSnapHandler(self.sim, options.max_rigid_fem_snap_constraints)
+        if self._has_link_equalities:
+            link_equality = LinkEqualityHandler(self.sim)
+        if self._has_joint_equalities:
+            joint_equality = JointEqualityHandler(self.sim)
+        if (
+            self.rigid_solver.n_dofs
+            and self.rigid_solver.options.enable_joint_limit
+            and not self.rigid_solver.options.disable_constraint
+        ):
+            joint_limit = JointLimitHandler(self.sim)
+        self.handlers = SAPHandlers(
+            fem_floor, fem_self, rigid_floor, rigid_rigid, rigid_fem, rigid_fem_snap,
+            link_equality, joint_equality, joint_limit,
         )
 
-        self._init_bvh()
-        if init_tet_tables:
-            self._init_tet_tables()
-        self._init_sap_fields()
-        if (
-            self._enable_development_positive_j_feasible_step
-            and not self._enable_development_positive_j_alpha_one_only
-        ):
-            if not self.fem_solver.is_active:
-                gs.raise_exception("development positive-J feasible step requires an active FEM solver")
-            self._init_development_positive_j_feasible_step_fields()
-        self._init_pcg_fields()
-        if self._enable_rigid_fem_snap_coarse_preconditioner:
-            if self.rigid_fem_snap is None or self._enable_rigid_fem_contact_patch_preconditioner:
-                gs.raise_exception("Snap coarse preconditioning requires snap capacity and the ordinary PCG path")
-            self.rigid_fem_snap_coarse = RigidFEMSnapCoarsePreconditioner(self)
-        if self._enable_rigid_fem_contact_patch_preconditioner:
-            self._init_rigid_fem_contact_patch_preconditioner_fields()
-        if self._enable_rigid_fem_contact_tet_schwarz_preconditioner:
-            self._init_rigid_fem_contact_tet_schwarz_preconditioner_fields()
-        self._init_linesearch_fields()
-        self.enriched_pcg = None
-        if self._linear_solver == "enriched_pcg":
-            self.enriched_pcg = EnrichedPCGPreconditioner(self)
-        self.contact_schur = None
-        if self._linear_solver == "contact_schur":
-            self.contact_schur = GPUContactSchurSolver(self)
+        # The chunks of the FEM vertices of each entity, then of the rigid dofs and the FEM elements (see CHUNK_SIZE)
+        chunks_vertex_start, chunks_vertex_end, entities_chunk_start = [], [], [0]
+        entities_n_vertices = [entity.n_vertices for entity in self.fem_solver.entities]
+        if self.fem_solver.is_active:
+            entities_vertex_start = np.cumsum([0, *entities_n_vertices])
+            for i_v_start, i_v_end in zip(entities_vertex_start[:-1], entities_vertex_start[1:]):
+                for i_v in range(i_v_start, i_v_end, CHUNK_SIZE):
+                    chunks_vertex_start.append(i_v)
+                    chunks_vertex_end.append(min(i_v + CHUNK_SIZE, i_v_end))
+                entities_chunk_start.append(len(chunks_vertex_start))
+        n_vertex_chunks = len(chunks_vertex_start)
+        n_dof_chunks = math.ceil(self.rigid_solver.n_dofs / CHUNK_SIZE) if self.rigid_solver.is_active else 0
+        n_element_chunks = math.ceil(self.fem_solver.n_elements / CHUNK_SIZE) if self.fem_solver.is_active else 0
+
+        # The slots of the constraints of each handler start at the total capacity of the handlers before it. The key of
+        # a constraint is its environment, then its handler, then its key in the handler. The radix sort orders a
+        # positive even multiple of 8 bits.
+        # A scene without constraint handlers, such as a single FEM entity without floor, keeps the single slot every
+        # array holds at least (see 'Size' in data.py), here one handler without constraint.
+        handlers_max_constraints = [handler.max_constraints for handler in self.handlers.constraints]
+        handlers_slot_start = np.cumsum([0, *(handlers_max_constraints or [0])])
+        n_slots = int(handlers_slot_start[-1])
+        key_bits = max([handler.key_bits for handler in self.handlers.constraints] + [1])
+        handler_bits = max(1, len(self.handlers.constraints) - 1).bit_length()
+        env_bits = max(1, self.n_envs_ - 1).bit_length()
+        assert env_bits + handler_bits + key_bits <= 64
+        # Outside performance mode, the device radix sort orders the widest keys, with a scan depth reaching any count
+        # of them a device holds, so that its kernels serve every scene.
+        constraints_sort_end_bit = 16 * math.ceil((env_bits + handler_bits + key_bits) / 16)
+        constraints_sort_log256 = max(1, math.ceil(math.log(max(n_slots, 2), 256)))
+        # A patch key is the environment, then the handler, then the two bodies of its pairs: the kinematic trees of the
+        # rigid solver, then the FEM entities, then the floor (see kernel_sum_contact_patches)
+        n_rigid_trees = self.rigid_solver.n_trees_ if self.rigid_solver.is_active else 0
+        patches_body_bits = (n_rigid_trees + len(self.fem_solver.entities)).bit_length()
+        assert env_bits + handler_bits + 2 * patches_body_bits <= 64
+        patches_sort_end_bit = 16 * math.ceil((env_bits + handler_bits + 2 * patches_body_bits) / 16)
+        if gs.use_ndarray:
+            constraints_sort_end_bit = patches_sort_end_bit = 64
+            constraints_sort_log256 = max(constraints_sort_log256, 4)
+        is_device_sort = gs.backend != gs.cpu
+        # The chunks of the sorted constraints of each environment
+        snap_capacity = options.max_rigid_fem_snap_constraints
+        env_slots = (n_slots - snap_capacity) // self.n_envs_
+        env_units = math.ceil(env_slots / CHUNK_SIZE)
+        # All snap bindings can belong to one environment. The first extra chunk in each environment needs only
+        # enough bindings to pass its last full chunk, while every subsequent chunk costs CHUNK_SIZE bindings.
+        first_chunk_bindings = env_units * CHUNK_SIZE - env_slots + 1
+        extra_envs = min(self.n_envs_, snap_capacity // first_chunk_bindings)
+        remaining_bindings = snap_capacity - extra_envs * first_chunk_bindings
+        n_units = self.n_envs_ * env_units + extra_envs + remaining_bindings // CHUNK_SIZE
+        # Every environment can hold the entire shared capacity of snap bindings.
+        n_env_fem_entries = snap_capacity + sum(
+            handler.max_constraints // self.n_envs_ * handler.n_fem_corners
+            for handler in self.handlers.constraints
+            if handler is not rigid_fem_snap
+        )
+        n_env_link_entries = snap_capacity + sum(
+            handler.max_constraints // self.n_envs_ * handler.n_rigid_sides
+            for handler in self.handlers.constraints
+            if handler is not rigid_fem_snap
+        )
+        # A contact moves rigid dofs only when the rigid solver holds any, a link without dofs being fixed
+        has_link_constraints = n_env_link_entries > 0 and self.rigid_solver.n_dofs > 0
+        # The most dofs a link and its ancestors hold, which bounds the kinematic chain of a contact. A CPU thread keeps
+        # the chains in a scratch of its own, sized by it. A GPU thread keeps them in registers up to the largest size
+        # of CHAIN_DOFS_SIZES, snapped up to a size of it (the largest outside performance mode, whose kernels serve
+        # every scene), and a group of lanes beyond in the shared memory of its block, which the device bounds.
+        n_chain_dofs_max = 1
+        for link in self.rigid_solver.links if self.rigid_solver.is_active else ():
+            n_chain_dofs, i_l = link.n_dofs, link.parent_idx
+            while i_l > -1:
+                n_chain_dofs += self.rigid_solver.links[i_l].n_dofs
+                i_l = self.rigid_solver.links[i_l].parent_idx
+            n_chain_dofs_max = max(n_chain_dofs_max, n_chain_dofs)
+        n_max_chain_dofs = CHAIN_DOFS_SIZES[-1]
+        if gs.backend == gs.cpu:
+            chain_storage = ChainStorage.SCRATCH
+        elif n_chain_dofs_max <= CHAIN_DOFS_SIZES[-1]:
+            chain_storage = ChainStorage.REGISTERS
+            if not gs.use_ndarray:
+                n_max_chain_dofs = min([size for size in CHAIN_DOFS_SIZES if size >= n_chain_dofs_max])
+        else:
+            chain_storage = ChainStorage.SHARED
+            # Each dof of the two chains takes its index and its row of L^-T J^T
+            n_bytes_chain_dof = 2 * (np.dtype(gs.np_int).itemsize + 3 * np.dtype(gs.np_float).itemsize)
+            n_max_chain_dofs = get_gpu_block_shared_memory_bytes() // n_bytes_chain_dof
+            if n_chain_dofs_max > n_max_chain_dofs:
+                gs.raise_exception(
+                    f"{type(self).__name__} supports kinematic chains of {n_max_chain_dofs} dofs at most on this "
+                    f"device, a link of the scene and its ancestors holding {n_chain_dofs_max}."
+                )
+        enable_cooperative_kernels = gs.backend != gs.cpu
+        n_link_wrench_shares = N_LINK_WRENCH_SHARES if enable_cooperative_kernels else 1
+
+        use_contact_patch = options.enable_rigid_fem_contact_patch_preconditioner
+        if options.enable_rigid_fem_contact_tet_schwarz_preconditioner and not use_contact_patch:
+            gs.raise_exception("SAP tetrahedron Schwarz preconditioning requires contact-patch preconditioning.")
+        if use_contact_patch:
+            if options.linear_solver != "pcg" or options.enable_rigid_fem_snap_coarse_preconditioner:
+                gs.raise_exception("SAP contact-patch preconditioning requires PCG without snap coarse preconditioning.")
+            if self.handlers.rigid_fem is None:
+                gs.raise_exception("SAP contact-patch preconditioning requires rigid–FEM contact detection.")
+            gs.logger.info(
+                "SAP PCG contact-patch preconditioning enabled"
+                + (" with tetrahedron Schwarz." if options.enable_rigid_fem_contact_tet_schwarz_preconditioner else ".")
+            )
+
+        if options.linear_solver != "pcg" or use_contact_patch:
+            if options.linear_solver in ("contact_schur", "enriched_pcg") and (
+                not self.fem_solver.is_active or self.fem_solver.options.linear_solver != "sparse_direct"
+            ):
+                gs.raise_exception(f"SAP {options.linear_solver} requires an active sparse direct FEM solver.")
+            if options.linear_solver == "contact_schur" and self.n_envs_ != 1:
+                gs.raise_exception("SAP contact_schur requires one environment.")
+            full_hessian = options.linear_solver not in ("pcg", "enriched_pcg") and os.environ.get(
+                "GENESIS_CONTACT_FULL_H_CUDSS"
+            ) == "1"
+            if full_hessian and gs.backend != gs.cuda:
+                gs.raise_exception("The cuDSS full Hessian path requires the CUDA backend.")
+            schur_settings = None
+            if options.linear_solver == "contact_schur":
+                schur_settings = ContactSchurSettings(
+                    regularization=options.contact_schur_regularization,
+                    residual_rtol=max(options.contact_schur_true_residual_rtol, 32.0 * np.finfo(gs.np_float).eps),
+                    residual_atol=options.contact_schur_true_residual_atol,
+                    refinement_steps=options.contact_schur_max_refinement_steps,
+                    compliance_cache_substeps=options.contact_schur_compliance_cache_substeps,
+                    compliance_cache_max_bytes=options.contact_schur_compliance_cache_max_bytes,
+                )
+            self._direct_solvers = tuple(
+                SAPContactSchurSolver(
+                    full_hessian,
+                    method="contact_patch_pcg" if use_contact_patch else options.linear_solver,
+                    max_iterations=options.n_pcg_iterations if use_contact_patch else options.enriched_pcg_max_iterations,
+                    rtol=math.sqrt(options.pcg_threshold) if use_contact_patch else options.enriched_pcg_rtol,
+                    rank_rtol=options.enriched_qr_rtol,
+                    settings=schur_settings,
+                )
+                for _ in range(self.n_envs_)
+            )
+            self._contact_schur_width = max(
+                [2, *(3 * h.n_fem_corners + n_chain_dofs_max * h.n_rigid_sides for h in self.handlers.constraints)]
+            )
+            if options.linear_solver == "enriched_pcg":
+                weights, _ = self.fem_solver.get_material_connected_partition_of_unity(
+                    max_partitions_per_component=options.enriched_max_partitions_per_component,
+                    target_tets_per_partition=options.enriched_target_tets_per_partition,
+                    smoothing_steps=options.enriched_pou_smoothing_steps,
+                )
+                self._enriched_weights = torch.as_tensor(weights, device=gs.device, dtype=gs.tc_float)
+
+        # The subtree of each link spans the links up to its end, every link following its parent in a depth-first
+        # order, and each dof sums the wrenches of the subtree of its link (see func_gather_rigid_dof).
+        n_links = self.rigid_solver.n_links if self.rigid_solver.is_active else 0
+        n_dofs = self.rigid_solver.n_dofs if self.rigid_solver.is_active else 0
+        links_subtree_end = np.arange(1, n_links + 1, dtype=gs.np_int)
+        dofs_link_idx = np.zeros(n_dofs, dtype=gs.np_int)
+        dofs_root_link_idx = np.zeros(n_dofs, dtype=gs.np_int)
+        if self.rigid_solver.is_active:
+            for link in reversed(self.rigid_solver.links):
+                if link.parent_idx >= 0:
+                    links_subtree_end[link.parent_idx] = max(
+                        links_subtree_end[link.parent_idx], links_subtree_end[link.idx]
+                    )
+            for link in self.rigid_solver.links:
+                dofs_link_idx[link.dof_start : link.dof_end] = link.idx
+                i_root = link.idx
+                while self.rigid_solver.links[i_root].parent_idx >= 0:
+                    i_root = self.rigid_solver.links[i_root].parent_idx
+                dofs_root_link_idx[link.dof_start : link.dof_end] = i_root
+
+        # The column of each dof in the matrices of its mass block, each block holding the columns of its dofs in a row
+        dofs_mass_inv_start = np.zeros(n_dofs, dtype=gs.np_int)
+        n_mass_block_entries = 0
+        if n_dofs > 0:
+            dofs_mass_block_start = qd_to_numpy(self.rigid_solver.rigid_info.dofs_mass_block_start, transpose=True)
+            dofs_mass_block_end = qd_to_numpy(self.rigid_solver.rigid_info.dofs_mass_block_end, transpose=True)
+            for i_d in range(n_dofs):
+                if dofs_mass_block_start[i_d] == i_d:
+                    n_block_dofs = dofs_mass_block_end[i_d] - i_d
+                    dofs_mass_inv_start[i_d : i_d + n_block_dofs] = (
+                        n_mass_block_entries + n_block_dofs * np.arange(n_block_dofs) - i_d
+                    )
+                    n_mass_block_entries += n_block_dofs**2
+
+        use_material_coarse = options.enable_rigid_fem_snap_coarse_preconditioner and options.linear_solver == "pcg"
+        material_layout = None
+        if use_material_coarse:
+            if not self.fem_solver.is_active or options.max_rigid_fem_snap_constraints == 0:
+                gs.raise_exception("The SAP snap coarse preconditioner requires FEM and positive snap capacity.")
+            regions = self.fem_solver.build_material_coarse_regions()
+            tetrahedra = qd_to_numpy(self.fem_solver.fem_info.elements.el2v, transpose=True)
+            material_layout = build_material_coarse_layout(regions, tetrahedra, self.fem_solver.n_vertices)
+            activation = "all materials" if options.enable_rigid_fem_snap_coarse_all_materials else "contacting materials"
+            gs.logger.info(f"SAP PCG snap coarse enabled for {material_layout.n_groups} regions ({activation}).")
+
+        sizes = dict(
+            envs=self.n_envs_,
+            sap_coarse_regions=material_layout.n_groups if material_layout is not None else 0,
+            sap_coarse_vertices=len(material_layout.groups_vertices) if material_layout is not None else 0,
+            sap_coarse_elements=len(material_layout.groups_elements) if material_layout is not None else 0,
+            mass_block_entries=n_mass_block_entries,
+            vertices=self.fem_solver.n_vertices,
+            elements=self.fem_solver.n_elements,
+            dofs=self.rigid_solver.n_dofs,
+            links=self.rigid_solver.n_links,
+            rigid_volume_verts=n_rigid_volume_verts,
+            rigid_volume_elems=n_rigid_volume_elems,
+            fem_entities=len(entities_n_vertices),
+            vertex_chunks=n_vertex_chunks,
+            vertex_dof_chunks=n_vertex_chunks + n_dof_chunks,
+            element_chunks=n_element_chunks,
+            constraint_handlers=len(self.handlers.constraints),
+            constraint_slots=n_slots,
+            constraint_units=n_units,
+            constraint_sort_slots=sort_scratch_slots(n_slots, constraints_sort_log256) if is_device_sort else 0,
+            fem_incidence=self.n_envs_ * n_env_fem_entries,
+            link_incidence=self.n_envs_ * n_env_link_entries,
+            link_wrench_shares=n_links * n_link_wrench_shares,
+            sap_env_contacts=sum([handler.max_contact_pairs // self.n_envs_ for handler in self.handlers.contacts]),
+            chain_slots=qd.cfg.cpu_max_num_threads * 2 * n_chain_dofs_max,
+        )
+        precision = np.finfo(gs.np_float).eps
+        self.sap_data = SAPData(
+            sizes=sizes,
+            values=dict(
+                sap_info=dict(
+                    n_vertex_chunks=n_vertex_chunks,
+                    n_element_chunks=n_element_chunks,
+                    n_env_fem_entries=n_env_fem_entries,
+                    n_env_link_entries=n_env_link_entries,
+                    constraints_key_shift=key_bits,
+                    constraints_env_shift=key_bits + handler_bits,
+                    n_rigid_trees=n_rigid_trees,
+                    patches_body_bits=patches_body_bits,
+                    patches_handler_shift=2 * patches_body_bits,
+                    patches_env_shift=2 * patches_body_bits + handler_bits,
+                    n_chain_dofs=n_chain_dofs_max,
+                    ground_geom_idx=ground_geom_idx,
+                    substep_dt=self.sim.substep_dt,
+                    dt2=self.sim.substep_dt**2,
+                    n_newton_iterations=options.n_sap_iterations,
+                    n_pcg_iterations=options.n_pcg_iterations,
+                    n_linesearch_iterations=options.n_linesearch_iterations,
+                    convergence_atol=self._sap_convergence_atol,
+                    convergence_rtol=self._sap_convergence_rtol,
+                    taud=options.sap_taud,
+                    sigma=options.sap_sigma,
+                    beta_factor=options.sap_beta**2 / (4.0 * math.pi**2),
+                    # A residual of the conjugate gradient below the precision of the simulation is round-off, iterating
+                    # on which makes its products underflow.
+                    pcg_threshold=max(options.pcg_threshold, precision**2),
+                    linesearch_ftol=options.linesearch_ftol,
+                    linesearch_max_step_size=options.linesearch_max_step_size,
+                    linesearch_cost_atol=LINESEARCH_COST_ATOL,
+                    linesearch_cost_rtol=LINESEARCH_COST_RTOL * precision / np.finfo(np.float64).eps,
+                    hydroelastic_stiffness=options.hydroelastic_stiffness,
+                    rigid_floor_vert_stiffness=RIGID_FLOOR_VERT_STIFFNESS,
+                    contact_gradient_rtol=CONTACT_GRADIENT_RTOL * precision,
+                    coarse_pivot_rtol=COARSE_PIVOT_RTOL * precision,
+                    contact_area_min=CONTACT_AREA_MIN,
+                    contact_stiffness_min=CONTACT_STIFFNESS_MIN,
+                    contact_separation_max=CONTACT_SEPARATION_MAX,
+                    cap_residual_max=CAP_RESIDUAL_MAX,
+                    stiction_tolerance=options.stiction_tolerance,
+                    precision=precision,
+                )
+            ),
+            env_first={
+                (
+                    SAPData.sap_state.fem_vertices,
+                    SAPData.sap_state.vertices_dofs_partials,
+                    SAPData.sap_state.elements_partials,
+                    SAPData.sap_state.fem_corner_forces,
+                    SAPData.sap_state.constraint_order.fem_incidence_start,
+                    SAPData.sap_state.constraint_order.link_incidence_start,
+                    SAPData.sap_state.rigid_mass_inv,
+                    SAPData.sap_state.rigid_hessian,
+                ): True,
+            },
+            unused=dict(
+                fem=not self.fem_solver.is_active,
+                rigid=not self.rigid_solver.is_active,
+                fem_pressure=not self._has_fem_pressure,
+                rigid_volume=not self._rigid_compliant,
+                tet_tables=not has_tet_tables,
+                link_constraints=not has_link_constraints,
+                host_sort=is_device_sort,
+                device_sort=not is_device_sort,
+                lagged_friction=not self._enable_lagged_friction,
+                chain_scratch=chain_storage != ChainStorage.SCRATCH,
+                solver_health=not options.enable_completed_solver_health,
+                fem_predictor=not self.fem_solver.options.enable_sap_free_motion_predictor,
+                material_coarse=not use_material_coarse,
+            ),
+        )
+        self.sap_state, self.sap_info = self.sap_data.sap_state, self.sap_data.sap_info
+        sap_info = self.sap_info
+        if material_layout is not None:
+            regions = sap_info.material_regions
+            regions.groups_vertex_start.from_numpy(material_layout.groups_vertex_start)
+            regions.groups_vertices.from_numpy(material_layout.groups_vertices)
+            regions.groups_element_start.from_numpy(material_layout.groups_element_start)
+            regions.groups_elements.from_numpy(material_layout.groups_elements)
+            regions.groups_element_support.from_numpy(material_layout.groups_element_support)
+            regions.vertices_group_start.from_numpy(material_layout.vertices_group_start)
+            regions.vertices_groups.from_numpy(material_layout.vertices_groups)
+            regions.vertices_preferred_group.from_numpy(material_layout.vertices_preferred_group)
+        if self._has_fem_pressure:
+            sap_info.fem_pressure.from_numpy(np.concatenate(fem_pressure, dtype=gs.np_float))
+        if self._rigid_compliant:
+            sap_info.rigid_volume_verts_rest.from_numpy(np.concatenate(rigid_volume["verts"], dtype=gs.np_float))
+            sap_info.rigid_volume_verts_geom_idx.from_numpy(np.concatenate(rigid_volume["verts_geom_idx"]))
+            sap_info.rigid_pressure_field.from_numpy(np.concatenate(rigid_volume["pressure_field"], dtype=gs.np_float))
+            sap_info.rigid_volume_elems.from_numpy(np.concatenate(rigid_volume["elems"], dtype=gs.np_int))
+            sap_info.rigid_volume_elems_geom_idx.from_numpy(rigid_volume_elems_geom_idx)
+            kernel_compute_rigid_pressure_gradient_rest(sap_info)
+        if has_tet_tables:
+            sap_info.marching_tets_edge_table.from_numpy(np.array(MARCHING_TETS_EDGE_TABLE, dtype=gs.np_int))
+            sap_info.tet_edges.from_numpy(np.array(TET_EDGES, dtype=gs.np_int))
+        if self.fem_solver.is_active:
+            sap_info.chunks_vertex_start.from_numpy(np.array(chunks_vertex_start, dtype=gs.np_int))
+            sap_info.chunks_vertex_end.from_numpy(np.array(chunks_vertex_end, dtype=gs.np_int))
+            sap_info.entities_chunk_start.from_numpy(np.array(entities_chunk_start, dtype=gs.np_int))
+            sap_info.fem_vertices_entity_idx.from_numpy(
+                np.repeat(np.arange(len(entities_n_vertices), dtype=gs.np_int), entities_n_vertices)
+            )
+            sap_info.fem_corners_rank.from_numpy(
+                np.argsort(qd_to_numpy(self.fem_solver.fem_info.vertices_corners_idx), kind="stable").astype(
+                    gs.np_int, copy=False
+                )
+            )
+        if n_dofs > 0:
+            sap_info.dofs_mass_inv_start.from_numpy(dofs_mass_inv_start)
+        if has_link_constraints:
+            sap_info.links_subtree_end.from_numpy(links_subtree_end)
+            sap_info.dofs_link_idx.from_numpy(dofs_link_idx)
+            sap_info.dofs_root_link_idx.from_numpy(dofs_root_link_idx)
+        sap_info.handlers_slot_start.from_numpy(handlers_slot_start.astype(gs.np_int))
+        self.sap_config = SAPConfig(
+            has_fem=self.fem_solver.is_active,
+            has_rigid=self.rigid_solver.is_active and self.rigid_solver.n_dofs > 0,
+            has_link_equalities=self._has_link_equalities,
+            has_joint_equalities=self._has_joint_equalities,
+            has_fem_contacts=n_env_fem_entries > 0,
+            use_fem_free_motion_predictor=self.fem_solver.options.enable_sap_free_motion_predictor,
+            use_material_coarse=use_material_coarse,
+            use_all_materials=options.enable_rigid_fem_snap_coarse_all_materials,
+            has_link_constraints=has_link_constraints,
+            enable_lagged_friction=self._enable_lagged_friction,
+            enable_completed_solver_health=options.enable_completed_solver_health,
+            batch_links_info=self.rigid_solver.options.batch_links_info,
+            enable_cooperative_kernels=enable_cooperative_kernels,
+            chain_storage=chain_storage,
+            n_max_chain_dofs=n_max_chain_dofs,
+            constraints_sort_end_bit=constraints_sort_end_bit,
+            constraints_sort_log256=constraints_sort_log256,
+            patches_sort_end_bit=patches_sort_end_bit,
+        )
+
+        # The errors of each env, raised at the beginning of the next step (see 'ErrnoMixin.register_errors')
+        self.build_errno(self.n_envs_)
+
+        def report_overflow(code: SAPErrorCode) -> str:
+            # One error flag serves every handler of a kind of contact, so the message reads the counts of the last
+            # detection to name the handler and the environment past their capacity.
+            option = "max_contacts" if code == SAPErrorCode.OVERFLOW_CONTACTS else "max_collision_pairs"
+            for contact in self.handlers.contacts:
+                if code == SAPErrorCode.OVERFLOW_QUERY_RESULTS:
+                    if not contact.has_query:
+                        continue
+                    envs_n = contact.query_results.trees_count
+                    n_max = contact.query_results.triplets.shape[0] // self.n_envs_
+                    what = "box overlaps in its query before testing them as collision pairs"
+                elif code == SAPErrorCode.OVERFLOW_CANDIDATE_CONTACTS:
+                    if not contact.has_candidates:
+                        continue
+                    envs_n, n_max = (
+                        contact.contact_candidates.envs_n_candidates,
+                        contact.max_contact_candidates // self.n_envs_,
+                    )
+                    what = "collision pairs"
+                else:
+                    envs_n, n_max = contact.contact_pairs.envs_n_pairs, contact.max_contact_pairs // self.n_envs_
+                    what = "contacts"
+                envs_n = qd_to_numpy(envs_n)
+                (envs_idx,) = np.nonzero(envs_n > n_max)
+                if envs_idx.size > 0:
+                    return (
+                        f"SAP {type(contact).__name__} needs {envs_n[envs_idx[0]]} {what} in environment "
+                        f"{envs_idx[0]}, beyond its capacity of {n_max}. Please increase the value of "
+                        f"{type(self).__name__}'s option '{option}'."
+                    )
+            return (
+                "Exceeding a capacity of the SAP contacts in an environment. Please increase the value of "
+                f"{type(self).__name__}'s option '{option}'."
+            )
+
+        self.register_errors(
+            self.sap_data.errno,
+            {
+                SAPErrorCode.OVERFLOW_QUERY_RESULTS: functools.partial(
+                    report_overflow, SAPErrorCode.OVERFLOW_QUERY_RESULTS
+                ),
+                SAPErrorCode.OVERFLOW_CANDIDATE_CONTACTS: functools.partial(
+                    report_overflow, SAPErrorCode.OVERFLOW_CANDIDATE_CONTACTS
+                ),
+                SAPErrorCode.OVERFLOW_CONTACTS: functools.partial(report_overflow, SAPErrorCode.OVERFLOW_CONTACTS),
+                SAPErrorCode.INVALID_SOLVE: lambda: (
+                    "SAP solve stopped at its Newton iteration cap with a residual |gradient| / max(|momentum|, "
+                    f"|impulse|) of {CAP_RESIDUAL_MAX} or more on a kinematic tree or FEM entity, which leaves its "
+                    f"velocities meaningless. Please increase the value of {type(self).__name__}'s option "
+                    "'n_sap_iterations'."
+                ),
+            },
+        )
+
+        # The tree of the FEM surface tets, which the FEM self contacts and the rigid-FEM contacts query, the contact
+        # kernel taking it as an argument, so a scene without these contacts holds placeholders.
+        has_fem_tet_tree = self._has_fem_tet_contact or self._has_rigid_fem_contact
+        n_tets = self.fem_solver.n_surface_elements if has_fem_tet_tree else 0
+        self.fem_surface_tet_bvh_state, self.fem_surface_tet_bvh_config = get_bvh_data(
+            self.n_envs_, n_tets, is_active=has_fem_tet_tree
+        )
+        if rigid_fem_faces_range is not None:
+            ground_height = None
+            if ground_geom_idx >= 0:
+                heights = self.rigid_solver.get_geoms_pos(ground_geom_idx)[..., 0, 2].reshape(-1)
+                if (heights - heights[0]).abs().max().item() <= gs.EPS:
+                    ground_height = float(heights[0].item())
+            self._rigid_fem_readback = RigidFEMContactReadback(
+                self.rigid_solver.entities,
+                self.rigid_solver.geoms,
+                self.fem_solver.entities,
+                rigid_fem_faces_range,
+                n_faces=self.rigid_solver.n_faces,
+                n_elements=self.fem_solver.n_elements,
+                capacity=0 if rigid_fem is None else rigid_fem.max_contact_pairs,
+                ground_height=ground_height,
+                substep_dt=float(self.sim.substep_dt),
+            )
+        if fem_self is not None:
+            self._fem_fem_readback = FEMFEMContactReadback(
+                self.fem_solver.entities, fem_self.contact_pairs, fem_self.max_contact_pairs, float(self.sim.substep_dt)
+            )
+        self._is_built = True
+
+    def destroy(self) -> None:
+        self._rigid_fem_readback = None
+        self._fem_fem_readback = None
+        self._last_completed_solver_health = None
+        for solver in self._direct_solvers:
+            solver.close()
+        self._direct_solvers = ()
+        self._is_built = False
 
     def reset(self, envs_idx=None):
-        if self.rigid_fem_snap is not None:
-            self.rigid_fem_snap.clear()
-        self._rigid_fem_contact_completed = None
         self._last_completed_solver_health = None
-        if self._enable_fem_self_tet_contact:
-            self.fem_self_tet_contact.completed_substep = None
-        self._last_contact_overflow = False
-        self._legacy_sap_health_fields = None
-        self._post_final_sap_health_fields = None
-        self.has_active_joint_limit = False
-        if self.contact_schur is not None:
-            self.contact_schur.reset()
+        # The coupler's reported state is restored before restart. Runtime snap attachments belong to the old rollout.
+        if self._rigid_fem_readback is not None:
+            self._rigid_fem_readback.reset()
+        if self._fem_fem_readback is not None:
+            self._fem_fem_readback.reset()
+        if self.handlers.rigid_fem_snap is not None:
+            self.handlers.rigid_fem_snap.clear()
 
-    def _init_tet_tables(self):
-        # Lookup table for marching tetrahedra edges
-        self.MarchingTetsEdgeTable = qd.field(gs.qd_ivec4, shape=len(MARCHING_TETS_EDGE_TABLE))
-        self.MarchingTetsEdgeTable.from_numpy(np.array(MARCHING_TETS_EDGE_TABLE, dtype=gs.np_int))
+    @gs.assert_built
+    def get_last_completed_solver_health(self):
+        if not self.options.enable_completed_solver_health:
+            raise SolverHealthUnavailableError("Set SAPCouplerOptions.enable_completed_solver_health.")
+        if self._last_completed_solver_health is None:
+            raise SolverHealthNotReadyError("No physical SAP substep has completed.")
+        return self._last_completed_solver_health
 
-        self.TetEdges = qd.field(gs.qd_ivec2, shape=(len(TET_EDGES),))
-        self.TetEdges.from_numpy(np.array(TET_EDGES, dtype=gs.np_int))
+    def finalize_completed_solver_health(self, *, fem_safety_extrema=None):
+        state = self.sap_state
+        envs = state.envs
+        use_pcg = self.options.linear_solver == "pcg"
+        use_contact_patch = self.options.enable_rigid_fem_contact_patch_preconditioner
+        sap_active = tuple(map(bool, qd_to_numpy(envs.is_active)))
+        linesearch_active = tuple(map(bool, qd_to_numpy(envs.is_linesearch_active)))
+        norms = np.sqrt(qd_to_numpy(envs.health_norms)).astype(np.float64)
+        pcg_active = np.zeros(self.n_envs_, dtype=bool)
+        pcg_residual = np.zeros(self.n_envs_, dtype=np.float64)
+        pcg_rtz = np.zeros(self.n_envs_, dtype=np.float64)
+        pcg_exhausted = qd_to_numpy(envs.health_pcg_exhausted)
+        if use_contact_patch:
+            pcg_exhausted = np.zeros(self.n_envs_, dtype=bool)
+            for i_b, solver in enumerate(self._direct_solvers):
+                health = solver.patch_health
+                if health is not None:
+                    pcg_active[i_b] = not health.converged
+                    pcg_residual[i_b] = health.residual_squared
+                    pcg_rtz[i_b] = health.rtz
+                    pcg_exhausted[i_b] = health.budget_exhausted
+        elif use_pcg:
+            pcg_started = qd_to_numpy(envs.health_pcg_started)
+            pcg_active = pcg_started & qd_to_numpy(envs.is_pcg_active)
+            if self.sap_config.has_fem:
+                fem_r = qd_to_numpy(state.fem_vertices.r, transpose=True).astype(np.float64)
+                pcg_residual += np.square(fem_r).sum(axis=(1, 2))
+            if self.sap_config.has_rigid:
+                rigid_r = qd_to_numpy(state.rigid_dofs.r, transpose=True).astype(np.float64)
+                pcg_residual += np.square(rigid_r).sum(axis=1)
+            pcg_residual[~pcg_started] = 0.0
+            pcg_rtz = qd_to_numpy(envs.health_pcg_rtz)
 
-    def _init_hydroelastic_fem_fields_and_info(self):
-        self.fem_pressure = qd.field(gs.qd_float, shape=(self.fem_solver.n_vertices))
-        fem_pressure_np = np.concatenate([fem_entity.pressure_field_np for fem_entity in self.fem_solver.entities])
-        self.fem_pressure.from_numpy(fem_pressure_np)
-        self.fem_pressure_gradient = qd.field(gs.qd_vec3, shape=(self.fem_solver._B, self.fem_solver.n_elements))
+        n_pairs = 0
+        max_penetration = None
+        handler = self.handlers.rigid_fem
+        if handler is not None:
+            pairs = handler.contact_pairs
+            n_pairs = int(pairs.n_pairs[None])
+            if n_pairs:
+                gaps = qd_to_numpy(pairs.contact_info.phi0)[:n_pairs]
+                max_penetration = float(np.maximum(-gaps, 0.0).max())
 
-    def _init_hydroelastic_rigid_fields_and_info(self):
-        rigid_volume_verts = []
-        rigid_volume_elems = []
-        rigid_volume_verts_geom_idx = []
-        rigid_volume_elems_geom_idx = []
-        rigid_pressure_field = []
-        offset = 0
-        for geom in self.rigid_solver.geoms:
-            if geom.contype or geom.conaffinity:
-                if geom.type == gs.GEOM_TYPE.PLANE:
-                    gs.raise_exception("Primitive plane not supported as user-specified collision geometries.")
-                volume = geom.get_trimesh().volume
-                tet_cfg = {"nobisect": False, "maxvolume": volume / 100}
-                mesh_verts, mesh_elems, _uvs = eu.mesh_to_elements(file=geom.get_trimesh(), tet_cfg=tet_cfg)
-                verts, elems = eu.split_all_surface_tets(mesh_verts, mesh_elems)
-                rigid_volume_verts.append(verts)
-                rigid_volume_elems.append(elems + offset)
-                rigid_volume_verts_geom_idx.append(np.full(len(verts), geom.idx, dtype=gs.np_int))
-                rigid_volume_elems_geom_idx.append(np.full(len(elems), geom.idx, dtype=gs.np_int))
-                signed_distance, *_ = igl.signed_distance(verts, geom.init_verts, geom.init_faces)
-                signed_distance = signed_distance.astype(gs.np_float, copy=False)
+        overflow_mask = (
+            SAPErrorCode.OVERFLOW_CANDIDATE_CONTACTS | SAPErrorCode.OVERFLOW_CONTACTS
+            | SAPErrorCode.OVERFLOW_QUERY_RESULTS
+        )
+        overflow = bool(np.any(qd_to_numpy(self.sap_data.errno) & int(overflow_mask)))
+        direct_health = {}
+        if self._health_schur_step is not None:
+            direct_health = dict(
+                contact_schur_sap_iterations_by_batch=(self._health_schur_iterations,),
+                contact_schur_final_original_momentum_norm_by_batch=(float(norms[0, VertexDofSum.GRADIENT_NORM]),),
+                contact_schur_sap_converged_by_batch=(not sap_active[0],),
+                contact_schur_rows_by_batch=(self._health_schur_step.rows,),
+                contact_schur_true_residual_norm_by_batch=(self._health_schur_step.residual_norm,),
+                contact_schur_linear_converged_by_batch=(self._health_schur_step.converged,),
+            )
 
-                distance_unsigned = np.abs(signed_distance)
-                distance_max = np.max(distance_unsigned)
-                if distance_max < gs.EPS:
-                    gs.raise_exception(
-                        f"Pressure field max distance is too small: {distance_max}. "
-                        "This might be due to a mesh having no internal vertices."
-                    )
-                pressure_field_np = distance_unsigned / distance_max * self._hydroelastic_stiffness
-                rigid_pressure_field.append(pressure_field_np)
-                offset += len(verts)
-        if not rigid_volume_verts:
-            gs.raise_exception("No rigid collision geometries found.")
-        rigid_volume_verts_np = np.concatenate(rigid_volume_verts, axis=0, dtype=gs.np_float)
-        rigid_volume_elems_np = np.concatenate(rigid_volume_elems, axis=0, dtype=gs.np_int)
-        rigid_volume_verts_geom_idx_np = np.concatenate(rigid_volume_verts_geom_idx, axis=0, dtype=gs.np_int)
-        rigid_volume_elems_geom_idx_np = np.concatenate(rigid_volume_elems_geom_idx, axis=0, dtype=gs.np_int)
-        rigid_pressure_field_np = np.concatenate(rigid_pressure_field, axis=0, dtype=gs.np_float)
+        self._last_completed_solver_health = SAPSubstepSolverHealth(
+            global_substep_index=self.sim.cur_substep_global,
+            sim_step_index=self.sim.cur_step_global,
+            physical_dt_s=float(self.sim.substep_dt),
+            contact_solve_executed=bool(qd_to_numpy(envs.health_started).any()) if use_pcg else bool(direct_health),
+            sap_iteration_budget=self.options.n_sap_iterations,
+            pcg_iteration_budget=self.options.n_pcg_iterations if use_pcg else 0,
+            linesearch_iteration_budget=self.options.n_linesearch_iterations,
+            sap_active_by_batch=sap_active,
+            pcg_active_by_batch=tuple(map(bool, pcg_active)),
+            linesearch_active_by_batch=linesearch_active,
+            pcg_budget_exhausted_by_batch=tuple(map(bool, pcg_exhausted)),
+            linesearch_budget_exhausted_by_batch=tuple(map(bool, qd_to_numpy(envs.health_linesearch_exhausted))),
+            gradient_norm_by_batch=tuple(map(float, norms[:, VertexDofSum.GRADIENT_NORM])),
+            momentum_norm_by_batch=tuple(map(float, norms[:, VertexDofSum.MOMENTUM_NORM])),
+            impulse_norm_by_batch=tuple(map(float, norms[:, VertexDofSum.IMPULSE_NORM])),
+            pcg_residual_squared_by_batch=tuple(map(float, pcg_residual)),
+            pcg_preconditioned_residual_by_batch=tuple(map(float, pcg_rtz)),
+            sap_convergence_atol=self._sap_convergence_atol,
+            sap_convergence_rtol=self._sap_convergence_rtol,
+            pcg_threshold=float(self.sap_info.pcg_threshold[None]),
+            implicit_fem=None,
+            rigid_fem_contact_supported=self._rigid_fem_readback is not None,
+            rigid_fem_contact_pair_count=n_pairs,
+            max_rigid_fem_penetration_m=max_penetration,
+            contact_overflow=overflow,
+            unknown_rigid_fem_contact_mode=False,
+            unwhitelisted_rigid_fem_link_names=(),
+            fem_safety_extrema=fem_safety_extrema,
+            linear_solver="pcg" if use_pcg else "contact_schur",
+            **direct_health,
+        )
 
-        self.n_rigid_volume_verts = len(rigid_volume_verts_np)
-        self.n_rigid_volume_elems = len(rigid_volume_elems_np)
-        self.rigid_volume_verts_rest = qd.field(gs.qd_vec3, shape=(self.n_rigid_volume_verts,))
-        self.rigid_volume_verts_rest.from_numpy(rigid_volume_verts_np)
-        self.rigid_volume_verts = qd.field(gs.qd_vec3, shape=(self._B, self.n_rigid_volume_verts))
-        self.rigid_volume_elems = qd.field(gs.qd_ivec4, shape=(self.n_rigid_volume_elems,))
-        self.rigid_volume_elems.from_numpy(rigid_volume_elems_np)
-        self.rigid_volume_verts_geom_idx = qd.field(gs.qd_int, shape=(self.n_rigid_volume_verts,))
-        self.rigid_volume_verts_geom_idx.from_numpy(rigid_volume_verts_geom_idx_np)
-        self.rigid_volume_elems_geom_idx = qd.field(gs.qd_int, shape=(self.n_rigid_volume_elems,))
-        self.rigid_volume_elems_geom_idx.from_numpy(rigid_volume_elems_geom_idx_np)
-        # FIXME: Convert collision_pair_idx to field here because SAPCoupler cannot support ndarray/field switch yet
-        np_collision_pair_idx = self.rigid_solver.collider._collider_info.collision_pair_idx.to_numpy()
-        self.rigid_collision_pair_idx = qd.field(gs.qd_int, shape=np_collision_pair_idx.shape)
-        self.rigid_collision_pair_idx.from_numpy(np_collision_pair_idx)
-        self.rigid_pressure_field = qd.field(gs.qd_float, shape=(self.n_rigid_volume_verts,))
-        self.rigid_pressure_field.from_numpy(rigid_pressure_field_np)
-        self.rigid_pressure_gradient_rest = qd.field(gs.qd_vec3, shape=(self.n_rigid_volume_elems,))
-        self.rigid_pressure_gradient = qd.field(gs.qd_vec3, shape=(self._B, self.n_rigid_volume_elems))
-        self.rigid_compute_pressure_gradient_rest()
-        self._rigid_compliant = True
+    @gs.assert_built
+    def get_fem_fem_contacts(self):
+        """Return the completed FEM tet–tet contact rows in their stable public order."""
+        if self._fem_fem_readback is None:
+            raise RigidFEMContactUnavailableError("Scene has no SAP FEM–FEM contact subsystem.")
+        return self._fem_fem_readback.read()
 
-    @qd.kernel
-    def rigid_update_volume_verts_pressure_gradient(
-        self,
-        geoms_state: array_class.GeomsState,
+    @gs.assert_built
+    def get_rigid_fem_contacts(self):
+        """Return the latest completed rigid–FEM contacts in their public order."""
+        readback = self._rigid_fem_readback
+        if readback is None:
+            raise RigidFEMContactUnavailableError("Scene has no usable SAP rigid–FEM contact subsystem.")
+        handler = self.handlers.rigid_fem
+        return readback.read(None if handler is None else handler.contact_pairs)
+
+    @gs.assert_built
+    def get_rigid_fem_contact_ownership(self):
+        """Return the rigid faces owned by SAP rigid–FEM contact at build time."""
+        if self._rigid_fem_readback is None:
+            raise RigidFEMContactUnavailableError("Scene has no built SAP rigid–FEM ownership receipt.")
+        return self._rigid_fem_readback.ownership
+
+    @gs.assert_built
+    def add_rigid_fem_snap_constraints(
+        self, fem_entity, verts_idx_local, rigid_links, stiffness_npm, damping_time_s=0.01, env_idx=0
     ):
-        for i_b, i_v in qd.ndrange(self._B, self.n_rigid_volume_verts):
-            i_g = self.rigid_volume_verts_geom_idx[i_v]
-            pos = geoms_state.pos[i_g, i_b]
-            quat = geoms_state.quat[i_g, i_b]
-            R = gu.qd_quat_to_R(quat, gs.EPS)
-            self.rigid_volume_verts[i_b, i_v] = R @ self.rigid_volume_verts_rest[i_v] + pos
+        """Attach FEM vertices to the given links at the vertices' current positions."""
+        snap = self.handlers.rigid_fem_snap
+        if snap is None:
+            gs.raise_exception("Configure max_rigid_fem_snap_constraints before adding snap rows.")
+        return snap.add(fem_entity, verts_idx_local, rigid_links, stiffness_npm, damping_time_s, env_idx)
 
-        for i_b, i_e in qd.ndrange(self._B, self.n_rigid_volume_elems):
-            i_g = self.rigid_volume_elems_geom_idx[i_e]
-            pos = geoms_state.pos[i_g, i_b]
-            quat = geoms_state.quat[i_g, i_b]
-            R = gu.qd_quat_to_R(quat, gs.EPS)
-            self.rigid_pressure_gradient[i_b, i_e] = R @ self.rigid_pressure_gradient_rest[i_e]
+    @gs.assert_built
+    def clear_rigid_fem_snap_constraints(self, fem_entity=None):
+        """Clear every snap constraint or those of one FEM entity."""
+        if self.handlers.rigid_fem_snap is not None:
+            self.handlers.rigid_fem_snap.clear(fem_entity)
 
-    @qd.kernel
-    def rigid_compute_pressure_gradient_rest(self):
-        grad = qd.static(self.rigid_pressure_gradient_rest)
-        for i_e in range(self.n_rigid_volume_elems):
-            grad[i_e].fill(0.0)
-            for i in qd.static(range(4)):
-                i_v0 = self.rigid_volume_elems[i_e][i]
-                i_v1 = self.rigid_volume_elems[i_e][(i + 1) % 4]
-                i_v2 = self.rigid_volume_elems[i_e][(i + 2) % 4]
-                i_v3 = self.rigid_volume_elems[i_e][(i + 3) % 4]
-                pos_v0 = self.rigid_volume_verts_rest[i_v0]
-                pos_v1 = self.rigid_volume_verts_rest[i_v1]
-                pos_v2 = self.rigid_volume_verts_rest[i_v2]
-                pos_v3 = self.rigid_volume_verts_rest[i_v3]
+    @gs.assert_built
+    def get_rigid_fem_snap_constraints(self):
+        """Read the bindings and their impulses at the last completed physical substep."""
+        snap = self.handlers.rigid_fem_snap
+        if snap is None:
+            return {"rows": [], "completed_physical_substep_index": None, "substep_dt_s": None}
+        return snap.readback(self.sim.substep_dt)
 
-                e10 = pos_v0 - pos_v1
-                e12 = pos_v2 - pos_v1
-                e13 = pos_v3 - pos_v1
-
-                area_vector = e12.cross(e13)
-                signed_volume = area_vector.dot(e10)
-                if qd.abs(signed_volume) > gs.EPS:
-                    grad_i = area_vector / signed_volume
-                    grad[i_e] += grad_i * self.rigid_pressure_field[i_v0]
-
-    def _init_bvh(self):
-        if self._fem_floor_contact_type == FEMFloorContactType.TET or self._enable_fem_self_tet_contact or self._enable_rigid_fem_contact:
-            self.fem_surface_tet_aabb = AABB(self.fem_solver._B, self.fem_solver.n_surface_elements)
-            self.fem_surface_tet_bvh = FEMSurfaceTetLBVH(
-                self.fem_solver,
-                self.fem_surface_tet_aabb,
-                max_n_query_result_per_aabb=MAX_N_QUERY_RESULT_PER_AABB * 4,
-            )
-
-        if self._enable_rigid_fem_contact:
-            old_per_aabb = (
-                max(self.rigid_solver.n_faces, self.fem_solver.n_surface_elements)
-                * MAX_N_QUERY_RESULT_PER_AABB
-                // self.rigid_solver.n_faces
-            )
-            old_max_query_results = max(
-                1,
-                min(self.sim._B * self.rigid_solver.n_faces * old_per_aabb, 0x7FFFFFFF),
-            )
-            self.rigid_local_tri_bvh_forest = RigidLocalTriBVHForest(
-                self,
-                self.rigid_fem_compact_to_global_face.to_numpy(),
-                old_max_query_results,
-            )
-
-        if self.rigid_solver.is_active and self._rigid_rigid_contact_type == RigidRigidContactType.TET:
-            self.rigid_tet_aabb = AABB(self.sim._B, self.n_rigid_volume_elems)
-            self.rigid_tet_bvh = RigidTetLBVH(
-                self, self.rigid_tet_aabb, max_n_query_result_per_aabb=MAX_N_QUERY_RESULT_PER_AABB
-            )
-
-    def _init_equality_constraint(self):
-        # TODO: Handling dynamically registered weld constraints would requiere passing 'constraint_state' as input.
-        # This is not a big deal for now since only joint equality constraints are support by this coupler.
-        self.equality_constraint_handler = RigidConstraintHandler(self.sim)
-        self.equality_constraint_handler.build_constraints(
-            self.rigid_solver.equalities_info,
-            self.rigid_solver.joints_info,
-            self.rigid_solver._static_rigid_sim_config,
-        )
-
-    def _init_sap_fields(self):
-        self.batch_active = qd.field(dtype=gs.qd_bool, shape=(self.sim._B,), needs_grad=False)
-        self.batch_pcg_budget_exhausted = qd.field(dtype=gs.qd_bool, shape=(self.sim._B,), needs_grad=False)
-        self.batch_linesearch_budget_exhausted = qd.field(dtype=gs.qd_bool, shape=(self.sim._B,), needs_grad=False)
-        sap_state = qd.types.struct(
-            gradient_norm=gs.qd_float,  # norm of the gradient
-            momentum_norm=gs.qd_float,  # norm of the momentum
-            impulse_norm=gs.qd_float,  # norm of the impulse
-        )
-        self.sap_state = sap_state.field(shape=(self.sim._B,), needs_grad=False, layout=qd.Layout.SOA)
-
-    def _init_development_positive_j_feasible_step_fields(self):
-        """Allocate the narrow development-only post-SAP feasibility trace."""
-        self._development_positive_j_pre_sap_min_j = qd.field(
-            dtype=gs.qd_float, shape=(self.sim._B,), needs_grad=False
-        )
-        self._development_positive_j_trial_min_j = qd.field(
-            dtype=gs.qd_float, shape=(self.sim._B,), needs_grad=False
-        )
-        self._development_positive_j_accepted_alpha = qd.field(
-            dtype=gs.qd_float, shape=(self.sim._B,), needs_grad=False
-        )
-        self._development_positive_j_witness_tet_id = qd.field(
-            dtype=gs.qd_int, shape=(self.sim._B,), needs_grad=False
-        )
-        self._development_positive_j_schedule_min_j = qd.field(
-            dtype=gs.qd_float,
-            shape=(DEVELOPMENT_POSITIVE_J_SCHEDULE_LENGTH, self.sim._B),
-            needs_grad=False,
-        )
-
-    def _init_fem_fields(self):
-        fem_state_v = qd.types.struct(
-            v=gs.qd_vec3,  # vertex velocity
-            v_diff=gs.qd_vec3,  # difference between current and previous velocity
-            gradient=gs.qd_vec3,  # gradient vector
-            impulse=gs.qd_vec3,  # impulse vector
-        )
-
-        self.fem_state_v = fem_state_v.field(
-            shape=(self.sim._B, self.fem_solver.n_vertices), needs_grad=False, layout=qd.Layout.SOA
-        )
-        self._direct_fem_free_residual = qd.field(
-            dtype=gs.qd_vec3,
-            shape=(self.sim._B, self.fem_solver.n_vertices),
-            needs_grad=False,
-        )
-
-        pcg_fem_state_v = qd.types.struct(
-            diag3x3=gs.qd_mat3,  # diagonal 3-by-3 block of the hessian
-            prec=gs.qd_mat3,  # preconditioner
-            x=gs.qd_vec3,  # solution vector
-            r=gs.qd_vec3,  # residual vector
-            z=gs.qd_vec3,  # preconditioned residual vector
-            p=gs.qd_vec3,  # search direction vector
-            Ap=gs.qd_vec3,  # matrix-vector product
-        )
-
-        self.pcg_fem_state_v = pcg_fem_state_v.field(
-            shape=(self.sim._B, self.fem_solver.n_vertices), needs_grad=False, layout=qd.Layout.SOA
-        )
-
-        linesearch_fem_state_v = qd.types.struct(
-            x_prev=gs.qd_vec3,  # solution vector
-            dp=gs.qd_vec3,  # A @ dv
-        )
-
-        self.linesearch_fem_state_v = linesearch_fem_state_v.field(
-            shape=(self.sim._B, self.fem_solver.n_vertices), needs_grad=False, layout=qd.Layout.SOA
-        )
-
-    def _init_rigid_fields(self):
-        rigid_state_dof = qd.types.struct(
-            v=gs.qd_float,  # vertex velocity
-            v_diff=gs.qd_float,  # difference between current and previous velocity
-            mass_v_diff=gs.qd_float,  # mass weighted difference between current and previous velocity
-            gradient=gs.qd_float,  # gradient vector
-            impulse=gs.qd_float,  # impulse vector
-        )
-
-        self.rigid_state_dof = rigid_state_dof.field(
-            shape=(self.sim._B, self.rigid_solver.n_dofs), needs_grad=False, layout=qd.Layout.SOA
-        )
-
-        pcg_rigid_state_dof = qd.types.struct(
-            x=gs.qd_float,  # solution vector
-            r=gs.qd_float,  # residual vector
-            z=gs.qd_float,  # preconditioned residual vector
-            p=gs.qd_float,  # search direction vector
-            Ap=gs.qd_float,  # matrix-vector product
-        )
-
-        self.pcg_rigid_state_dof = pcg_rigid_state_dof.field(
-            shape=(self.sim._B, self.rigid_solver.n_dofs), needs_grad=False, layout=qd.Layout.SOA
-        )
-
-        linesearch_rigid_state_dof = qd.types.struct(
-            x_prev=gs.qd_float,  # solution vector
-            dp=gs.qd_float,  # A @ dv
-        )
-        self.linesearch_rigid_state_dof = linesearch_rigid_state_dof.field(
-            shape=(self.sim._B, self.rigid_solver.n_dofs), needs_grad=False, layout=qd.Layout.SOA
-        )
-
-    def _init_pcg_fields(self):
-        self.batch_pcg_active = qd.field(dtype=gs.qd_bool, shape=(self.sim._B,), needs_grad=False)
-        self._enriched_pcg_initial_rTr = qd.field(
-            dtype=gs.qd_float, shape=(self.sim._B,), needs_grad=False
-        )
-
-        pcg_state = qd.types.struct(
-            rTr=gs.qd_float,
-            rTz=gs.qd_float,
-            rTr_new=gs.qd_float,
-            rTz_new=gs.qd_float,
-            pTAp=gs.qd_float,
-            alpha=gs.qd_float,
-            beta=gs.qd_float,
-        )
-
-        self.pcg_state = pcg_state.field(shape=(self.sim._B,), needs_grad=False, layout=qd.Layout.SOA)
-
-    def _init_rigid_fem_contact_patch_preconditioner_fields(self):
-        enabled_links = tuple(
-            sorted(
-                {
-                    int(link_idx)
-                    for entry in self._rigid_fem_whitelist_receipt.entries
-                    if entry.collision_enabled
-                    for link_idx in entry.resolved_link_indices
-                }
-            )
-        )
-        if not enabled_links:
-            gs.raise_exception(
-                "The rigid--FEM contact-patch preconditioner requires at least one resolved whitelist link."
-            )
-        fem_entities = tuple(self.fem_solver.entities)
-        if not fem_entities:
-            gs.raise_exception("The rigid--FEM contact-patch preconditioner requires at least one FEM entity.")
-
-        fem_entity_by_element = np.full((self.fem_solver.n_elements,), -1, dtype=gs.np_int)
-        for entity_slot, entity in enumerate(fem_entities):
-            start = int(entity.el_start)
-            end = start + int(entity.n_elements)
-            fem_entity_by_element[start:end] = entity_slot
-        if np.any(fem_entity_by_element < 0):
-            gs.raise_exception("FEM entity element ranges do not cover every SAP FEM element.")
-
-        link_slot_by_global_link = np.full((self.rigid_solver.n_links,), -1, dtype=gs.np_int)
-        for link_slot, link_idx in enumerate(enabled_links):
-            link_slot_by_global_link[link_idx] = link_slot
-
-        self._rigid_fem_contact_patch_enabled_link_indices = enabled_links
-        self._rigid_fem_contact_patch_n_enabled_links = len(enabled_links)
-        self._rigid_fem_contact_patch_n_templates = len(fem_entities) * len(enabled_links)
-        n_patches = self._rigid_fem_contact_patch_n_templates
-
-        self.rigid_fem_contact_patch_fem_entity_by_element = qd.field(
-            dtype=gs.qd_int, shape=(self.fem_solver.n_elements,), needs_grad=False
-        )
-        self.rigid_fem_contact_patch_fem_entity_by_element.from_numpy(fem_entity_by_element)
-        self.rigid_fem_contact_patch_link_slot_by_global_link = qd.field(
-            dtype=gs.qd_int, shape=(self.rigid_solver.n_links,), needs_grad=False
-        )
-        self.rigid_fem_contact_patch_link_slot_by_global_link.from_numpy(link_slot_by_global_link)
-
-        mat6 = qd.types.matrix(6, 6, gs.qd_float)
-        patch_shape = (self._B, n_patches)
-        self.rigid_fem_contact_patch_active_row_count = qd.field(gs.qd_int, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_centroid = qd.field(gs.qd_vec3, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_rank = qd.field(gs.qd_int, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_retained_mask = qd.field(gs.qd_int, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_usable = qd.field(gs.qd_bool, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_q0_max_norm_sqr = qd.field(
-            gs.qd_float, shape=patch_shape, needs_grad=False
-        )
-        self.rigid_fem_contact_patch_transform = qd.field(mat6, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_coarse_matrix = qd.field(mat6, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_coarse_inverse = qd.field(mat6, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_raw_rhs = qd.field(gs.qd_vec6, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_transformed_rhs = qd.field(gs.qd_vec6, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_coarse_coeff = qd.field(gs.qd_vec6, shape=patch_shape, needs_grad=False)
-        self.rigid_fem_contact_patch_raw_coeff = qd.field(gs.qd_vec6, shape=patch_shape, needs_grad=False)
-
-        self.rigid_fem_contact_patch_raw_fem = qd.field(
-            gs.qd_vec3, shape=(self._B, self.fem_solver.n_vertices, 6), needs_grad=False
-        )
-        self.rigid_fem_contact_patch_raw_rigid = qd.field(
-            gs.qd_float, shape=(self._B, self.rigid_solver.n_dofs, 6), needs_grad=False
-        )
-        self.rigid_fem_contact_patch_q_fem = qd.field(
-            gs.qd_vec3,
-            shape=(self._B, n_patches, self.fem_solver.n_vertices, 6),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_patch_q_rigid = qd.field(
-            gs.qd_float,
-            shape=(self._B, n_patches, self.rigid_solver.n_dofs, 6),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_patch_hq_fem = qd.field(
-            gs.qd_vec3,
-            shape=(self._B, n_patches, self.fem_solver.n_vertices, 6),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_patch_hq_rigid = qd.field(
-            gs.qd_float,
-            shape=(self._B, n_patches, self.rigid_solver.n_dofs, 6),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_patch_correction_load_fem = qd.field(
-            gs.qd_vec3, shape=(self._B, self.fem_solver.n_vertices), needs_grad=False
-        )
-        self.rigid_fem_contact_patch_correction_load_rigid = qd.field(
-            gs.qd_float, shape=(self._B, self.rigid_solver.n_dofs), needs_grad=False
-        )
-        self.rigid_fem_contact_patch_reduction = qd.field(gs.qd_float, shape=(self._B,), needs_grad=False)
-
-        self.rigid_fem_contact_patch_health_seen = qd.field(gs.qd_bool, shape=(self._B,), needs_grad=False)
-        self.rigid_fem_contact_patch_min_active_count = qd.field(gs.qd_int, shape=(self._B,), needs_grad=False)
-        self.rigid_fem_contact_patch_min_rank = qd.field(gs.qd_int, shape=(self._B,), needs_grad=False)
-        self.rigid_fem_contact_patch_max_rank = qd.field(gs.qd_int, shape=(self._B,), needs_grad=False)
-        self.rigid_fem_contact_patch_all_coarse_finite = qd.field(
-            gs.qd_bool, shape=(self._B,), needs_grad=False
-        )
-
-    def _init_rigid_fem_contact_tet_schwarz_preconditioner_fields(self):
-        element_vertices = np.full((self.fem_solver.n_elements, 4), -1, dtype=np.int32)
-        surface_element_parts = []
-        for entity in self.fem_solver.entities:
-            local_elements = np.asarray(entity.elems, dtype=np.int64)
-            if local_elements.shape != (entity.n_elements, 4):
-                gs.raise_exception("Contact-tet Schwarz requires four-node volumetric FEM elements.")
-            global_elements = local_elements + int(entity.v_start)
-            start = int(entity.el_start)
-            stop = start + int(entity.n_elements)
-            element_vertices[start:stop] = global_elements.astype(np.int32, copy=False)
-
-            owners = np.asarray(entity.surface_triangle_tet_indices, dtype=np.int64)
-            if owners.shape != (entity.n_surfaces,) or np.any((owners < 0) | (owners >= entity.n_elements)):
-                gs.raise_exception("Contact-tet Schwarz received invalid FEM surface-triangle owners.")
-            surface_element_parts.append(owners + start)
-
-        if np.any(element_vertices < 0) or np.any(element_vertices >= self.fem_solver.n_vertices):
-            gs.raise_exception("Contact-tet Schwarz FEM element topology is incomplete or out of range.")
-        if any(len(set(map(int, row))) != 4 for row in element_vertices):
-            gs.raise_exception("Contact-tet Schwarz requires four distinct vertices per tetrahedron.")
-        if not surface_element_parts:
-            gs.raise_exception("Contact-tet Schwarz requires at least one FEM surface tetrahedron.")
-
-        surface_elements = np.unique(np.concatenate(surface_element_parts)).astype(np.int32, copy=False)
-        solver_surface_elements = np.asarray(self.fem_solver.surface_elements.to_numpy(), dtype=np.int64)
-        surface_element_set = set(map(int, surface_elements))
-        missing = sorted(set(map(int, solver_surface_elements)) - surface_element_set)
-        if missing:
-            gs.raise_exception(
-                "Contact-tet Schwarz surface-owner topology does not cover every solver surface element; "
-                f"first missing element is {missing[0]}."
-            )
-
-        surface_slot_by_element = np.full((self.fem_solver.n_elements,), -1, dtype=np.int32)
-        surface_slot_by_element[surface_elements] = np.arange(len(surface_elements), dtype=np.int32)
-        block_vertices = element_vertices[surface_elements]
-
-        incidence_by_vertex = [[] for _ in range(self.fem_solver.n_vertices)]
-        for element_idx, vertices in enumerate(element_vertices):
-            for corner, vertex_idx in enumerate(vertices):
-                incidence_by_vertex[int(vertex_idx)].append((element_idx, corner))
-        incident_offsets = np.zeros((self.fem_solver.n_vertices + 1,), dtype=np.int32)
-        for vertex_idx, incidence in enumerate(incidence_by_vertex):
-            incident_offsets[vertex_idx + 1] = incident_offsets[vertex_idx] + len(incidence)
-        incident_elements = np.empty((4 * self.fem_solver.n_elements,), dtype=np.int32)
-        incident_corners = np.empty((4 * self.fem_solver.n_elements,), dtype=np.int32)
-        cursor = 0
-        for incidence in incidence_by_vertex:
-            for element_idx, corner in incidence:
-                incident_elements[cursor] = element_idx
-                incident_corners[cursor] = corner
-                cursor += 1
-        if cursor != 4 * self.fem_solver.n_elements:
-            gs.raise_exception("Contact-tet Schwarz vertex incidence topology is incomplete.")
-
-        self._rigid_fem_contact_tet_schwarz_n_blocks = len(surface_elements)
-        n_blocks = self._rigid_fem_contact_tet_schwarz_n_blocks
-        n_links = self._rigid_fem_contact_patch_n_enabled_links
-        n_pair_keys = n_blocks * n_links
-        max_active_pairs = self.rigid_fem_contact.max_contact_pairs
-        self._rigid_fem_contact_tet_schwarz_n_pair_keys = n_pair_keys
-        self._rigid_fem_contact_tet_schwarz_max_active_pairs = max_active_pairs
-        self.rigid_fem_contact_tet_schwarz_surface_element_by_slot = qd.field(
-            gs.qd_int, shape=(n_blocks,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_surface_element_by_slot.from_numpy(surface_elements)
-        self.rigid_fem_contact_tet_schwarz_surface_slot_by_element = qd.field(
-            gs.qd_int, shape=(self.fem_solver.n_elements,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_surface_slot_by_element.from_numpy(surface_slot_by_element)
-        self.rigid_fem_contact_tet_schwarz_block_vertices = qd.field(
-            gs.qd_int, shape=(n_blocks, 4), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_block_vertices.from_numpy(block_vertices)
-        self.rigid_fem_contact_tet_schwarz_incident_offsets = qd.field(
-            gs.qd_int, shape=(self.fem_solver.n_vertices + 1,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_incident_offsets.from_numpy(incident_offsets)
-        self.rigid_fem_contact_tet_schwarz_incident_elements = qd.field(
-            gs.qd_int, shape=(4 * self.fem_solver.n_elements,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_incident_elements.from_numpy(incident_elements)
-        self.rigid_fem_contact_tet_schwarz_incident_corners = qd.field(
-            gs.qd_int, shape=(4 * self.fem_solver.n_elements,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_incident_corners.from_numpy(incident_corners)
-        self.rigid_fem_contact_tet_schwarz_enabled_link_by_slot = qd.field(
-            gs.qd_int, shape=(n_links,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_enabled_link_by_slot.from_numpy(
-            np.asarray(self._rigid_fem_contact_patch_enabled_link_indices, dtype=np.int32)
-        )
-
-        self.rigid_fem_contact_tet_schwarz_batch_active = qd.field(
-            gs.qd_bool, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_pair_mark = qd.field(
-            gs.qd_bool, shape=(self._B, n_pair_keys), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_tet_active = qd.field(
-            gs.qd_bool, shape=(self._B, n_blocks), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_active = qd.field(
-            gs.qd_bool, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_active_pair_count = qd.field(
-            gs.qd_int, shape=(), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_pair_compaction_valid = qd.field(
-            gs.qd_bool, shape=(), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_pair_batch = qd.field(
-            gs.qd_int, shape=(max_active_pairs,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_pair_surface_slot = qd.field(
-            gs.qd_int, shape=(max_active_pairs,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_pair_link_slot = qd.field(
-            gs.qd_int, shape=(max_active_pairs,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_basis_valid = qd.field(
-            gs.qd_bool, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_factor_valid = qd.field(
-            gs.qd_bool, shape=(max_active_pairs,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_pair_active_dimension = qd.field(
-            gs.qd_int, shape=(max_active_pairs,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_pair_min_pivot = qd.field(
-            gs.qd_float, shape=(max_active_pairs,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_tet_packed_hff = qd.field(
-            gs.qd_float,
-            shape=(self._B, n_blocks, CONTACT_TET_SCHWARZ_PACKED_SIZE),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_tet_schwarz_packed_factor = qd.field(
-            gs.qd_float,
-            shape=(max_active_pairs, CONTACT_TET_SCHWARZ_PAIR_PACKED_SIZE),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_tet_schwarz_vertex_multiplicity = qd.field(
-            gs.qd_int, shape=(self._B, self.fem_solver.n_vertices), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_multiplicity = qd.field(
-            gs.qd_int, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_work = qd.field(
-            gs.qd_float,
-            shape=(max_active_pairs, CONTACT_TET_SCHWARZ_PAIR_DIMENSION),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_tet_schwarz_link_rank = qd.field(
-            gs.qd_int, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_retained_mask = qd.field(
-            gs.qd_int, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_basis_rigid = qd.field(
-            gs.qd_float,
-            shape=(self._B, n_links, self.rigid_solver.n_dofs, CONTACT_TET_SCHWARZ_LINK_DIMENSION),
-            needs_grad=False,
-        )
-        mat6 = qd.types.matrix(6, 6, gs.qd_float)
-        self.rigid_fem_contact_tet_schwarz_link_delassus = qd.field(
-            mat6, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_twist_basis = qd.field(
-            mat6, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_reduced_factor = qd.field(
-            gs.qd_float,
-            shape=(self._B, n_links, CONTACT_TET_SCHWARZ_LINK_PACKED_SIZE),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_tet_schwarz_link_hg_fem = qd.field(
-            gs.qd_vec3,
-            shape=(
-                self._B,
-                n_links,
-                self.fem_solver.n_vertices,
-                CONTACT_TET_SCHWARZ_LINK_DIMENSION,
-            ),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_tet_schwarz_link_hg_rigid = qd.field(
-            gs.qd_float,
-            shape=(
-                self._B,
-                n_links,
-                self.rigid_solver.n_dofs,
-                CONTACT_TET_SCHWARZ_LINK_DIMENSION,
-            ),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_tet_schwarz_link_hg_invalid = qd.field(
-            gs.qd_int,
-            shape=(self._B, n_links, CONTACT_TET_SCHWARZ_LINK_DIMENSION),
-            needs_grad=False,
-        )
-        self.rigid_fem_contact_tet_schwarz_link_q0_max_norm_sqr = qd.field(
-            gs.qd_float, shape=(self._B, n_links), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_link_reduction = qd.field(
-            gs.qd_float, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_p0_fem = qd.field(
-            gs.qd_vec3, shape=(self._B, self.fem_solver.n_vertices), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_p0_rigid = qd.field(
-            gs.qd_float, shape=(self._B, self.rigid_solver.n_dofs), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_saved_p_fem = qd.field(
-            gs.qd_vec3, shape=(self._B, self.fem_solver.n_vertices), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_saved_p_rigid = qd.field(
-            gs.qd_float, shape=(self._B, self.rigid_solver.n_dofs), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_health_seen = qd.field(
-            gs.qd_bool, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_min_active_block_count = qd.field(
-            gs.qd_int, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_max_vertex_overlap = qd.field(
-            gs.qd_int, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_max_link_overlap = qd.field(
-            gs.qd_int, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_max_link_rank = qd.field(
-            gs.qd_int, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_min_factor_pivot = qd.field(
-            gs.qd_float, shape=(self._B,), needs_grad=False
-        )
-        self.rigid_fem_contact_tet_schwarz_all_factors_valid = qd.field(
-            gs.qd_bool, shape=(self._B,), needs_grad=False
-        )
-
-    def _init_linesearch_fields(self):
-        self.batch_linesearch_active = qd.field(dtype=gs.qd_bool, shape=(self.sim._B,), needs_grad=False)
-
-        linesearch_state = qd.types.struct(
-            prev_energy=gs.qd_float,
-            energy=gs.qd_float,
-            step_size=gs.qd_float,
-            m=gs.qd_float,
-            dell_dalpha=gs.qd_float,  # first derivative of the total energy w.r.t. alpha
-            d2ellA_dalpha2=gs.qd_float,  # second derivative of the dynamic energy w.r.t. alpha
-            d2ell_dalpha2=gs.qd_float,  # second derivative of the total energy w.r.t. alpha
-            dell_scale=gs.qd_float,  # scale factor for the first derivative
-            alpha_min=gs.qd_float,  # minimum stepsize value
-            alpha_max=gs.qd_float,  # maximum stepsize value
-            alpha_tol=gs.qd_float,  # stepsize tolerance for convergence
-            f_lower=gs.qd_float,  # minimum f value
-            f_upper=gs.qd_float,  # maximum f value
-            f=gs.qd_float,  # f value
-            df=gs.qd_float,  # f gradient
-            minus_dalpha=gs.qd_float,  # negative stepsize
-            minus_dalpha_prev=gs.qd_float,  # previous negative stepsize
-        )
-
-        self.linesearch_state = linesearch_state.field(shape=(self.sim._B,), needs_grad=False, layout=qd.Layout.SOA)
+    @property
+    def data(self) -> Iterator[DataItem]:
+        """Yield every array the coupler holds, under the dotted name a checkpoint uses for it (see 'Solver.data')."""
+        # A coupler whose build failed holds no array
+        if self.sap_data is None:
+            return
+        yield from iter_data(self.sap_data, "errno", DataKind.STATE)
+        if self._enable_lagged_friction:
+            yield from iter_data(self.sap_data, "lagged_friction")
 
     # ------------------------------------------------------------------------------------
     # -------------------------------------- Main ----------------------------------------
     # ------------------------------------------------------------------------------------
 
-    def preprocess(self, i_step):
-        self.precompute(i_step)
-        self.update_bvh(i_step)
-        if self._enable_sap_joint_limits:
-            self.joint_limit_constraint_handler.refresh_constraints(
-                links_info=self.rigid_solver.links_info,
-                joints_info=self.rigid_solver.joints_info,
-                dofs_info=self.rigid_solver.dofs_info,
-                rigid_global_info=self.rigid_solver._rigid_global_info,
-                static_rigid_sim_config=self.rigid_solver._static_rigid_sim_config,
+    def preprocess(self):
+        rigid_solver, fem_solver = self.rigid_solver, self.fem_solver
+        if self._has_fem_pressure:
+            kernel_compute_fem_pressure_gradient(
+                fem_solver.fem_state, self.sap_state, fem_solver.fem_info, self.sap_info
             )
-        self.has_contact, overflow = self.update_contact(
-            i_step,
-            links_info=self.rigid_solver.links_info,
-            faces_info=self.rigid_solver.faces_info,
-            verts_info=self.rigid_solver.verts_info,
-            free_verts_state=self.rigid_solver.free_verts_state,
-            fixed_verts_state=self.rigid_solver.fixed_verts_state,
-            geoms_info=self.rigid_solver.geoms_info,
-            geoms_pos=self.rigid_solver.geoms_state.pos,
-            geoms_quat=self.rigid_solver.geoms_state.quat,
-            friction_ratio=self.rigid_solver.geoms_state.friction_ratio,
-            dofs_state=self.rigid_solver.dofs_state,
-            links_state=self.rigid_solver.links_state,
-        )
-        self._last_contact_overflow = bool(overflow)
-        if overflow:
-            message = "Overflowed In Contact Query: \n"
-            for contact in self.contact_handlers:
-                if contact.n_contact_pairs[None] > contact.max_contact_pairs:
-                    message += (
-                        f"{contact.name} max contact pairs: {contact.max_contact_pairs}"
-                        f", using {contact.n_contact_pairs[None]}\n"
-                    )
-            gs.raise_exception(message)
-        self.compute_regularization(
-            dofs_state=self.rigid_solver.dofs_state,
-            entities_info=self.rigid_solver.entities_info,
-            rigid_global_info=self.rigid_solver._rigid_global_info,
-        )
-
-    def precompute(self, i_step):
-        from genesis.engine.solvers.rigid.rigid_solver import kernel_update_all_verts
-
-        if self.fem_solver.is_active:
-            if qd.static(
-                self._fem_floor_contact_type == FEMFloorContactType.TET
-                or self._enable_fem_self_tet_contact
-                or self._enable_rigid_fem_contact
-            ):
-                self.fem_compute_pressure_gradient(i_step)
-        if self.rigid_solver.is_active:
-            kernel_update_all_verts(
-                geoms_state=self.rigid_solver.geoms_state,
-                geoms_info=self.rigid_solver.geoms_info,
-                verts_info=self.rigid_solver.verts_info,
-                free_verts_state=self.rigid_solver.free_verts_state,
-                fixed_verts_state=self.rigid_solver.fixed_verts_state,
-                static_rigid_sim_config=self.rigid_solver._static_rigid_sim_config,
-            )
-
+        if rigid_solver.is_active:
+            kernel_update_all_verts(rigid_solver.dyn_state, rigid_solver.dyn_info, rigid_solver.rigid_config)
         if self._rigid_compliant:
-            self.rigid_update_volume_verts_pressure_gradient(
-                self.rigid_solver.geoms_state,
+            kernel_update_rigid_volume_verts_pressure_gradient(
+                rigid_solver.dyn_state.geoms, self.sap_state, self.sap_info
             )
 
-    @qd.kernel
-    def update_contact(
-        self,
-        i_step: qd.i32,
-        links_info: array_class.LinksInfo,
-        faces_info: array_class.FacesInfo,
-        verts_info: array_class.VertsInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
-        geoms_pos: qd.Tensor,
-        geoms_quat: qd.Tensor,
-        friction_ratio: qd.Tensor,
-        dofs_state: array_class.DofsState,
-        links_state: array_class.LinksState,
-    ) -> tuple[bool, bool]:
-        has_contact = False
-        overflow = False
-        for contact in qd.static(self._contact_handlers_without_rigid_fem):
-            overflow |= contact.detection(
-                i_step,
-                links_info=links_info,
-                verts_info=verts_info,
-                faces_info=faces_info,
-                free_verts_state=free_verts_state,
-                fixed_verts_state=fixed_verts_state,
-                geoms_info=geoms_info,
+        if self._has_fem_tet_contact or self._has_rigid_fem_contact:
+            kernel_compute_fem_surface_tet_aabb(
+                fem_solver.fem_state, self.fem_surface_tet_bvh_state.leaves, fem_solver.fem_info
             )
-            has_contact |= contact.n_contact_pairs[None] > 0
-            contact.compute_jacobian(
-                links_info=links_info,
-                dofs_state=dofs_state,
-                links_state=links_state,
+        if self._has_fem_tet_contact:
+            build_bvh(
+                self.fem_surface_tet_bvh_state,
+                self.fem_surface_tet_bvh_config,
+                eps=gs.EPS,
+                node_fit=self.handlers.fem_self.query,
             )
-        if qd.static(self._enable_rigid_fem_contact):
-            overflow |= self.rigid_fem_contact.detection(
-                i_step,
-                links_info=links_info,
-                verts_info=verts_info,
-                faces_info=faces_info,
-                free_verts_state=free_verts_state,
-                fixed_verts_state=fixed_verts_state,
-                geoms_info=geoms_info,
-                geoms_pos=geoms_pos,
-                geoms_quat=geoms_quat,
-                friction_ratio=friction_ratio,
-            )
-            has_contact |= self.rigid_fem_contact.n_contact_pairs[None] > 0
-            self.rigid_fem_contact.compute_jacobian(
-                links_info=links_info,
-                dofs_state=dofs_state,
-                links_state=links_state,
-            )
-        return has_contact, overflow
+        for contact in (self.handlers.rigid_rigid, self.handlers.rigid_fem):
+            if contact is not None:
+                contact.update_geoms_tree(rigid_solver.dyn_state.geoms)
 
-    def couple(self, i_step):
-        if self._enable_sap_joint_limits:
-            self.has_active_joint_limit = self.joint_limit_constraint_handler.compute_activity(
-                dofs_state=self.rigid_solver.dofs_state
+        # The constraints of the equalities coupling two links come first, as the count of every handler closes the
+        # detection of the contacts (see kernel_update_contact)
+        if self._has_link_equalities:
+            kernel_update_link_equalities(
+                rigid_solver.dyn_state,
+                rigid_solver.constraint_solver.constraint_state,
+                rigid_solver.dyn_info,
+                rigid_solver.rigid_info,
+                self.sap_info,
+                rigid_solver.rigid_config,
+                self.handlers.link_equality,
             )
-        else:
-            self.has_active_joint_limit = False
-        if self.has_contact or self.has_active_joint_limit:
-            self.sap_solve(i_step)
-            if (
-                self._enable_development_positive_j_feasible_step
-                and not self._enable_development_positive_j_alpha_one_only
-            ):
-                self._apply_development_positive_j_feasible_step(i_step, dofs_state=self.rigid_solver.dofs_state)
-            # In alpha=1-only mode SAP's solved velocity correction is already
-            # the complete paired rigid/FEM correction; update_vel commits it
-            # directly without endpoint reductions or blending.
-            self.update_vel(i_step, dofs_state=self.rigid_solver.dofs_state)
-        elif (
-            self._enable_development_positive_j_feasible_step
-            and not self._enable_development_positive_j_alpha_one_only
-        ):
-            self._record_development_positive_j_no_contact(i_step)
-        if self.rigid_fem_snap_coarse is not None and not (self.has_contact or self.has_active_joint_limit):
-            self.rigid_fem_snap_coarse.active.fill(False)
-        if self._enable_rigid_fem_contact:
-            if self._enable_development_direct_replay_finger_contact_flags:
-                # The performance direct-replay path exports only two link
-                # booleans.  Do not materialize per-row public contact state.
-                self._reset_development_direct_replay_finger_contact_flags()
-                self._reduce_development_direct_replay_finger_contact_flags()
+        joint_limit = self.handlers.joint_limit
+        if joint_limit is not None:
+            kernel_prepare_joint_limits(
+                joint_limit.limits, rigid_solver.dyn_info, rigid_solver.rigid_info, self.sap_info,
+                rigid_solver.rigid_config,
+            )
+        snap = self.handlers.rigid_fem_snap
+        if snap is not None:
+            kernel_prepare_rigid_fem_snap(
+                fem_solver.fem_state,
+                rigid_solver.dyn_state.links,
+                snap.snap.bindings,
+                snap.contact_pairs,
+                self.sap_info,
+            )
+        kernel_update_contact(
+            fem_solver.fem_state,
+            rigid_solver.dyn_state.geoms,
+            rigid_solver.dyn_state.free_verts,
+            rigid_solver.dyn_state.fixed_verts,
+            self.sap_state,
+            self.fem_surface_tet_bvh_state,
+            fem_solver.fem_info,
+            fem_solver.vertex_constraints,
+            rigid_solver.dyn_info.links,
+            rigid_solver.dyn_info.faces,
+            rigid_solver.dyn_info.verts,
+            rigid_solver.dyn_info.geoms,
+            self.sap_info,
+            rigid_solver.rigid_config,
+            self.sap_config,
+            *self.handlers,
+            self.sap_data.errno,
+        )
+        kernel_order_constraints(self.sap_state, fem_solver.fem_info, self.sap_info, self.sap_config, *self.handlers)
+        kernel_sum_contact_patches(
+            self.sap_state, fem_solver.fem_info, rigid_solver.rigid_info, self.sap_info, self.sap_config, *self.handlers
+        )
+
+    def couple(self):
+        # The solve runs at every substep, the environments without constraint leaving it at once (see
+        # kernel_init_sap_solve), so that whether anything is in contact never goes back to the host.
+        fem_solver, rigid_solver = self.fem_solver, self.rigid_solver
+        fem_state, fem_info = fem_solver.fem_state, fem_solver.fem_info
+        vertex_constraints, fem_config = fem_solver.vertex_constraints, fem_solver.fem_config
+        dofs_state, links_state = rigid_solver.dyn_state.dofs, rigid_solver.dyn_state.links
+        entities_info, links_info = rigid_solver.dyn_info.entities, rigid_solver.dyn_info.links
+        rigid_info, rigid_config = rigid_solver.rigid_info, rigid_solver.rigid_config
+        loops = self.sap_state.loops
+        if self.options.enable_completed_solver_health:
+            self._health_schur_step = None
+            self._health_schur_iterations = 0
+            for solver in self._direct_solvers:
+                solver.patch_health = None
+        kernel_init_sap_solve(
+            loops.newton_counter,
+            loops.pcg_counter,
+            fem_state,
+            dofs_state,
+            self.sap_state,
+            fem_info,
+            vertex_constraints,
+            self.sap_info,
+            fem_config,
+            self.sap_config,
+        )
+        # The regularization reads the preconditioner of the FEM vertices (see kernel_init_sap_solve), the factor of the
+        # rigid mass matrix of this substep, which the rigid solver computes after the detection of the contacts, and the
+        # velocities the solve starts from.
+        kernel_compute_regularization(
+            fem_state,
+            dofs_state,
+            links_state,
+            self.sap_state,
+            self.sap_data.lagged_friction,
+            fem_info,
+            vertex_constraints,
+            entities_info,
+            links_info,
+            rigid_solver.dyn_info.equalities,
+            rigid_info,
+            self.sap_info,
+            rigid_config,
+            self.sap_config,
+            *self.handlers,
+        )
+        # Without FEM vertex nor rigid dof there is nothing to solve, and no loop of the solve would take its counter
+        # (see SAPSolveLoops)
+        if self._direct_solvers and (self.sap_config.has_fem or self.sap_config.has_rigid):
+            starts = qd_to_numpy(self.sap_state.constraint_order.envs_constraint_start, transpose=True)
+            n_constraints = int(starts[-1])
+            if self.options.linear_solver == "contact_schur" and n_constraints > self.options.contact_schur_max_rows:
+                gs.raise_exception("SAP contact solve exceeded contact_schur_max_rows.")
+            slots = self._contact_schur_width
+            columns = torch.empty((n_constraints, slots), dtype=gs.tc_int, device=gs.device)
+            jacobian = torch.empty((n_constraints, slots, 6), dtype=gs.tc_float, device=gs.device)
+            hessians = torch.empty((n_constraints, 6, 6), dtype=gs.tc_float, device=gs.device)
+            n_fem_dofs = 3 * fem_solver.n_vertices
+            n_rigid_dofs = rigid_solver.n_dofs
+            if self.sap_config.has_rigid:
+                rigid_mass = qd_to_torch(rigid_info.mass_mat, transpose=True)
             else:
-                self.rigid_fem_contact.finalize_public_state()
-            self._rigid_fem_contact_completed = (
-                int(self.sim.cur_step_global),
-                int(self.sim.cur_substep_global),
-                float(self.sim._substep_dt),
+                rigid_mass = torch.empty((self.n_envs_, 0, 0), dtype=gs.tc_float, device=gs.device)
+            directions = torch.empty(
+                (self.n_envs_, n_fem_dofs + n_rigid_dofs), dtype=gs.tc_float, device=gs.device
             )
-        if self._enable_fem_self_tet_contact:
-            self.fem_self_tet_contact.finalize_public_state()
-            self.fem_self_tet_contact.completed_substep = (
-                int(self.sim.cur_step_global), int(self.sim.cur_substep_global), float(self.sim._substep_dt),
-            )
-        if self.rigid_fem_snap is not None:
-            self.rigid_fem_snap.finalize_public_state()
-            self.rigid_fem_snap.completed_substep = (
-                int(self.sim.cur_substep_global), float(self.sim._substep_dt),
-            )
-        # Final FEM geometric safety extrema are captured only after the
-        # simulator completed ``substep_post_coupling``.  Publishing here
-        # would inspect an intermediate physical-substep state.
-        if self._enable_completed_solver_health:
-            self._last_completed_solver_health = self._capture_completed_solver_health()
-        else:
-            self._last_completed_solver_health = None
-
-    def add_rigid_fem_snap_constraints(
-        self, fem_entity, verts_idx_local, rigid_links, stiffness_npm, damping_time_s=0.01, env_idx=0,
-    ):
-        if self.rigid_fem_snap is None:
-            gs.raise_exception("Configure max_rigid_fem_snap_constraints before adding snap rows")
-        return self.rigid_fem_snap.add(fem_entity, verts_idx_local, rigid_links, stiffness_npm,
-                                      damping_time_s, env_idx)
-
-    def clear_rigid_fem_snap_constraints(self, fem_entity=None):
-        if self.rigid_fem_snap is not None:
-            self.rigid_fem_snap.clear(fem_entity)
-
-    def get_fem_fem_contacts(self):
-        if not self._enable_fem_self_tet_contact:
-            raise gs.RigidFEMContactUnavailableError("FEM self-tet contact is disabled")
-        return self.fem_self_tet_contact.readback()
-
-    def get_rigid_fem_snap_constraints(self):
-        if self.rigid_fem_snap is None:
-            return {"rows": [], "completed_physical_substep_index": None, "substep_dt_s": None}
-        result = self.rigid_fem_snap.readback()
-        result["coarse_preconditioner_enabled"] = self.rigid_fem_snap_coarse is not None
-        if self.rigid_fem_snap_coarse is not None:
-            coarse = self.rigid_fem_snap_coarse
-            active = coarse.active.to_numpy()
-            result["coarse_active_group_count_by_batch"] = active.sum(axis=1).tolist()
-            result["coarse_active_groups_by_batch"] = [
-                [{"group_id": int(group), "youngs_modulus_pa": coarse.groups[group]["youngs_modulus_pa"]}
-                 for group in np.flatnonzero(mask)] for mask in active]
-        return result
-
-    def _field_vector(self, field, *, dtype, label):
-        value = np.asarray(field.to_numpy(), dtype=dtype)
-        expected = (self.sim._B,)
-        if value.shape != expected:
-            raise SolverHealthUnavailableError(
-                f"SAP {label} shape {value.shape} does not match batch shape {expected}"
-            )
-        return tuple(value.tolist())
-
-    def _rigid_fem_health_contact_state(self):
-        if not self._enable_rigid_fem_contact or not hasattr(self, "rigid_fem_contact"):
-            return False, 0, None, False, ()
-        handler = self.rigid_fem_contact
-        n_contacts = int(handler.n_contact_pairs[None])
-        if n_contacts < 0 or n_contacts > handler.max_contact_pairs:
-            raise SolverHealthUnavailableError("SAP rigid--FEM contact count is outside its allocated range")
-        if n_contacts == 0:
-            return True, 0, 0.0, False, ()
-        signed_gap = np.asarray(handler.contact_pairs.sap_info.phi0.to_numpy(), dtype=np.float64)[:n_contacts]
-        mode_values = np.asarray(handler.contact_pairs.public_mode.to_numpy(), dtype=np.int64)[:n_contacts]
-        link_indices = np.asarray(handler.contact_pairs.link_idx.to_numpy(), dtype=np.int64)[:n_contacts]
-        if signed_gap.shape != (n_contacts,) or mode_values.shape != (n_contacts,) or link_indices.shape != (n_contacts,):
-            raise SolverHealthUnavailableError("SAP rigid--FEM public contact fields have an inconsistent shape")
-        if not np.isfinite(signed_gap).all():
-            max_penetration_m = float("nan")
-        else:
-            max_penetration_m = max(0.0, -float(np.min(signed_gap)))
-        known_modes = {int(ContactMode.STICK), int(ContactMode.SLIDE), int(ContactMode.NO_CONTACT)}
-        unknown_mode = any(int(value) not in known_modes for value in mode_values)
-        known_links = {link.idx: link.name for link in self.rigid_solver.links}
-        enabled_links = {
-            index
-            for entry in self._rigid_fem_whitelist_receipt.entries
-            if entry.collision_enabled
-            for index in entry.resolved_link_indices
-        }
-        unwhitelisted = set()
-        for index in link_indices:
-            name = known_links.get(int(index))
-            if name is None:
-                unwhitelisted.add(f"<unknown-link-index:{int(index)}>")
-            elif int(index) not in enabled_links:
-                unwhitelisted.add(name)
-        return True, n_contacts, max_penetration_m, unknown_mode, tuple(sorted(unwhitelisted))
-
-    def _rigid_fem_contact_patch_health_state(self, *, contact_solve_executed):
-        enabled = bool(self._enable_rigid_fem_contact_patch_preconditioner)
-        if not enabled or not contact_solve_executed:
-            return enabled, (), (), (), ()
-        seen = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_patch_health_seen,
-                dtype=np.bool_,
-                label="rigid_fem_contact_patch_health_seen",
-            ),
-            dtype=np.bool_,
-        )
-        min_active = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_patch_min_active_count,
-                dtype=np.int64,
-                label="rigid_fem_contact_patch_min_active_count",
-            ),
-            dtype=np.int64,
-        )
-        min_rank = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_patch_min_rank,
-                dtype=np.int64,
-                label="rigid_fem_contact_patch_min_rank",
-            ),
-            dtype=np.int64,
-        )
-        max_rank = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_patch_max_rank,
-                dtype=np.int64,
-                label="rigid_fem_contact_patch_max_rank",
-            ),
-            dtype=np.int64,
-        )
-        all_finite = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_patch_all_coarse_finite,
-                dtype=np.bool_,
-                label="rigid_fem_contact_patch_all_coarse_finite",
-            ),
-            dtype=np.bool_,
-        )
-        min_active[~seen] = 0
-        min_rank[~seen] = 0
-        max_rank[~seen] = 0
-        all_finite[~seen] = True
-        return (
-            True,
-            tuple(min_active.tolist()),
-            tuple(min_rank.tolist()),
-            tuple(max_rank.tolist()),
-            tuple(all_finite.tolist()),
-        )
-
-    def _rigid_fem_contact_tet_schwarz_health_state(self, *, contact_solve_executed):
-        enabled = bool(self._enable_rigid_fem_contact_tet_schwarz_preconditioner)
-        if not enabled or not contact_solve_executed:
-            return enabled, (), (), (), (), (), ()
-        seen = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_tet_schwarz_health_seen,
-                dtype=np.bool_,
-                label="rigid_fem_contact_tet_schwarz_health_seen",
-            ),
-            dtype=np.bool_,
-        )
-        min_active = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_tet_schwarz_min_active_block_count,
-                dtype=np.int64,
-                label="rigid_fem_contact_tet_schwarz_min_active_block_count",
-            ),
-            dtype=np.int64,
-        )
-        max_vertex_overlap = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_tet_schwarz_max_vertex_overlap,
-                dtype=np.int64,
-                label="rigid_fem_contact_tet_schwarz_max_vertex_overlap",
-            ),
-            dtype=np.int64,
-        )
-        max_link_overlap = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_tet_schwarz_max_link_overlap,
-                dtype=np.int64,
-                label="rigid_fem_contact_tet_schwarz_max_link_overlap",
-            ),
-            dtype=np.int64,
-        )
-        max_link_rank = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_tet_schwarz_max_link_rank,
-                dtype=np.int64,
-                label="rigid_fem_contact_tet_schwarz_max_link_rank",
-            ),
-            dtype=np.int64,
-        )
-        min_factor_pivot = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_tet_schwarz_min_factor_pivot,
-                dtype=np.float64,
-                label="rigid_fem_contact_tet_schwarz_min_factor_pivot",
-            ),
-            dtype=np.float64,
-        )
-        all_valid = np.asarray(
-            self._field_vector(
-                self.rigid_fem_contact_tet_schwarz_all_factors_valid,
-                dtype=np.bool_,
-                label="rigid_fem_contact_tet_schwarz_all_factors_valid",
-            ),
-            dtype=np.bool_,
-        )
-        min_active[~seen] = 0
-        max_vertex_overlap[~seen] = 0
-        max_link_overlap[~seen] = 0
-        max_link_rank[~seen] = 0
-        min_factor_pivot[~seen] = 0.0
-        all_valid[~seen] = True
-        return (
-            True,
-            tuple(min_active.tolist()),
-            tuple(max_vertex_overlap.tolist()),
-            tuple(max_link_overlap.tolist()),
-            tuple(max_link_rank.tolist()),
-            tuple(min_factor_pivot.tolist()),
-            tuple(all_valid.tolist()),
-        )
-
-    def _implicit_fem_health_state(self):
-        fem_solver = self.fem_solver
-        if not fem_solver.is_active or not fem_solver._use_implicit_solver:
-            return None
-        required = (
-            "batch_active",
-            "batch_pcg_active",
-            "batch_pcg_iterations",
-            "batch_linesearch_active",
-            "batch_pcg_budget_exhausted",
-            "batch_pcg_breakdown",
-            "batch_linesearch_budget_exhausted",
-            "pcg_state",
-            "pcg_state_v",
-            "_n_newton_iterations",
-            "_n_pcg_iterations",
-            "_n_linesearch_iterations",
-            "_newton_dx_threshold",
-            "_pcg_threshold",
-            "_pcg_rtol",
-        )
-        if any(not hasattr(fem_solver, name) for name in required):
-            raise SolverHealthUnavailableError("implicit FEM solver does not expose its completed iteration state")
-        batch_active = self._field_vector(fem_solver.batch_active, dtype=np.bool_, label="fem_batch_active")
-        pcg_active = self._field_vector(fem_solver.batch_pcg_active, dtype=np.bool_, label="fem_batch_pcg_active")
-        pcg_iterations = self._field_vector(
-            fem_solver.batch_pcg_iterations, dtype=np.int64, label="fem_batch_pcg_iterations"
-        )
-        linesearch_active = self._field_vector(
-            fem_solver.batch_linesearch_active, dtype=np.bool_, label="fem_batch_linesearch_active"
-        )
-        pcg_budget_exhausted = self._field_vector(
-            fem_solver.batch_pcg_budget_exhausted, dtype=np.bool_, label="fem_batch_pcg_budget_exhausted"
-        )
-        pcg_breakdown = self._field_vector(
-            fem_solver.batch_pcg_breakdown, dtype=np.bool_, label="fem_batch_pcg_breakdown"
-        )
-        linesearch_budget_exhausted = self._field_vector(
-            fem_solver.batch_linesearch_budget_exhausted,
-            dtype=np.bool_,
-            label="fem_batch_linesearch_budget_exhausted",
-        )
-        initial_residual = np.asarray(
-            self._field_vector(fem_solver.pcg_state.rTr_initial, dtype=np.float64, label="fem_pcg_rTr_initial"),
-            dtype=np.float64,
-        )
-        residual = np.asarray(
-            self._field_vector(fem_solver.pcg_state.rTr, dtype=np.float64, label="fem_pcg_rTr"), dtype=np.float64
-        )
-        preconditioned_residual = self._field_vector(fem_solver.pcg_state.rTz, dtype=np.float64, label="fem_pcg_rTz")
-        effective_threshold = np.asarray(
-            self._field_vector(
-                fem_solver.pcg_state.termination_threshold, dtype=np.float64, label="fem_pcg_termination_threshold"
-            ),
-            dtype=np.float64,
-        )
-        relative_residual = np.full(initial_residual.shape, np.nan, dtype=np.float64)
-        zero_initial = initial_residual == 0.0
-        relative_residual[zero_initial & (residual == 0.0)] = 0.0
-        positive = (initial_residual > 0.0) & (residual >= 0.0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            relative_residual[positive] = np.sqrt(residual[positive] / initial_residual[positive])
-        update = np.asarray(fem_solver.pcg_state_v.x.to_numpy(), dtype=np.float64)
-        expected = (self.sim._B, fem_solver.n_vertices, 3)
-        if update.shape != expected:
-            raise SolverHealthUnavailableError(
-                f"implicit FEM final Newton update shape {update.shape} does not match {expected}"
-            )
-        max_update = tuple(np.linalg.norm(update, axis=2).max(axis=1).astype(np.float64).tolist())
-        fem_linear_solver = fem_solver._linear_solver
-        rigid_mode_deflation_enabled = bool(
-            fem_solver._enable_rigid_mode_deflation and fem_linear_solver == "pcg"
-        )
-        coarse_matrix_finite = None
-        coarse_inverse_finite = None
-        if rigid_mode_deflation_enabled:
-            coarse_matrix = np.asarray(fem_solver.rigid_mode_coarse_matrix.to_numpy())
-            coarse_inverse = np.asarray(fem_solver.rigid_mode_coarse_inverse.to_numpy())
-            reduce_axes = tuple(range(1, coarse_matrix.ndim))
-            coarse_matrix_finite = tuple(np.all(np.isfinite(coarse_matrix), axis=reduce_axes).tolist())
-            coarse_inverse_finite = tuple(np.all(np.isfinite(coarse_inverse), axis=reduce_axes).tolist())
-        return ImplicitFEMSubstepHealth(
-            batch_active_by_batch=batch_active,
-            pcg_active_by_batch=pcg_active,
-            linesearch_active_by_batch=linesearch_active,
-            pcg_budget_exhausted_by_batch=pcg_budget_exhausted,
-            pcg_breakdown_by_batch=pcg_breakdown,
-            linesearch_budget_exhausted_by_batch=linesearch_budget_exhausted,
-            pcg_initial_residual_squared_by_batch=tuple(initial_residual.tolist()),
-            pcg_residual_squared_by_batch=tuple(residual.tolist()),
-            pcg_preconditioned_residual_by_batch=preconditioned_residual,
-            pcg_relative_residual_norm_by_batch=tuple(relative_residual.tolist()),
-            pcg_effective_residual_squared_threshold_by_batch=tuple(effective_threshold.tolist()),
-            max_newton_update_m_by_batch=max_update,
-            newton_iteration_budget=int(fem_solver._n_newton_iterations),
-            pcg_iteration_budget=int(fem_solver._n_pcg_iterations),
-            linesearch_iteration_budget=int(fem_solver._n_linesearch_iterations),
-            newton_dx_threshold_m=float(fem_solver._newton_dx_threshold),
-            pcg_threshold=float(fem_solver._pcg_threshold),
-            pcg_absolute_residual_squared_floor=float(fem_solver._pcg_threshold),
-            pcg_rtol=float(fem_solver._pcg_rtol),
-            pcg_iterations_by_batch=pcg_iterations,
-            rigid_mode_deflation_enabled=rigid_mode_deflation_enabled,
-            rigid_mode_coarse_matrix_finite_by_batch=coarse_matrix_finite,
-            rigid_mode_coarse_inverse_finite_by_batch=coarse_inverse_finite,
-            true_residual_probe=fem_solver.get_true_residual_probe(),
-            linear_solver=fem_linear_solver,
-            sparse_direct_true_residual_norm_by_batch=(
-                tuple(float(value) for value in fem_solver._direct_free_residual_norm)
-                if fem_linear_solver == "sparse_direct"
-                else ()
-            ),
-            sparse_direct_assembly_time_s=(
-                float(fem_solver._direct_assembly_time_s) if fem_linear_solver == "sparse_direct" else 0.0
-            ),
-            sparse_direct_factor_time_s=(
-                float(fem_solver._direct_factor_time_s) if fem_linear_solver == "sparse_direct" else 0.0
-            ),
-            sparse_direct_solve_time_s=(
-                float(fem_solver._direct_solve_time_s) if fem_linear_solver == "sparse_direct" else 0.0
-            ),
-            sparse_direct_transfer_time_s=(
-                float(fem_solver._direct_transfer_time_s) if fem_linear_solver == "sparse_direct" else 0.0
-            ),
-        )
-
-    def _development_positive_j_feasible_step_health(self):
-        if (
-            not self._enable_development_positive_j_feasible_step
-            or self._enable_development_positive_j_alpha_one_only
-        ):
-            return None
-        return PositiveJFeasibleStep(
-            pre_sap_min_j=self._field_vector(
-                self._development_positive_j_pre_sap_min_j,
-                dtype=np.float64,
-                label="development_positive_j_pre_sap_min_j",
-            ),
-            unfiltered_post_sap_trial_min_j=self._field_vector(
-                self._development_positive_j_trial_min_j,
-                dtype=np.float64,
-                label="development_positive_j_trial_min_j",
-            ),
-            accepted_alpha=self._field_vector(
-                self._development_positive_j_accepted_alpha,
-                dtype=np.float64,
-                label="development_positive_j_accepted_alpha",
-            ),
-            witness_tet_id=self._field_vector(
-                self._development_positive_j_witness_tet_id,
-                dtype=np.int64,
-                label="development_positive_j_witness_tet_id",
-            ),
-        )
-
-    def _capture_completed_solver_health(self, *, fem_safety_extrema: FEMSubstepSafetyExtrema | None = None):
-        (
-            rigid_fem_supported,
-            rigid_fem_pair_count,
-            max_rigid_fem_penetration_m,
-            unknown_rigid_fem_contact_mode,
-            unwhitelisted_rigid_fem_link_names,
-        ) = self._rigid_fem_health_contact_state()
-        implicit_fem = self._implicit_fem_health_state()
-        contact_solve_executed = bool(self.has_contact or self.has_active_joint_limit)
-        (
-            patch_preconditioner_enabled,
-            patch_min_active_count,
-            patch_min_rank,
-            patch_max_rank,
-            patch_all_coarse_finite,
-        ) = self._rigid_fem_contact_patch_health_state(contact_solve_executed=contact_solve_executed)
-        (
-            schwarz_preconditioner_enabled,
-            schwarz_min_active_block_count,
-            schwarz_max_vertex_overlap,
-            schwarz_max_link_overlap,
-            schwarz_max_link_rank,
-            schwarz_min_factor_pivot,
-            schwarz_all_factors_valid,
-        ) = self._rigid_fem_contact_tet_schwarz_health_state(
-            contact_solve_executed=contact_solve_executed
-        )
-        if contact_solve_executed:
-            legacy = getattr(self, "_legacy_sap_health_fields", None) or self._snapshot_sap_health_fields()
-            (
-                sap_active,
-                pcg_active,
-                linesearch_active,
-                pcg_budget_exhausted,
-                linesearch_budget_exhausted,
-                gradient_norm,
-                momentum_norm,
-                impulse_norm,
-                pcg_residual_squared,
-                pcg_preconditioned_residual,
-            ) = legacy
-            post_final = getattr(self, "_post_final_sap_health_fields", None)
-        else:
-            sap_active = pcg_active = linesearch_active = ()
-            pcg_budget_exhausted = linesearch_budget_exhausted = ()
-            gradient_norm = momentum_norm = impulse_norm = ()
-            pcg_residual_squared = pcg_preconditioned_residual = ()
-            post_final = None
-        if post_final is None:
-            post_final_available = False
-            post_final_sap_active = post_final_gradient = post_final_momentum = post_final_impulse = ()
-        else:
-            post_final_available = True
-            (
-                post_final_sap_active,
-                _,
-                _,
-                _,
-                _,
-                post_final_gradient,
-                post_final_momentum,
-                post_final_impulse,
-                _,
-                _,
-            ) = post_final
-        return SAPSubstepSolverHealth(
-            global_substep_index=int(self.sim.cur_substep_global),
-            sim_step_index=int(self.sim.cur_step_global),
-            physical_dt_s=float(self.sim._substep_dt),
-            contact_solve_executed=contact_solve_executed,
-            sap_iteration_budget=int(self._n_sap_iterations),
-            pcg_iteration_budget=int(
-                self._enriched_pcg_max_iterations
-                if self._linear_solver == "enriched_pcg"
-                else self._n_pcg_iterations
-            ),
-            linesearch_iteration_budget=int(self._n_linesearch_iterations),
-            sap_active_by_batch=sap_active,
-            pcg_active_by_batch=pcg_active,
-            linesearch_active_by_batch=linesearch_active,
-            pcg_budget_exhausted_by_batch=pcg_budget_exhausted,
-            linesearch_budget_exhausted_by_batch=linesearch_budget_exhausted,
-            gradient_norm_by_batch=gradient_norm,
-            momentum_norm_by_batch=momentum_norm,
-            impulse_norm_by_batch=impulse_norm,
-            pcg_residual_squared_by_batch=pcg_residual_squared,
-            pcg_preconditioned_residual_by_batch=pcg_preconditioned_residual,
-            sap_convergence_atol=float(self._sap_convergence_atol),
-            sap_convergence_rtol=float(self._sap_convergence_rtol),
-            pcg_threshold=float(self._pcg_threshold),
-            implicit_fem=implicit_fem,
-            fem_safety_extrema=fem_safety_extrema,
-            rigid_fem_contact_supported=rigid_fem_supported,
-            rigid_fem_contact_pair_count=rigid_fem_pair_count,
-            max_rigid_fem_penetration_m=max_rigid_fem_penetration_m,
-            contact_overflow=bool(self._last_contact_overflow),
-            unknown_rigid_fem_contact_mode=unknown_rigid_fem_contact_mode,
-            unwhitelisted_rigid_fem_link_names=unwhitelisted_rigid_fem_link_names,
-            post_final_sap_health_available=post_final_available,
-            post_final_sap_active_by_batch=post_final_sap_active,
-            post_final_gradient_norm_by_batch=post_final_gradient,
-            post_final_momentum_norm_by_batch=post_final_momentum,
-            post_final_impulse_norm_by_batch=post_final_impulse,
-            positive_j_feasible_step=self._development_positive_j_feasible_step_health(),
-            implicit_fem_positive_j_feasible_step=(
-                self.fem_solver._development_implicit_fem_positive_j_feasible_step_health()
-            ),
-            rigid_fem_contact_patch_preconditioner_enabled=patch_preconditioner_enabled,
-            rigid_fem_contact_patch_min_active_count_by_batch=patch_min_active_count,
-            rigid_fem_contact_patch_min_rank_by_batch=patch_min_rank,
-            rigid_fem_contact_patch_max_rank_by_batch=patch_max_rank,
-            rigid_fem_contact_patch_all_coarse_finite_by_batch=patch_all_coarse_finite,
-            rigid_fem_contact_tet_schwarz_preconditioner_enabled=schwarz_preconditioner_enabled,
-            rigid_fem_contact_tet_schwarz_min_active_block_count_by_batch=(
-                schwarz_min_active_block_count
-            ),
-            rigid_fem_contact_tet_schwarz_max_vertex_overlap_by_batch=schwarz_max_vertex_overlap,
-            rigid_fem_contact_tet_schwarz_max_link_overlap_by_batch=schwarz_max_link_overlap,
-            rigid_fem_contact_tet_schwarz_max_link_rank_by_batch=schwarz_max_link_rank,
-            rigid_fem_contact_tet_schwarz_min_factor_pivot_by_batch=schwarz_min_factor_pivot,
-            rigid_fem_contact_tet_schwarz_all_factors_valid_by_batch=schwarz_all_factors_valid,
-            linear_solver=self._linear_solver,
-            sparse_direct_sap_iterations_by_batch=(
-                self._direct_sap_iterations_by_batch
-                if self._linear_solver == "sparse_direct" and contact_solve_executed
-                else ()
-            ),
-            sparse_direct_final_original_momentum_norm_by_batch=(
-                self._direct_final_original_momentum_norm_by_batch
-                if self._linear_solver == "sparse_direct" and contact_solve_executed
-                else ()
-            ),
-            sparse_direct_converged_by_batch=(
-                self._direct_converged_by_batch
-                if self._linear_solver == "sparse_direct" and contact_solve_executed
-                else ()
-            ),
-            sparse_direct_assembly_time_s=(
-                float(self._direct_assembly_seconds)
-                if self._linear_solver == "sparse_direct" and contact_solve_executed
-                else 0.0
-            ),
-            sparse_direct_factor_time_s=(
-                float(self._direct_factor_seconds)
-                if self._linear_solver == "sparse_direct" and contact_solve_executed
-                else 0.0
-            ),
-            sparse_direct_solve_time_s=(
-                float(self._direct_solve_seconds)
-                if self._linear_solver == "sparse_direct" and contact_solve_executed
-                else 0.0
-            ),
-            sparse_direct_transfer_time_s=(
-                float(self._direct_transfer_seconds)
-                if self._linear_solver == "sparse_direct" and contact_solve_executed
-                else 0.0
-            ),
-            enriched_pcg_sap_iterations_by_batch=(
-                self._enriched_sap_iterations_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_final_original_momentum_norm_by_batch=(
-                self._enriched_final_original_momentum_norm_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_sap_converged_by_batch=(
-                self._enriched_sap_converged_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_geometry_columns_by_batch=(
-                self._enriched_geometry_columns_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_response_columns_by_batch=(
-                self._enriched_response_columns_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_retained_columns_by_batch=(
-                self._enriched_retained_columns_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_iterations_by_batch=(
-                self._enriched_iterations_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_true_residual_norm_by_batch=(
-                self._enriched_true_residual_norm_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_linear_converged_by_batch=(
-                self._enriched_linear_converged_by_batch
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else ()
-            ),
-            enriched_pcg_setup_time_s=(
-                float(self._enriched_setup_seconds)
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else 0.0
-            ),
-            enriched_pcg_solve_time_s=(
-                float(self._enriched_solve_seconds)
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else 0.0
-            ),
-            enriched_pcg_transfer_time_s=(
-                float(self._enriched_transfer_seconds)
-                if self._linear_solver == "enriched_pcg" and contact_solve_executed
-                else 0.0
-            ),
-            contact_schur_sap_iterations_by_batch=(
-                self._contact_schur_sap_iterations_by_batch
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else ()
-            ),
-            contact_schur_final_original_momentum_norm_by_batch=(
-                self._contact_schur_final_original_momentum_norm_by_batch
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else ()
-            ),
-            contact_schur_sap_converged_by_batch=(
-                self._contact_schur_sap_converged_by_batch
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else ()
-            ),
-            contact_schur_rows_by_batch=(
-                self._contact_schur_rows_by_batch
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else ()
-            ),
-            contact_schur_true_residual_norm_by_batch=(
-                self._contact_schur_true_residual_norm_by_batch
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else ()
-            ),
-            contact_schur_linear_converged_by_batch=(
-                self._contact_schur_linear_converged_by_batch
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else ()
-            ),
-            contact_schur_setup_time_s=(
-                float(self._contact_schur_setup_seconds)
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else 0.0
-            ),
-            contact_schur_solve_time_s=(
-                float(self._contact_schur_solve_seconds)
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else 0.0
-            ),
-            contact_schur_transfer_time_s=(
-                float(self._contact_schur_transfer_seconds)
-                if self._linear_solver == "contact_schur" and contact_solve_executed
-                else 0.0
-            ),
-        )
-
-    def finalize_completed_solver_health(self, *, fem_safety_extrema: FEMSubstepSafetyExtrema | None) -> None:
-        """Attach post-coupling FEM extrema to this substep's immutable record."""
-        if self._last_completed_solver_health is None:
-            raise SolverHealthNotReadyError("SAP solver health is unavailable before a completed coupling pass")
-        self._last_completed_solver_health = replace(
-            self._last_completed_solver_health,
-            fem_safety_extrema=fem_safety_extrema,
-        )
-
-    def get_last_completed_solver_health(self):
-        """Return the immutable health snapshot for this coupler's last physical substep."""
-        if self._last_completed_solver_health is None:
-            raise SolverHealthNotReadyError("no SAP physical substep has completed since scene build or reset")
-        return self._last_completed_solver_health
-
-    def get_rigid_fem_contact_ownership(self):
-        """Return immutable build-time rigid--FEM/floor ownership facts."""
-        if not self._enable_rigid_fem_contact or self._rigid_fem_whitelist_receipt is None:
-            raise RigidFEMContactUnavailableError("scene has no built SAP rigid--FEM ownership receipt")
-        return RigidFEMContactOwnershipReceipt(
-            whitelist_receipt=self._rigid_fem_whitelist_receipt,
-            rigid_fem_contact_enabled=True,
-            floor_tet_contact_enabled=self._fem_floor_contact_type == FEMFloorContactType.TET,
-            floor_height_m=float(self.fem_solver.floor_height),
-        )
-
-    @qd.kernel
-    def _reset_development_direct_replay_finger_contact_flags(self):
-        for i_b, i_side in qd.ndrange(self.sim._B, 2):
-            self._development_direct_replay_finger_contact_flags[i_b, i_side] = 0
-
-    @qd.kernel
-    def _reduce_development_direct_replay_finger_contact_flags(self):
-        for i_p in qd.ndrange(self.rigid_fem_contact.n_contact_pairs[None]):
-            i_b = self.rigid_fem_contact.contact_pairs[i_p].batch_idx
-            i_link = self.rigid_fem_contact.contact_pairs[i_p].link_idx
-            if i_link == qd.static(self._development_direct_replay_finger_link_indices[0]):
-                qd.atomic_max(self._development_direct_replay_finger_contact_flags[i_b, 0], 1)
-            elif i_link == qd.static(self._development_direct_replay_finger_link_indices[1]):
-                qd.atomic_max(self._development_direct_replay_finger_contact_flags[i_b, 1], 1)
-
-    def get_development_direct_replay_finger_contact_flags(self):
-        """Return only the two G2 per-env contact booleans for direct replay."""
-        if not self._enable_development_direct_replay_finger_contact_flags:
-            raise RigidFEMContactUnavailableError(
-                "development direct-replay G2 contact flags were not enabled for this SAP scene"
-            )
-        if self._rigid_fem_contact_completed is None:
-            raise RigidFEMContactNotReadyError("no SAP substep has completed since scene build or reset")
-        flags = np.asarray(self._development_direct_replay_finger_contact_flags.to_numpy(), dtype=np.int64)
-        expected = (self.sim._B, 2)
-        if flags.shape != expected or not np.logical_or(flags == 0, flags == 1).all():
-            raise RigidFEMContactUnavailableError(
-                f"development direct-replay G2 contact flags have invalid shape or values: {flags.shape}"
-            )
-        return np.array(flags != 0, dtype=np.bool_, order="C", copy=True)
-
-    @qd.kernel
-    def _pack_rigid_fem_public_prefix(
-        self,
-        n_contacts: qd.i32,
-        public_i32: qd.types.ndarray(),
-        public_f64: qd.types.ndarray(),
-    ):
-        pairs = qd.static(self.rigid_fem_contact.contact_pairs)
-        for i_p in range(n_contacts):
-            public_i32[i_p, 0] = pairs[i_p].batch_idx
-            public_i32[i_p, 1] = pairs[i_p].link_idx
-            public_i32[i_p, 2] = pairs[i_p].rigid_geom_idx
-            public_i32[i_p, 3] = pairs[i_p].rigid_face_idx
-            public_i32[i_p, 4] = pairs[i_p].geom_idx0
-            public_i32[i_p, 5] = pairs[i_p].public_mode
-            for axis in qd.static(range(3)):
-                public_f64[i_p, axis] = pairs[i_p].contact_pos[axis]
-                public_f64[i_p, 3 + axis] = pairs[i_p].normal[axis]
-                public_f64[i_p, 6 + axis] = pairs[i_p].tangent0[axis]
-                public_f64[i_p, 9 + axis] = pairs[i_p].tangent1[axis]
-                public_f64[i_p, 13 + axis] = pairs[i_p].public_gamma[axis]
-                public_f64[i_p, 16 + axis] = pairs[i_p].public_relative_velocity[axis]
-            public_f64[i_p, 12] = pairs[i_p].sap_info.phi0
-
-    def get_rigid_fem_contacts(self):
-        if not self._enable_rigid_fem_contact or not hasattr(self, "rigid_fem_contact"):
-            raise RigidFEMContactUnavailableError("scene has no usable SAP rigid--FEM contact subsystem")
-        if self._rigid_fem_contact_completed is None:
-            raise RigidFEMContactNotReadyError("no SAP substep has completed since scene build or reset")
-
-        handler = self.rigid_fem_contact
-        n_contacts = int(handler.n_contact_pairs[None])
-        if n_contacts == 0:
-            public_i32 = np.empty((0, 6), dtype=np.int32)
-            public_f64 = np.empty((0, 19), dtype=np.float64)
-        else:
-            if n_contacts > self._rigid_fem_public_capacity:
-                capacity = 1 << (n_contacts - 1).bit_length()
-                self._rigid_fem_public_capacity = capacity
-                self._rigid_fem_public_i32 = qd.ndarray(qd.i32, shape=(capacity, 6))
-                self._rigid_fem_public_f64 = qd.ndarray(gs.qd_float, shape=(capacity, 19))
-                self._rigid_fem_public_i32_host = torch.empty(
-                    (capacity, 6), dtype=torch.int32, pin_memory=True, device="cpu"
-                )
-                self._rigid_fem_public_f64_host = torch.empty(
-                    (capacity, 19), dtype=torch.float64, pin_memory=True, device="cpu"
-                )
-            self._pack_rigid_fem_public_prefix(
-                n_contacts, self._rigid_fem_public_i32, self._rigid_fem_public_f64
-            )
-            device_i32 = qd_to_torch(self._rigid_fem_public_i32, copy=False)
-            device_f64 = qd_to_torch(self._rigid_fem_public_f64, copy=False)
-            self._rigid_fem_public_i32_host[:n_contacts].copy_(device_i32[:n_contacts], non_blocking=True)
-            self._rigid_fem_public_f64_host[:n_contacts].copy_(device_f64[:n_contacts], non_blocking=True)
-            torch.cuda.current_stream().synchronize()
-            public_i32 = np.array(
-                self._rigid_fem_public_i32_host[:n_contacts].numpy(), dtype=np.int32, order="C", copy=True
-            )
-            public_f64 = np.array(
-                self._rigid_fem_public_f64_host[:n_contacts].numpy(), dtype=np.float64, order="C", copy=True
-            )
-
-        env_idx = public_i32[:, 0].astype(np.int64, copy=True)
-        rigid_link_idx = public_i32[:, 1].astype(np.int64, copy=True)
-        rigid_geom_idx = public_i32[:, 2].astype(np.int64, copy=True)
-        rigid_face_idx = public_i32[:, 3].astype(np.int64, copy=True)
-        fem_element_global = public_i32[:, 4].astype(np.int64, copy=True)
-        mode_values = public_i32[:, 5].astype(np.int64, copy=True)
-        point_m = np.array(public_f64[:, 0:3], order="C", copy=True)
-        normal_world = np.array(public_f64[:, 3:6], order="C", copy=True)
-        tangent0 = np.array(public_f64[:, 6:9], order="C", copy=True)
-        tangent1 = np.array(public_f64[:, 9:12], order="C", copy=True)
-        signed_gap_m = np.array(public_f64[:, 12], order="C", copy=True)
-        gamma = np.array(public_f64[:, 13:16], order="C", copy=True)
-        relative_velocity = np.array(public_f64[:, 16:19], order="C", copy=True)
-
-        rigid_entity_idx = np.empty((n_contacts,), dtype=np.int64)
-        fem_entity_idx = np.empty((n_contacts,), dtype=np.int64)
-        fem_element_idx_local = np.empty((n_contacts,), dtype=np.int64)
-        rigid_entity_names = []
-        rigid_link_names = []
-        fem_entity_names = []
-        rigid_links = {link.idx: link for link in self.rigid_solver.links}
-        rigid_geoms = {geom.idx: geom for geom in self.rigid_solver.geoms}
-        for row in range(n_contacts):
-            link = rigid_links.get(int(rigid_link_idx[row]))
-            geom = rigid_geoms.get(int(rigid_geom_idx[row]))
-            if link is None or geom is None or geom.link is not link:
-                raise RigidFEMContactUnavailableError("SAP exported an inconsistent rigid link/geom identity")
-            face = int(rigid_face_idx[row])
-            if face < geom.face_start or face >= geom.face_end or not self.rigid_fem_face_enabled[face]:
-                raise RigidFEMContactUnavailableError("SAP exported a rigid face outside the positive whitelist")
-            rigid_entity_idx[row] = link.entity.idx
-            rigid_entity_names.append(link.entity.name)
-            rigid_link_names.append(link.name)
-
-            global_element = int(fem_element_global[row])
-            owners = [
-                entity
-                for entity in self.fem_solver.entities
-                if entity.el_start <= global_element < entity.el_start + entity.n_elements
-            ]
-            if len(owners) != 1:
-                raise RigidFEMContactUnavailableError("SAP FEM element identity did not resolve exactly once")
-            owner = owners[0]
-            fem_entity_idx[row] = owner.idx
-            fem_element_idx_local[row] = global_element - owner.el_start
-            fem_entity_names.append(owner.name)
-
-        tangential_impulse_world = gamma[:, :1] * tangent0 + gamma[:, 1:2] * tangent1
-        relative_tangential_velocity_world = (
-            relative_velocity[:, :1] * tangent0 + relative_velocity[:, 1:2] * tangent1
-        )
-        mode_map = {
-            int(ContactMode.STICK): RigidFEMContactMode.STICK,
-            int(ContactMode.SLIDE): RigidFEMContactMode.SLIDE,
-            int(ContactMode.NO_CONTACT): RigidFEMContactMode.NO_CONTACT,
-        }
-        try:
-            modes = tuple(mode_map[int(value)] for value in mode_values)
-        except KeyError as error:
-            raise RigidFEMContactUnavailableError("SAP exported an unknown contact mode") from error
-
-        order_array = _rigid_fem_contact_sort_order(
-            env_idx,
-            rigid_entity_idx,
-            rigid_link_idx,
-            rigid_geom_idx,
-            fem_entity_idx,
-            fem_element_idx_local,
-            rigid_face_idx,
-            point_m,
-        )
-        order = order_array.tolist()
-
-        def ordered(value):
-            return value[order_array]
-
-        completed_scene_step, completed_substep, dt_s = self._rigid_fem_contact_completed
-        return RigidFEMContactBatch(
-            env_idx=ordered(env_idx),
-            rigid_entity_idx=ordered(rigid_entity_idx),
-            rigid_link_idx=ordered(rigid_link_idx),
-            rigid_geom_idx=ordered(rigid_geom_idx),
-            fem_entity_idx=ordered(fem_entity_idx),
-            fem_element_idx_local=ordered(fem_element_idx_local),
-            rigid_entity_names=tuple(rigid_entity_names[row] for row in order),
-            rigid_link_names=tuple(rigid_link_names[row] for row in order),
-            fem_entity_names=tuple(fem_entity_names[row] for row in order),
-            point_m=ordered(point_m),
-            normal_world=ordered(normal_world),
-            signed_gap_m=ordered(signed_gap_m),
-            penetration_m=np.maximum(-ordered(signed_gap_m), 0.0),
-            normal_impulse_ns=ordered(gamma[:, 2]),
-            tangential_impulse_world_ns=ordered(tangential_impulse_world),
-            relative_tangential_velocity_world_mps=ordered(relative_tangential_velocity_world),
-            modes=tuple(modes[row] for row in order),
-            completed_scene_step=completed_scene_step,
-            completed_substep=completed_substep,
-            dt_s=dt_s,
-            whitelist_receipt=self._rigid_fem_whitelist_receipt,
-        )
-
-    def couple_grad(self, i_step):
-        gs.raise_exception("couple_grad is not available for SAPCoupler. Please use LegacyCoupler instead.")
-
-    @qd.kernel
-    def update_vel(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        if qd.static(self.fem_solver.is_active):
-            self.update_fem_vel(i_step)
-        if qd.static(self.rigid_solver.is_active):
-            self.update_rigid_vel(dofs_state=dofs_state)
-
-    @qd.func
-    def update_fem_vel(self, i_step: qd.i32):
-        for i_b, i_v in qd.ndrange(self.fem_solver._B, self.fem_solver.n_vertices):
-            self.fem_solver.elements_v[i_step + 1, i_v, i_b].vel = self.fem_state_v.v[i_b, i_v]
-
-    @qd.func
-    def update_rigid_vel(self, dofs_state: array_class.DofsState):
-        for i_b, i_d in qd.ndrange(self.rigid_solver._B, self.rigid_solver.n_dofs):
-            dofs_state.vel[i_d, i_b] = self.rigid_state_dof.v[i_b, i_d]
-
-    @qd.func
-    def _development_positive_j_at_alpha(self, i_step: qd.i32, i_b: qd.i32, i_e: qd.i32, alpha):
-        i_v0, i_v1, i_v2, i_v3 = self.fem_solver.elements_i[i_e].el2v
-        dt = self.fem_solver._substep_dt
-        pos_v0 = self.fem_solver.elements_v[i_step + 1, i_v0, i_b].pos + alpha * dt * (
-            self.fem_state_v.v[i_b, i_v0] - self.fem_solver.elements_v[i_step + 1, i_v0, i_b].vel
-        )
-        pos_v1 = self.fem_solver.elements_v[i_step + 1, i_v1, i_b].pos + alpha * dt * (
-            self.fem_state_v.v[i_b, i_v1] - self.fem_solver.elements_v[i_step + 1, i_v1, i_b].vel
-        )
-        pos_v2 = self.fem_solver.elements_v[i_step + 1, i_v2, i_b].pos + alpha * dt * (
-            self.fem_state_v.v[i_b, i_v2] - self.fem_solver.elements_v[i_step + 1, i_v2, i_b].vel
-        )
-        pos_v3 = self.fem_solver.elements_v[i_step + 1, i_v3, i_b].pos + alpha * dt * (
-            self.fem_state_v.v[i_b, i_v3] - self.fem_solver.elements_v[i_step + 1, i_v3, i_b].vel
-        )
-        F = qd.Matrix.cols([pos_v0 - pos_v3, pos_v1 - pos_v3, pos_v2 - pos_v3]) @ self.fem_solver.elements_i[i_e].B
-        return F.determinant()
-
-    @qd.kernel
-    def _init_development_positive_j_reduction(self):
-        for i_b in range(self.sim._B):
-            self._development_positive_j_pre_sap_min_j[i_b] = qd.math.inf
-            self._development_positive_j_trial_min_j[i_b] = qd.math.inf
-            self._development_positive_j_accepted_alpha[i_b] = 0.0
-            self._development_positive_j_witness_tet_id[i_b] = -1
-            for i_schedule in qd.static(range(DEVELOPMENT_POSITIVE_J_SCHEDULE_LENGTH)):
-                self._development_positive_j_schedule_min_j[i_schedule, i_b] = qd.math.inf
-
-    @qd.kernel
-    def _reduce_development_positive_j_endpoints(self, i_step: qd.i32):
-        for i_b, i_e in qd.ndrange(self.sim._B, self.fem_solver.n_elements):
-            if not self.fem_solver.elements_el_ng[i_step + 1, i_e, i_b].active:
-                continue
-            qd.atomic_min(
-                self._development_positive_j_pre_sap_min_j[i_b],
-                self._development_positive_j_at_alpha(i_step, i_b, i_e, 0.0),
-            )
-            qd.atomic_min(
-                self._development_positive_j_trial_min_j[i_b],
-                self._development_positive_j_at_alpha(i_step, i_b, i_e, 1.0),
-            )
-            for i_schedule in qd.static(range(DEVELOPMENT_POSITIVE_J_SCHEDULE_LENGTH)):
-                alpha = qd.static(1.0 / (2**i_schedule))
-                qd.atomic_min(
-                    self._development_positive_j_schedule_min_j[i_schedule, i_b],
-                    self._development_positive_j_at_alpha(i_step, i_b, i_e, alpha),
-                )
-
-    @qd.kernel
-    def _select_development_positive_j_alpha_and_witness(self, i_step: qd.i32):
-        for i_b in range(self.sim._B):
-            pre_min = self._development_positive_j_pre_sap_min_j[i_b]
-            if pre_min == qd.math.inf:
-                self._development_positive_j_pre_sap_min_j[i_b] = 1.0
-                self._development_positive_j_trial_min_j[i_b] = 1.0
-                self._development_positive_j_accepted_alpha[i_b] = 1.0
-                self._development_positive_j_witness_tet_id[i_b] = -1
-                continue
-            baseline_infeasible = pre_min < DEVELOPMENT_POSITIVE_J_FLOOR
-            alpha = 0.0
-            if not baseline_infeasible:
-                for i_schedule in qd.static(range(DEVELOPMENT_POSITIVE_J_SCHEDULE_LENGTH)):
-                    scheduled_alpha = qd.static(1.0 / (2**i_schedule))
-                    if alpha == 0.0 and self._development_positive_j_schedule_min_j[i_schedule, i_b] >= DEVELOPMENT_POSITIVE_J_FLOOR:
-                        alpha = scheduled_alpha
-            witness_alpha = 0.0 if baseline_infeasible else 1.0
-            witness_j = qd.math.inf
-            witness_tet = -1
-            for i_e in range(self.fem_solver.n_elements):
-                if not self.fem_solver.elements_el_ng[i_step + 1, i_e, i_b].active:
-                    continue
-                candidate_j = self._development_positive_j_at_alpha(i_step, i_b, i_e, witness_alpha)
-                if candidate_j < witness_j:
-                    witness_j = candidate_j
-                    witness_tet = i_e
-            self._development_positive_j_accepted_alpha[i_b] = alpha
-            self._development_positive_j_witness_tet_id[i_b] = witness_tet
-
-    @qd.kernel
-    def _blend_development_positive_j_corrections(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        for i_b, i_v in qd.ndrange(self.sim._B, self.fem_solver.n_vertices):
-            alpha = self._development_positive_j_accepted_alpha[i_b]
-            free_velocity = self.fem_solver.elements_v[i_step + 1, i_v, i_b].vel
-            self.fem_state_v.v[i_b, i_v] = free_velocity + alpha * (self.fem_state_v.v[i_b, i_v] - free_velocity)
-        if qd.static(self.rigid_solver.is_active):
-            for i_b, i_d in qd.ndrange(self.sim._B, self.rigid_solver.n_dofs):
-                alpha = self._development_positive_j_accepted_alpha[i_b]
-                free_velocity = dofs_state.vel[i_d, i_b]
-                self.rigid_state_dof.v[i_b, i_d] = free_velocity + alpha * (
-                    self.rigid_state_dof.v[i_b, i_d] - free_velocity
-                )
-
-    @qd.kernel
-    def _record_development_positive_j_no_contact(self, i_step: qd.i32):
-        for i_b in range(self.sim._B):
-            min_j = qd.math.inf
-            witness_tet = -1
-            for i_e in range(self.fem_solver.n_elements):
-                if not self.fem_solver.elements_el_ng[i_step + 1, i_e, i_b].active:
-                    continue
-                candidate_j = self._development_positive_j_at_alpha(i_step, i_b, i_e, 0.0)
-                if candidate_j < min_j:
-                    min_j = candidate_j
-                    witness_tet = i_e
-            if min_j == qd.math.inf:
-                min_j = 1.0
-            self._development_positive_j_pre_sap_min_j[i_b] = min_j
-            self._development_positive_j_trial_min_j[i_b] = min_j
-            self._development_positive_j_accepted_alpha[i_b] = 1.0
-            self._development_positive_j_witness_tet_id[i_b] = witness_tet
-
-    def _apply_development_positive_j_feasible_step(self, i_step, *, dofs_state):
-        """Accept the largest fixed endpoint step and scale paired SAP corrections."""
-        self._init_development_positive_j_reduction()
-        self._reduce_development_positive_j_endpoints(i_step)
-        self._select_development_positive_j_alpha_and_witness(i_step)
-        self._blend_development_positive_j_corrections(i_step, dofs_state=dofs_state)
-
-    @qd.kernel
-    def fem_compute_pressure_gradient(self, i_step: qd.i32):
-        for i_b, i_e in qd.ndrange(self.fem_solver._B, self.fem_solver.n_elements):
-            self.fem_pressure_gradient[i_b, i_e].fill(0.0)
-
-            for i in qd.static(range(4)):
-                i_v0 = self.fem_solver.elements_i[i_e].el2v[i]
-                i_v1 = self.fem_solver.elements_i[i_e].el2v[(i + 1) % 4]
-                i_v2 = self.fem_solver.elements_i[i_e].el2v[(i + 2) % 4]
-                i_v3 = self.fem_solver.elements_i[i_e].el2v[(i + 3) % 4]
-                pos_v0 = self.fem_solver.elements_v[i_step, i_v0, i_b].pos
-                pos_v1 = self.fem_solver.elements_v[i_step, i_v1, i_b].pos
-                pos_v2 = self.fem_solver.elements_v[i_step, i_v2, i_b].pos
-                pos_v3 = self.fem_solver.elements_v[i_step, i_v3, i_b].pos
-
-                e10 = pos_v0 - pos_v1
-                e12 = pos_v2 - pos_v1
-                e13 = pos_v3 - pos_v1
-
-                area_vector = e12.cross(e13)
-                signed_volume = area_vector.dot(e10)
-                if qd.abs(signed_volume) > gs.EPS:
-                    grad_i = area_vector / signed_volume
-                    self.fem_pressure_gradient[i_b, i_e] += grad_i * self.fem_pressure[i_v0]
-
-    # ------------------------------------------------------------------------------------
-    # -------------------------------------- BVH -----------------------------------------
-    # ------------------------------------------------------------------------------------
-
-    def update_bvh(self, i_step: qd.i32):
-        if self._fem_floor_contact_type == FEMFloorContactType.TET or self._enable_fem_self_tet_contact or self._enable_rigid_fem_contact:
-            self.update_fem_surface_tet_bvh(i_step)
-
-        if self._enable_rigid_fem_contact:
-            self.rigid_local_tri_bvh_forest.update_world_root_aabbs(
-                links_info=self.rigid_solver.links_info,
-                geoms_info=self.rigid_solver.geoms_info,
-                geoms_state=self.rigid_solver.geoms_state,
-                static_rigid_sim_config=self.rigid_solver._static_rigid_sim_config,
-            )
-
-        if self.rigid_solver.is_active and self._rigid_rigid_contact_type == RigidRigidContactType.TET:
-            self.update_rigid_tet_bvh()
-
-    def update_fem_surface_tet_bvh(self, i_step: qd.i32):
-        self.compute_fem_surface_tet_aabb(i_step)
-        self.fem_surface_tet_bvh.build()
-
-    def update_rigid_tet_bvh(self):
-        self.compute_rigid_tet_aabb()
-        self.rigid_tet_bvh.build()
-
-    @qd.kernel
-    def compute_fem_surface_tet_aabb(self, i_step: qd.i32):
-        aabbs = qd.static(self.fem_surface_tet_aabb.aabbs)
-        for i_b, i_se in qd.ndrange(self.fem_solver._B, self.fem_solver.n_surface_elements):
-            i_e = self.fem_solver.surface_elements[i_se]
-            i_vs = self.fem_solver.elements_i[i_e].el2v
-
-            aabbs[i_b, i_se].min.fill(np.inf)
-            aabbs[i_b, i_se].max.fill(-np.inf)
-            for i in qd.static(range(4)):
-                pos_v = self.fem_solver.elements_v[i_step, i_vs[i], i_b].pos
-                aabbs[i_b, i_se].min = qd.min(aabbs[i_b, i_se].min, pos_v)
-                aabbs[i_b, i_se].max = qd.max(aabbs[i_b, i_se].max, pos_v)
-
-    @qd.kernel
-    def compute_rigid_tet_aabb(self):
-        aabbs = qd.static(self.rigid_tet_aabb.aabbs)
-        for i_b, i_e in qd.ndrange(self._B, self.n_rigid_volume_elems):
-            i_v0 = self.rigid_volume_elems[i_e][0]
-            i_v1 = self.rigid_volume_elems[i_e][1]
-            i_v2 = self.rigid_volume_elems[i_e][2]
-            i_v3 = self.rigid_volume_elems[i_e][3]
-            pos_v0 = self.rigid_volume_verts[i_b, i_v0]
-            pos_v1 = self.rigid_volume_verts[i_b, i_v1]
-            pos_v2 = self.rigid_volume_verts[i_b, i_v2]
-            pos_v3 = self.rigid_volume_verts[i_b, i_v3]
-            aabbs[i_b, i_e].min = qd.min(pos_v0, pos_v1, pos_v2, pos_v3)
-            aabbs[i_b, i_e].max = qd.max(pos_v0, pos_v1, pos_v2, pos_v3)
-
-    # ------------------------------------------------------------------------------------
-    # ------------------------------------- Solve ----------------------------------------
-    # ------------------------------------------------------------------------------------
-
-    def sap_solve(self, i_step):
-        self._legacy_sap_health_fields = None
-        self._post_final_sap_health_fields = None
-        if self._use_original_momentum_objective:
-            self._sparse_direct_sap_solve(i_step)
-            return
-        if self._enable_rigid_fem_contact_patch_preconditioner:
-            self._reset_rigid_fem_contact_patch_health()
-        if self._enable_rigid_fem_contact_tet_schwarz_preconditioner:
-            self._reset_rigid_fem_contact_tet_schwarz_health()
-        self._init_sap_solve(i_step, dofs_state=self.rigid_solver.dofs_state)
-        use_snap_coarse = self.rigid_fem_snap_coarse is not None
-        if use_snap_coarse:
-            self.rigid_fem_snap_coarse.refresh(i_step)
-        for iter in range(self._n_sap_iterations):
-            # init gradient and preconditioner
-            self.compute_unconstrained_gradient_diag(i_step, iter)
-
-            # compute contact hessian and gradient
-            self.compute_constraint_contact_gradient_hessian_diag_prec()
-            self.check_sap_convergence(rigid_global_info=self.rigid_solver._rigid_global_info)
-            # solve for the vertex velocity
-            if use_snap_coarse:
-                self.rigid_fem_snap_coarse.prepare()
-                self._rigid_fem_snap_coarse_pcg_solve()
-            elif self._enable_rigid_fem_contact_patch_preconditioner:
-                self._prepare_rigid_fem_contact_patch_preconditioner()
-                self._rigid_fem_contact_patch_pcg_solve()
-            else:
-                self.pcg_solve()
-            self._accumulate_pcg_budget_exhaustion()
-
-            # line search
-            self.exact_linesearch(i_step)
-            self._accumulate_linesearch_budget_exhaustion()
-        if self._enable_qualification_post_final_sap_health:
-            self._legacy_sap_health_fields = self._snapshot_sap_health_fields()
-            self._recompute_qualification_post_final_sap_health(i_step, positive_marker=1)
-            self._post_final_sap_health_fields = self._snapshot_sap_health_fields()
-
-    def _sparse_direct_sap_solve(self, i_step):
-        self._direct_sap_iterations = 0
-        self._direct_final_original_momentum_norm = 0.0
-        self._direct_converged = False
-        self._direct_assembly_seconds = 0.0
-        self._direct_factor_seconds = 0.0
-        self._direct_solve_seconds = 0.0
-        self._direct_transfer_seconds = 0.0
-        self._enriched_setup_seconds = 0.0
-        self._enriched_solve_seconds = 0.0
-        self._enriched_transfer_seconds = 0.0
-        self._contact_schur_setup_seconds = 0.0
-        self._contact_schur_solve_seconds = 0.0
-        self._contact_schur_transfer_seconds = 0.0
-        iterations_by_batch = np.zeros(self._B, dtype=np.int64)
-        self._prepare_sparse_direct_fem_momentum()
-        self._init_sap_solve(i_step, dofs_state=self.rigid_solver.dofs_state)
-
-        self.compute_unconstrained_gradient_diag(i_step, 0)
-        self.compute_constraint_contact_gradient_hessian_diag_prec()
-        self.check_sap_convergence(rigid_global_info=self.rigid_solver._rigid_global_info)
-        if self._linear_solver == "enriched_pcg":
-            self._prepare_enriched_substep_system(i_step)
-        elif self._linear_solver == "contact_schur":
-            setup_start = time.perf_counter()
-            self.contact_schur.refresh(i_step)
-            self._contact_schur_setup_seconds += time.perf_counter() - setup_start
-            self._contact_schur_rows_by_batch = self.contact_schur.rows_by_batch
-            self._contact_schur_true_residual_work = np.zeros(self._B, dtype=np.float64)
-            self._contact_schur_linear_converged_work = np.ones(self._B, dtype=np.bool_)
-
-        for outer_iteration in range(self._n_sap_iterations):
-            active_before_step = self.batch_active.to_numpy().astype(bool, copy=False)
-            if not np.any(active_before_step):
-                break
-            if self._linear_solver == "sparse_direct":
-                self._sparse_direct_newton_solve()
-            elif self._linear_solver == "contact_schur":
-                solve_start = time.perf_counter()
-                residual, converged = self.contact_schur.solve(
-                    validate=outer_iteration + 1 == self._n_sap_iterations
-                )
-                self._contact_schur_solve_seconds += time.perf_counter() - solve_start
-                self._contact_schur_true_residual_work = residual
-                self._contact_schur_linear_converged_work &= converged
-            else:
-                self._enriched_pcg_newton_solve()
-                self._accumulate_pcg_budget_exhaustion()
-            self.exact_linesearch(i_step)
-            self._accumulate_linesearch_budget_exhaustion()
-            self._direct_sap_iterations += 1
-            iterations_by_batch[active_before_step] += 1
-
-            # Recompute the original momentum defect at the accepted velocity.
-            self.compute_unconstrained_gradient_diag(i_step, 1)
-            self.compute_constraint_contact_gradient_hessian_diag_prec()
-            self.check_sap_convergence(rigid_global_info=self.rigid_solver._rigid_global_info)
-
-        active = self.batch_active.to_numpy().astype(bool, copy=False)
-        final_norm = np.asarray(self.sap_state.gradient_norm.to_numpy(), dtype=np.float64)
-        if self._linear_solver == "sparse_direct":
-            self._direct_sap_iterations_by_batch = tuple(int(value) for value in iterations_by_batch)
-            self._direct_final_original_momentum_norm_by_batch = tuple(float(value) for value in final_norm)
-            self._direct_converged_by_batch = tuple(bool(value) for value in ~active)
-            self._direct_final_original_momentum_norm = float(np.max(final_norm, initial=0.0))
-            self._direct_converged = not bool(np.any(active))
-            self._direct_assembly_seconds_total += self._direct_assembly_seconds
-            self._direct_factor_seconds_total += self._direct_factor_seconds
-            self._direct_solve_seconds_total += self._direct_solve_seconds
-            self._direct_transfer_seconds_total += self._direct_transfer_seconds
-        elif self._linear_solver == "enriched_pcg":
-            self._enriched_sap_iterations_by_batch = tuple(int(value) for value in iterations_by_batch)
-            self._enriched_final_original_momentum_norm_by_batch = tuple(float(value) for value in final_norm)
-            self._enriched_sap_converged_by_batch = tuple(bool(value) for value in ~active)
-            self._enriched_iterations_by_batch = tuple(int(value) for value in self._enriched_iterations_work)
-            self._enriched_true_residual_norm_by_batch = tuple(
-                float(value) for value in self._enriched_true_residual_work
-            )
-            self._enriched_linear_converged_by_batch = tuple(
-                bool(value) for value in self._enriched_linear_converged_work
-            )
-            self._enriched_setup_seconds_total += self._enriched_setup_seconds
-            self._enriched_solve_seconds_total += self._enriched_solve_seconds
-            self._enriched_transfer_seconds_total += self._enriched_transfer_seconds
-        else:
-            self._contact_schur_sap_iterations_by_batch = tuple(int(value) for value in iterations_by_batch)
-            self._contact_schur_final_original_momentum_norm_by_batch = tuple(
-                float(value) for value in final_norm
-            )
-            self._contact_schur_sap_converged_by_batch = tuple(bool(value) for value in ~active)
-            self._contact_schur_true_residual_norm_by_batch = tuple(
-                float(value) for value in self._contact_schur_true_residual_work
-            )
-            self._contact_schur_linear_converged_by_batch = tuple(
-                bool(value) for value in self._contact_schur_linear_converged_work
-            )
-            self._contact_schur_setup_seconds_total += self._contact_schur_setup_seconds
-            self._contact_schur_solve_seconds_total += self._contact_schur_solve_seconds
-            self._contact_schur_transfer_seconds_total += self._contact_schur_transfer_seconds
-
-            if (
-                os.environ.get("GENESIS_FEM_CUDSS_TELEMETRY") == "1"
-                and (int(self.sim.cur_substep_global) + 1) % 20 == 0
-            ):
-                print(
-                    "[contact Schur] "
-                    f"substeps={int(self.sim.cur_substep_global) + 1} "
-                    f"setup_s={self._contact_schur_setup_seconds_total:.6f} "
-                    f"solve_s={self._contact_schur_solve_seconds_total:.6f} "
-                    f"transfer_s={self._contact_schur_transfer_seconds_total:.6f} "
-                    f"rows={self._contact_schur_rows_by_batch} "
-                    f"sap_iterations={self._contact_schur_sap_iterations_by_batch}",
-                    flush=True,
-                )
-
-        if self._enable_qualification_post_final_sap_health:
-            self._legacy_sap_health_fields = self._snapshot_sap_health_fields()
-            self._post_final_sap_health_fields = self._legacy_sap_health_fields
-
-    def _prepare_enriched_substep_system(self, i_step):
-        setup_start = time.perf_counter()
-        transfer_before = self._enriched_transfer_seconds
-        self.enriched_pcg.refresh(i_step)
-        transfer_elapsed = self._enriched_transfer_seconds - transfer_before
-        self._enriched_setup_seconds += max(0.0, time.perf_counter() - setup_start - transfer_elapsed)
-        self.batch_pcg_active.fill(False)
-        self.pcg_state.rTr.fill(0.0)
-        self.pcg_state.rTz.fill(0.0)
-        self._enriched_geometry_columns_by_batch = self.enriched_pcg.geometry_columns_by_batch
-        self._enriched_response_columns_by_batch = self.enriched_pcg.response_columns_by_batch
-        self._enriched_retained_columns_by_batch = self.enriched_pcg.retained_columns_by_batch
-        self._enriched_iterations_work = np.zeros(self._B, dtype=np.int64)
-        self._enriched_true_residual_work = np.zeros(self._B, dtype=np.float64)
-        self._enriched_linear_converged_work = np.ones(self._B, dtype=np.bool_)
-
-    def _enriched_pcg_newton_solve(self):
-        setup_start = time.perf_counter()
-        transfer_before = self._enriched_transfer_seconds
-        self.enriched_pcg.prepare_hessian()
-        transfer_elapsed = self._enriched_transfer_seconds - transfer_before
-        self._enriched_setup_seconds += max(0.0, time.perf_counter() - setup_start - transfer_elapsed)
-        solve_start = time.perf_counter()
-        transfer_before = self._enriched_transfer_seconds
-        iterations, residual, converged = self.enriched_pcg.solve()
-        transfer_elapsed = self._enriched_transfer_seconds - transfer_before
-        self._enriched_solve_seconds += max(0.0, time.perf_counter() - solve_start - transfer_elapsed)
-        self._enriched_iterations_work += iterations
-        self._enriched_true_residual_work = residual
-        self._enriched_linear_converged_work &= converged
-        self._enriched_iterations_by_batch = tuple(int(value) for value in self._enriched_iterations_work)
-        self._enriched_true_residual_norm_by_batch = tuple(
-            float(value) for value in self._enriched_true_residual_work
-        )
-        self._enriched_linear_converged_by_batch = tuple(
-            bool(value) for value in self._enriched_linear_converged_work
-        )
-
-    def _snapshot_sap_health_fields(self):
-        """Read the existing SAP diagnostic fields without mutating solver state."""
-        return (
-            self._field_vector(self.batch_active, dtype=np.bool_, label="batch_active"),
-            self._field_vector(self.batch_pcg_active, dtype=np.bool_, label="batch_pcg_active"),
-            self._field_vector(self.batch_linesearch_active, dtype=np.bool_, label="batch_linesearch_active"),
-            self._field_vector(
-                self.batch_pcg_budget_exhausted, dtype=np.bool_, label="batch_pcg_budget_exhausted"
-            ),
-            self._field_vector(
-                self.batch_linesearch_budget_exhausted, dtype=np.bool_, label="batch_linesearch_budget_exhausted"
-            ),
-            self._field_vector(self.sap_state.gradient_norm, dtype=np.float64, label="gradient_norm"),
-            self._field_vector(self.sap_state.momentum_norm, dtype=np.float64, label="momentum_norm"),
-            self._field_vector(self.sap_state.impulse_norm, dtype=np.float64, label="impulse_norm"),
-            self._field_vector(self.pcg_state.rTr, dtype=np.float64, label="pcg_rTr"),
-            self._field_vector(self.pcg_state.rTz, dtype=np.float64, label="pcg_rTz"),
-        )
-
-    def _recompute_qualification_post_final_sap_health(self, i_step, *, positive_marker):
-        """Recheck only final-active batches before ``update_vel`` for qualification.
-
-        ``batch_active`` intentionally remains a monotone mask. Batches that
-        became inactive in an earlier outer iteration were not changed since
-        their already-converged diagnostic; only the remaining active batches
-        need a completed-state recomputation. This routine never runs PCG or
-        line search and does not write physical position or velocity state.
-        """
-        if type(positive_marker) is not int or positive_marker <= 0:
-            raise ValueError("post-final SAP recomputation requires a positive unconstrained-gradient marker")
-        self.compute_unconstrained_gradient_diag(i_step, positive_marker)
-        self.compute_constraint_contact_gradient_hessian_diag_prec()
-        self.check_sap_convergence(rigid_global_info=self.rigid_solver._rigid_global_info)
-
-    @qd.kernel
-    def check_sap_convergence(self, rigid_global_info: array_class.RigidGlobalInfo):
-        self.clear_sap_norms()
-        if qd.static(self.fem_solver.is_active):
-            self.add_fem_norms()
-        if qd.static(self.rigid_solver.is_active):
-            self.add_rigid_norms(rigid_global_info=rigid_global_info)
-        self.update_batch_active()
-
-    @qd.func
-    def clear_sap_norms(self):
-        for i_b in range(self._B):
-            if not self.batch_active[i_b]:
-                continue
-            self.sap_state[i_b].gradient_norm = 0.0
-            self.sap_state[i_b].momentum_norm = 0.0
-            self.sap_state[i_b].impulse_norm = 0.0
-
-    @qd.func
-    def add_fem_norms(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_active[i_b]:
-                continue
-            self.sap_state[i_b].gradient_norm += (
-                self.fem_state_v.gradient[i_b, i_v].norm_sqr() / self.fem_solver.elements_v_info[i_v].mass
-            )
-            self.sap_state[i_b].momentum_norm += (
-                self.fem_state_v.v[i_b, i_v].norm_sqr() * self.fem_solver.elements_v_info[i_v].mass
-            )
-            self.sap_state[i_b].impulse_norm += (
-                self.fem_state_v.impulse[i_b, i_v].norm_sqr() / self.fem_solver.elements_v_info[i_v].mass
-            )
-
-    @qd.func
-    def add_rigid_norms(self, rigid_global_info: array_class.RigidGlobalInfo):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_active[i_b]:
-                continue
-            self.sap_state[i_b].gradient_norm += (
-                self.rigid_state_dof.gradient[i_b, i_d] ** 2 / rigid_global_info.mass_mat[i_d, i_d, i_b]
-            )
-            self.sap_state[i_b].momentum_norm += (
-                self.rigid_state_dof.v[i_b, i_d] ** 2 * rigid_global_info.mass_mat[i_d, i_d, i_b]
-            )
-            self.sap_state[i_b].impulse_norm += (
-                self.rigid_state_dof.impulse[i_b, i_d] ** 2 / rigid_global_info.mass_mat[i_d, i_d, i_b]
-            )
-
-    @qd.func
-    def update_batch_active(self):
-        for i_b in range(self._B):
-            if not self.batch_active[i_b]:
-                continue
-            if qd.static(self._use_original_momentum_objective):
-                self.sap_state[i_b].gradient_norm = qd.sqrt(self.sap_state[i_b].gradient_norm)
-                self.sap_state[i_b].momentum_norm = qd.sqrt(self.sap_state[i_b].momentum_norm)
-                self.sap_state[i_b].impulse_norm = qd.sqrt(self.sap_state[i_b].impulse_norm)
-                norm_thr = self._sap_convergence_atol + self._sap_convergence_rtol * qd.max(
-                    self.sap_state[i_b].momentum_norm, self.sap_state[i_b].impulse_norm
-                )
-                self.batch_active[i_b] = self.sap_state[i_b].gradient_norm > norm_thr
-            else:
-                norm_thr = self._sap_convergence_atol + self._sap_convergence_rtol * qd.max(
-                    self.sap_state[i_b].momentum_norm, self.sap_state[i_b].impulse_norm
-                )
-                self.batch_active[i_b] = self.sap_state[i_b].gradient_norm >= norm_thr
-
-    @qd.kernel
-    def compute_regularization(
-        self,
-        dofs_state: array_class.DofsState,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        for contact in qd.static(self.contact_handlers):
-            contact.compute_regularization(entities_info=entities_info, rigid_global_info=rigid_global_info)
-        if qd.static(self.rigid_solver.is_active and self.rigid_solver.n_equalities > 0):
-            self.equality_constraint_handler.compute_regularization(dofs_state=dofs_state)
-        if qd.static(self._enable_sap_joint_limits):
-            self.joint_limit_constraint_handler.compute_regularization(
-                entities_info=entities_info, rigid_global_info=rigid_global_info
-            )
-
-    @qd.kernel
-    def _init_sap_solve(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        self._init_v(i_step, dofs_state=dofs_state)
-        self.batch_active.fill(True)
-        self.batch_pcg_budget_exhausted.fill(False)
-        self.batch_linesearch_budget_exhausted.fill(False)
-
-    @qd.kernel
-    def _accumulate_pcg_budget_exhaustion(self):
-        for i_b in range(self._B):
-            self.batch_pcg_budget_exhausted[i_b] |= self.batch_pcg_active[i_b]
-
-    @qd.kernel
-    def _accumulate_linesearch_budget_exhaustion(self):
-        for i_b in range(self._B):
-            self.batch_linesearch_budget_exhausted[i_b] |= self.batch_linesearch_active[i_b]
-
-    @qd.func
-    def _init_v(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        if qd.static(self.fem_solver.is_active):
-            if qd.static(self._linear_solver == "contact_schur"):
-                self._init_v_fem_previous(i_step)
-            else:
-                self._init_v_fem(i_step)
-        if qd.static(self.rigid_solver.is_active):
-            if qd.static(self._linear_solver == "contact_schur"):
-                self._init_v_rigid_previous(i_step, dofs_state=dofs_state)
-            else:
-                self._init_v_rigid(i_step, dofs_state=dofs_state)
-
-    @qd.func
-    def _init_v_fem(self, i_step: qd.i32):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            self.fem_state_v.v[i_b, i_v] = self.fem_solver.elements_v[i_step + 1, i_v, i_b].vel
-
-    @qd.func
-    def _init_v_fem_previous(self, i_step: qd.i32):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            self.fem_state_v.v[i_b, i_v] = self.fem_solver.elements_v[i_step, i_v, i_b].vel
-
-    @qd.func
-    def _init_v_rigid(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        for i_b, i_d in qd.ndrange(self.rigid_solver._B, self.rigid_solver.n_dofs):
-            self.rigid_state_dof.v[i_b, i_d] = dofs_state.vel[i_d, i_b]
-
-    @qd.func
-    def _init_v_rigid_previous(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        for i_b, i_d in qd.ndrange(self.rigid_solver._B, self.rigid_solver.n_dofs):
-            self.rigid_state_dof.v[i_b, i_d] = dofs_state.vel_prev[i_d, i_b]
-
-    def compute_unconstrained_gradient_diag(self, i_step: qd.i32, iter: int):
-        self.init_unconstrained_gradient_diag(i_step)
-        # With an inexact free velocity c, the original free momentum is
-        # A_f(v-c)-r_f.  This is -r_f at iteration zero.
-        if iter > 0 or self._use_original_momentum_objective:
-            self.compute_unconstrained_gradient()
-
-    def init_unconstrained_gradient_diag(self, i_step: qd.i32):
-        if self.fem_solver.is_active:
-            self.init_fem_unconstrained_gradient_diag(i_step)
-        if self.rigid_solver.is_active:
-            self.init_rigid_unconstrained_gradient(dofs_state=self.rigid_solver.dofs_state)
-
-    @qd.kernel
-    def init_fem_unconstrained_gradient_diag(self, i_step: qd.i32):
-        dt2 = self.fem_solver._substep_dt**2
-        for i_b, i_v in qd.ndrange(self.fem_solver._B, self.fem_solver.n_vertices):
-            self.fem_state_v.gradient[i_b, i_v].fill(0.0)
-            # was using position now using velocity, need to multiply dt^2
-            self.pcg_fem_state_v[i_b, i_v].diag3x3 = self.fem_solver.pcg_state_v[i_b, i_v].diag3x3 * dt2
-            self.fem_state_v.v_diff[i_b, i_v] = (
-                self.fem_state_v.v[i_b, i_v] - self.fem_solver.elements_v[i_step + 1, i_v, i_b].vel
-            )
-
-    @qd.kernel
-    def init_rigid_unconstrained_gradient(self, dofs_state: array_class.DofsState):
-        for i_b, i_d in qd.ndrange(self.rigid_solver._B, self.rigid_solver.n_dofs):
-            self.rigid_state_dof.gradient[i_b, i_d] = 0.0
-            self.rigid_state_dof.v_diff[i_b, i_d] = self.rigid_state_dof.v[i_b, i_d] - dofs_state.vel[i_d, i_b]
-
-    def compute_unconstrained_gradient(self):
-        if self.fem_solver.is_active:
-            self.compute_fem_unconstrained_gradient()
-        if self.rigid_solver.is_active:
-            self.compute_rigid_unconstrained_gradient(rigid_global_info=self.rigid_solver._rigid_global_info)
-
-    @qd.kernel
-    def compute_fem_unconstrained_gradient(self):
-        self.compute_fem_matrix_vector_product(self.fem_state_v.v_diff, self.fem_state_v.gradient, self.batch_active)
-        if qd.static(self._use_original_momentum_objective):
-            for i_b, i_v in qd.ndrange(self.fem_solver._B, self.fem_solver.n_vertices):
-                if self.batch_active[i_b]:
-                    self.fem_state_v.gradient[i_b, i_v] -= self._direct_fem_free_residual[i_b, i_v]
-
-    @qd.kernel
-    def compute_rigid_unconstrained_gradient(self, rigid_global_info: array_class.RigidGlobalInfo):
-        self.pcg_rigid_state_dof.Ap.fill(0.0)
-        for i_b, i_d0, i_d1 in qd.ndrange(self.rigid_solver._B, self.rigid_solver.n_dofs, self.rigid_solver.n_dofs):
-            if not self.batch_active[i_b]:
-                continue
-            self.rigid_state_dof.gradient[i_b, i_d1] += (
-                rigid_global_info.mass_mat[i_d1, i_d0, i_b] * self.rigid_state_dof.v_diff[i_b, i_d0]
-            )
-
-    @qd.kernel
-    def compute_constraint_contact_gradient_hessian_diag_prec(self):
-        self.clear_impulses()
-        if qd.static(self.rigid_solver.is_active and self.rigid_solver.n_equalities > 0):
-            self.equality_constraint_handler.compute_gradient_hessian_diag()
-        if qd.static(self._enable_sap_joint_limits):
-            self.joint_limit_constraint_handler.compute_gradient_hessian_diag()
-        for contact in qd.static(self.contact_handlers):
-            contact.compute_gradient_hessian_diag()
-        self.compute_preconditioner()
-
-    @qd.func
-    def clear_impulses(self):
-        if qd.static(self.fem_solver.is_active):
-            self.clear_fem_impulses()
-        if qd.static(self.rigid_solver.is_active):
-            self.clear_rigid_impulses()
-
-    @qd.func
-    def clear_fem_impulses(self):
-        for i_b, i_v in qd.ndrange(self.fem_solver._B, self.fem_solver.n_vertices):
-            if not self.batch_active[i_b]:
-                continue
-            self.fem_state_v[i_b, i_v].impulse.fill(0.0)
-
-    @qd.func
-    def clear_rigid_impulses(self):
-        for i_b, i_d in qd.ndrange(self.rigid_solver._B, self.rigid_solver.n_dofs):
-            if not self.batch_active[i_b]:
-                continue
-            self.rigid_state_dof[i_b, i_d].impulse = 0.0
-
-    @qd.func
-    def compute_preconditioner(self):
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_preconditioner()
-
-    @qd.func
-    def compute_fem_preconditioner(self):
-        for i_b, i_v in qd.ndrange(self.fem_solver._B, self.fem_solver.n_vertices):
-            if not self.batch_active[i_b]:
-                continue
-            self.pcg_fem_state_v[i_b, i_v].prec = self.pcg_fem_state_v[i_b, i_v].diag3x3.inverse()
-
-    @qd.func
-    def _rigid_fem_contact_patch_index(self, element_idx, link_idx):
-        entity_slot = self.rigid_fem_contact_patch_fem_entity_by_element[element_idx]
-        link_slot = self.rigid_fem_contact_patch_link_slot_by_global_link[link_idx]
-        return entity_slot * self._rigid_fem_contact_patch_n_enabled_links + link_slot
-
-    @qd.func
-    def _rigid_fem_contact_patch_row_is_active(self, row_idx):
-        G = self.rigid_fem_contact.contact_pairs.sap_info[row_idx].G
-        norm_sqr = 0.0
-        for i, j in qd.static(qd.ndrange(3, 3)):
-            norm_sqr += G[i, j] * G[i, j]
-        return norm_sqr > 0.0
-
-    @qd.kernel
-    def _reset_rigid_fem_contact_patch_health(self):
-        for i_b in range(self._B):
-            self.rigid_fem_contact_patch_health_seen[i_b] = False
-            self.rigid_fem_contact_patch_min_active_count[i_b] = 0
-            self.rigid_fem_contact_patch_min_rank[i_b] = 0
-            self.rigid_fem_contact_patch_max_rank[i_b] = 0
-            self.rigid_fem_contact_patch_all_coarse_finite[i_b] = True
-
-    @qd.kernel
-    def _reset_rigid_fem_contact_tet_schwarz_health(self):
-        for i_b in range(self._B):
-            self.rigid_fem_contact_tet_schwarz_health_seen[i_b] = False
-            self.rigid_fem_contact_tet_schwarz_min_active_block_count[i_b] = 0
-            self.rigid_fem_contact_tet_schwarz_max_vertex_overlap[i_b] = 0
-            self.rigid_fem_contact_tet_schwarz_max_link_overlap[i_b] = 0
-            self.rigid_fem_contact_tet_schwarz_max_link_rank[i_b] = 0
-            self.rigid_fem_contact_tet_schwarz_min_factor_pivot[i_b] = 0.0
-            self.rigid_fem_contact_tet_schwarz_all_factors_valid[i_b] = True
-
-    @qd.kernel
-    def _begin_rigid_fem_contact_tet_schwarz_outer_setup(self):
-        self.rigid_fem_contact_tet_schwarz_pair_mark.fill(False)
-        self.rigid_fem_contact_tet_schwarz_tet_active.fill(False)
-        self.rigid_fem_contact_tet_schwarz_link_active.fill(False)
-        self.rigid_fem_contact_tet_schwarz_active_pair_count[None] = 0
-        self.rigid_fem_contact_tet_schwarz_pair_compaction_valid[None] = True
-        self.rigid_fem_contact_tet_schwarz_pair_batch.fill(-1)
-        self.rigid_fem_contact_tet_schwarz_pair_surface_slot.fill(-1)
-        self.rigid_fem_contact_tet_schwarz_pair_link_slot.fill(-1)
-        self.rigid_fem_contact_tet_schwarz_link_basis_valid.fill(True)
-        self.rigid_fem_contact_tet_schwarz_factor_valid.fill(False)
-        self.rigid_fem_contact_tet_schwarz_pair_active_dimension.fill(0)
-        self.rigid_fem_contact_tet_schwarz_pair_min_pivot.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_tet_packed_hff.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_packed_factor.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_vertex_multiplicity.fill(0)
-        self.rigid_fem_contact_tet_schwarz_link_multiplicity.fill(0)
-        self.rigid_fem_contact_tet_schwarz_work.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_rank.fill(0)
-        self.rigid_fem_contact_tet_schwarz_link_retained_mask.fill(0)
-        self.rigid_fem_contact_tet_schwarz_link_basis_rigid.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_delassus.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_twist_basis.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_reduced_factor.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_hg_fem.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_hg_rigid.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_hg_invalid.fill(0)
-        self.rigid_fem_contact_tet_schwarz_link_q0_max_norm_sqr.fill(0.0)
-        self.rigid_fem_contact_tet_schwarz_link_reduction.fill(0.0)
-        for i_b in range(self._B):
-            self.rigid_fem_contact_tet_schwarz_batch_active[i_b] = self.batch_pcg_active[i_b]
-
-    @qd.kernel
-    def _mark_rigid_fem_contact_tet_schwarz_pairs(self):
-        pairs = qd.static(self.rigid_fem_contact.contact_pairs)
-        sap_info = qd.static(self.rigid_fem_contact.contact_pairs.sap_info)
-        for i_row in range(self.rigid_fem_contact.n_contact_pairs[None]):
-            i_b = pairs[i_row].batch_idx
-            if not self.rigid_fem_contact_tet_schwarz_batch_active[i_b]:
-                continue
-            norm_sqr = 0.0
-            finite = True
-            for i, j in qd.static(qd.ndrange(3, 3)):
-                value = sap_info[i_row].G[i, j]
-                norm_sqr += value * value
-                finite = finite and not qd.math.isnan(value) and not qd.math.isinf(value)
-            if finite and norm_sqr > 0.0:
-                surface_slot = self.rigid_fem_contact_tet_schwarz_surface_slot_by_element[
-                    pairs[i_row].geom_idx0
-                ]
-                link_slot = self.rigid_fem_contact_patch_link_slot_by_global_link[
-                    pairs[i_row].link_idx
-                ]
-                if surface_slot >= 0 and link_slot >= 0:
-                    key = (
-                        surface_slot * self._rigid_fem_contact_patch_n_enabled_links
-                        + link_slot
+            if self._enriched_weights is not None:
+                positions = qd_to_torch(fem_state.vertices.pos, transpose=True)
+                masses = qd_to_torch(fem_info.vertices.mass, transpose=True)
+            use_contact_patch = self.options.enable_rigid_fem_contact_patch_preconditioner
+            if use_contact_patch:
+                handler = self.handlers.rigid_fem
+                patch_contacts = torch.empty((n_constraints, 2), dtype=gs.tc_int, device=gs.device)
+                contact_points = torch.empty((n_constraints, 3), dtype=gs.tc_float, device=gs.device)
+                if n_constraints:
+                    kernel_export_sap_patch_contacts(
+                        self.handlers.constraints.index(handler), patch_contacts, contact_points,
+                        self.sap_state.constraint_order, handler.contact_pairs, self.sap_info,
                     )
-                    self.rigid_fem_contact_tet_schwarz_pair_mark[i_b, key] = True
-
-    @qd.kernel
-    def _compact_rigid_fem_contact_tet_schwarz_pairs(self):
-        for i_b, key in qd.ndrange(self._B, self._rigid_fem_contact_tet_schwarz_n_pair_keys):
-            if not (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_pair_mark[i_b, key]
-            ):
-                continue
-            i_pair = qd.atomic_add(
-                self.rigid_fem_contact_tet_schwarz_active_pair_count[None], 1
+                tetrahedra = qd_to_torch(fem_info.elements.el2v, transpose=True).long()
+                vertices_entities = qd_to_torch(self.sap_info.fem_vertices_entity_idx, transpose=True)
+                link_twists = None
+                if self.options.enable_rigid_fem_contact_tet_schwarz_preconditioner and n_rigid_dofs:
+                    link_twists = torch.zeros(
+                        (self.n_envs_, rigid_solver.n_links, n_rigid_dofs, 6), dtype=gs.tc_float, device=gs.device
+                    )
+                    kernel_export_sap_rigid_link_twists(link_twists, dofs_state, links_state, links_info, self.sap_config)
+            newton_args = (
+                fem_state, dofs_state, links_state, self.sap_state, fem_info, vertex_constraints, links_info,
+                rigid_info, self.sap_info, fem_config, rigid_config, self.sap_config, *self.handlers,
             )
-            if i_pair < self._rigid_fem_contact_tet_schwarz_max_active_pairs:
-                self.rigid_fem_contact_tet_schwarz_pair_batch[i_pair] = i_b
-                self.rigid_fem_contact_tet_schwarz_pair_surface_slot[i_pair] = (
-                    key // self._rigid_fem_contact_patch_n_enabled_links
+            for _ in range(self.options.n_sap_iterations):
+                kernel_sap_direct_gradient(loops.newton_counter, *newton_args)
+                active = qd_to_numpy(self.sap_state.envs.is_active, transpose=True)
+                if not active.any():
+                    break
+                kernel_export_sap_contact_tangent(
+                    columns, jacobian, hessians, dofs_state, links_state, self.sap_state, fem_info, vertex_constraints,
+                    links_info, self.sap_info, self.sap_config, *self.handlers,
                 )
-                self.rigid_fem_contact_tet_schwarz_pair_link_slot[i_pair] = (
-                    key % self._rigid_fem_contact_patch_n_enabled_links
-                )
-            else:
-                self.rigid_fem_contact_tet_schwarz_pair_compaction_valid[None] = False
-
-    @qd.kernel
-    def _count_rigid_fem_contact_tet_schwarz_pair_multiplicity(self):
-        n_pairs = qd.min(
-            self.rigid_fem_contact_tet_schwarz_active_pair_count[None],
-            self._rigid_fem_contact_tet_schwarz_max_active_pairs,
+                gradient_parts = []
+                if self.sap_config.has_fem:
+                    fem_gradient = qd_to_torch(self.sap_state.fem_vertices.gradient, transpose=True)
+                    gradient_parts.append(fem_gradient.reshape(self.n_envs_, n_fem_dofs))
+                if self.sap_config.has_rigid:
+                    gradient_parts.append(qd_to_torch(self.sap_state.rigid_dofs.gradient, transpose=True))
+                gradient = torch.cat(gradient_parts, dim=1)
+                if use_contact_patch:
+                    diagonal_inverse = qd_to_torch(self.sap_state.fem_vertices.prec, transpose=True)
+                for i_b in np.flatnonzero(active):
+                    rows = slice(starts[i_b], starts[i_b + 1])
+                    fem_system = fem_solver.sparse_velocity_system(i_b) if self.sap_config.has_fem else None
+                    geometry = None
+                    if self._enriched_weights is not None:
+                        geometry = weighted_rigid_modes(positions[i_b], self._enriched_weights, masses, n_rigid_dofs)
+                    patch_data = None
+                    if use_contact_patch:
+                        patch_data = ContactPatchSolveData(
+                            diagonal_inverse[i_b], patch_contacts[rows], contact_points[rows],
+                            tetrahedra, vertices_entities, link_twists[i_b] if link_twists is not None else None,
+                        )
+                    direction = self._direct_solvers[i_b].solve(
+                        columns[rows], jacobian[rows], hessians[rows], gradient[i_b], fem_system, rigid_mass[i_b],
+                        geometry,
+                        substep=self.sim.cur_substep_global,
+                        patch_data=patch_data,
+                        report_health=self.options.enable_completed_solver_health,
+                    )
+                    directions[i_b] = direction
+                    if self.options.enable_completed_solver_health and self.options.linear_solver == "contact_schur":
+                        relative_tolerance = max(1e-8, 32.0 * np.finfo(gs.np_float).eps)
+                        self._health_schur_step = measure_sap_direct_step(
+                            columns[rows], jacobian[rows], hessians[rows], directions[i_b], gradient[i_b],
+                            fem_system.lower_csr(), rigid_mass[i_b], relative_tolerance,
+                        )
+                        self._health_schur_iterations += 1
+                kernel_set_sap_direct_direction(directions, self.sap_state, self.sap_config)
+                kernel_sap_direct_linesearch(loops.linesearch_counter, *newton_args)
+        elif self.sap_config.has_fem or self.sap_config.has_rigid:
+            kernel_sap_solve(
+                loops.newton_counter,
+                loops.pcg_counter,
+                loops.linesearch_counter,
+                fem_state,
+                dofs_state,
+                links_state,
+                self.sap_state,
+                fem_info,
+                vertex_constraints,
+                links_info,
+                rigid_info,
+                self.sap_info,
+                fem_config,
+                rigid_config,
+                self.sap_config,
+                *self.handlers,
+            )
+        kernel_update_vel(
+            fem_state,
+            dofs_state,
+            links_state,
+            self.sap_state,
+            self.sap_data.lagged_friction,
+            self.sap_info,
+            self.sap_config,
+            *self.handlers,
+            self.sap_data.errno,
         )
-        for i_pair in range(n_pairs):
-            i_b = self.rigid_fem_contact_tet_schwarz_pair_batch[i_pair]
-            surface_slot = self.rigid_fem_contact_tet_schwarz_pair_surface_slot[i_pair]
-            link_slot = self.rigid_fem_contact_tet_schwarz_pair_link_slot[i_pair]
-            self.rigid_fem_contact_tet_schwarz_tet_active[i_b, surface_slot] = True
-            self.rigid_fem_contact_tet_schwarz_link_active[i_b, link_slot] = True
-            for corner in qd.static(range(4)):
-                i_v = self.rigid_fem_contact_tet_schwarz_block_vertices[surface_slot, corner]
-                qd.atomic_add(self.rigid_fem_contact_tet_schwarz_vertex_multiplicity[i_b, i_v], 1)
-            qd.atomic_add(
-                self.rigid_fem_contact_tet_schwarz_link_multiplicity[i_b, link_slot], 1
+        snap = self.handlers.rigid_fem_snap
+        if snap is not None:
+            kernel_finalize_rigid_fem_snap(
+                dofs_state, links_state, self.sap_state, fem_info, links_info, self.sap_info, self.sap_config, snap
             )
+            snap.completed_substep = self.sim.cur_substep_global
 
-    @qd.kernel
-    def _assemble_rigid_fem_contact_tet_schwarz_blocks(self):
-        dt2 = self.fem_solver._substep_dt**2
-        damping_alpha_factor = self.fem_solver._damping_alpha * self.fem_solver._substep_dt + 1.0
-        damping_beta_factor = self.fem_solver._damping_beta / self.fem_solver._substep_dt + 1.0
-        rigid_pairs = qd.static(self.rigid_fem_contact.contact_pairs)
-        rigid_sap_info = qd.static(self.rigid_fem_contact.contact_pairs.sap_info)
+        readback = self._rigid_fem_readback
+        if readback is not None:
+            if readback.state is not None:
+                kernel_snapshot_sap_contacts(
+                    dofs_state, links_state, self.sap_state, readback.state, fem_info, links_info,
+                    self.sap_info, self.sap_config, self.handlers.rigid_fem, friction_details=True,
+                )
+            readback.complete(self.sim.cur_step_global, self.sim.cur_substep_global)
+        fem_readback = self._fem_fem_readback
+        if fem_readback is not None:
+            if fem_readback.state is not None:
+                kernel_snapshot_sap_contacts(
+                    dofs_state, links_state, self.sap_state, fem_readback.state, fem_info, links_info,
+                    self.sap_info, self.sap_config, self.handlers.fem_self, friction_details=False,
+                )
+            fem_readback.complete(self.sim.cur_step_global, self.sim.cur_substep_global)
 
-        for i_b, i_slot in qd.ndrange(self._B, self._rigid_fem_contact_tet_schwarz_n_blocks):
-            if not self.rigid_fem_contact_tet_schwarz_tet_active[i_b, i_slot]:
-                continue
 
-            # Velocity-scaled inertia and Rayleigh-alpha damping.
-            for block_corner, axis in qd.static(qd.ndrange(4, 3)):
-                i_v = self.rigid_fem_contact_tet_schwarz_block_vertices[i_slot, block_corner]
-                local_row = 3 * block_corner + axis
-                packed_idx = local_row * (local_row + 1) // 2 + local_row
-                self.rigid_fem_contact_tet_schwarz_tet_packed_hff[i_b, i_slot, packed_idx] += (
-                    self.fem_solver.elements_v_info[i_v].mass_over_dt2
-                    * dt2
-                    * damping_alpha_factor
+@qd.kernel(fastcache=True)
+def kernel_snapshot_sap_contacts(
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    readback: SAPContactReadbackState,
+    fem_info: FEMInfo,
+    links_info: LinksInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    handler: qd.template(),
+    friction_details: qd.template(),
+):
+    """Capture the native SAP impulses and tangential velocities at the accepted velocities."""
+    for i_p in range(handler.contact_pairs.n_pairs[None]):
+        vc = handler.compute_Jx(
+            i_p, sap_state.fem_vertices.v, sap_state.rigid_dofs.v, dofs_state, links_state, fem_info, links_info,
+            sap_config,
+        )
+        _cost, gamma, _hessian = handler.compute_contact_cost_gamma_G(i_p, vc, sap_info, sap_config)
+        frame = handler.contact_frame(i_p)
+        readback.normal_impulse[i_p] = gamma[2]
+        readback.tangential_impulse[i_p] = frame @ qd.Vector([gamma[0], gamma[1], 0.0], dt=gs.qd_float)
+        if qd.static(friction_details):
+            tangent_velocity = qd.Vector([vc[0], vc[1], 0.0], dt=gs.qd_float)
+            readback.tangential_velocity[i_p] = frame @ tangent_velocity
+            mode = qd.int32(RigidFEMReadbackMode.NO_CONTACT)
+            if gamma.norm_sqr() > 0.0:
+                is_sticking = False
+                if qd.static(sap_config.enable_lagged_friction):
+                    is_sticking = tangent_velocity.norm() <= sap_info.stiction_tolerance[None]
+                else:
+                    yt = vc[:2] * handler.contact_pairs.contact_info.Rt_inv[i_p]
+                    vn_hat = handler.contact_pairs.contact_info.vn_hat[i_p]
+                    yn = (vn_hat - vc[2]) * handler.contact_pairs.contact_info.Rn_inv[i_p]
+                    is_sticking = yt.norm(sap_info.precision[None]) <= handler.contact_pairs.contact_info.mu[i_p] * yn
+                mode = qd.int32(RigidFEMReadbackMode.STICK if is_sticking else RigidFEMReadbackMode.SLIDE)
+            readback.mode[i_p] = mode
+
+
+# ------------------------------------------------------------------------------------
+# ---------------------------------- Pressure fields ---------------------------------
+# ------------------------------------------------------------------------------------
+
+
+@qd.kernel(fastcache=True)
+def kernel_compute_rigid_pressure_gradient_rest(sap_info: SAPInfo):
+    """Compute the gradient of the pressure field of every rigid volume element in the frame of its geom."""
+    for i_e in range(sap_info.rigid_volume_elems.shape[0]):
+        sap_info.rigid_pressure_gradient_rest[i_e] = qd.Vector.zero(gs.qd_float, 3)
+        for i in qd.static(range(4)):
+            i_v0 = sap_info.rigid_volume_elems[i_e][i]
+            i_v1 = sap_info.rigid_volume_elems[i_e][(i + 1) % 4]
+            i_v2 = sap_info.rigid_volume_elems[i_e][(i + 2) % 4]
+            i_v3 = sap_info.rigid_volume_elems[i_e][(i + 3) % 4]
+            pos_v0 = sap_info.rigid_volume_verts_rest[i_v0]
+            pos_v1 = sap_info.rigid_volume_verts_rest[i_v1]
+            pos_v2 = sap_info.rigid_volume_verts_rest[i_v2]
+            pos_v3 = sap_info.rigid_volume_verts_rest[i_v3]
+
+            e10 = pos_v0 - pos_v1
+            e12 = pos_v2 - pos_v1
+            e13 = pos_v3 - pos_v1
+
+            area_vector = e12.cross(e13)
+            signed_volume = area_vector.dot(e10)
+            if qd.abs(signed_volume) > sap_info.precision[None] * e10.norm() * e12.norm() * e13.norm():
+                grad_i = area_vector / signed_volume
+                sap_info.rigid_pressure_gradient_rest[i_e] = (
+                    sap_info.rigid_pressure_gradient_rest[i_e] + grad_i * sap_info.rigid_pressure_field[i_v0]
                 )
 
-            # Visit the union of incident elements exactly once.  The first block
-            # vertex contained in an element owns that element's contribution.
-            for owner_corner in qd.static(range(4)):
-                owner_vertex = self.rigid_fem_contact_tet_schwarz_block_vertices[i_slot, owner_corner]
-                incidence_begin = self.rigid_fem_contact_tet_schwarz_incident_offsets[owner_vertex]
-                incidence_end = self.rigid_fem_contact_tet_schwarz_incident_offsets[owner_vertex + 1]
-                for incidence_idx in range(incidence_begin, incidence_end):
-                    i_e = self.rigid_fem_contact_tet_schwarz_incident_elements[incidence_idx]
-                    owns_element = True
-                    for earlier_corner in qd.static(range(owner_corner)):
-                        earlier_vertex = self.rigid_fem_contact_tet_schwarz_block_vertices[
-                            i_slot, earlier_corner
-                        ]
-                        for element_corner in qd.static(range(4)):
-                            if self.fem_solver.elements_i[i_e].el2v[element_corner] == earlier_vertex:
-                                owns_element = False
-                    if not owns_element:
-                        continue
 
-                    element_vertices = self.fem_solver.elements_i[i_e].el2v
-                    S = qd.Matrix.zero(gs.qd_float, 4, 3)
-                    B = self.fem_solver.elements_i[i_e].B
-                    S[:3, :] = B
-                    S[3, :] = -B[0, :] - B[1, :] - B[2, :]
-                    if qd.static(self.fem_solver._enable_vertex_constraints):
-                        for element_corner in qd.static(range(4)):
-                            i_v = element_vertices[element_corner]
-                            if self.fem_solver.vertex_constraints.is_constrained[i_v, i_b]:
-                                S[element_corner, :] = qd.Vector.zero(gs.qd_float, 3)
+@qd.kernel(fastcache=True)
+def kernel_update_rigid_volume_verts_pressure_gradient(geoms_state: GeomsState, sap_state: SAPState, sap_info: SAPInfo):
+    """Pose the vertices and the pressure gradients of the rigid volume meshes with their geoms."""
+    for i_v, i_b in qd.ndrange(
+        sap_info.rigid_volume_verts_rest.shape[0],
+        sap_state.rigid_volume_verts.shape[1],
+        axes=qd.static(eoa(sap_state.rigid_volume_verts)),
+    ):
+        i_g = sap_info.rigid_volume_verts_geom_idx[i_v]
+        pos = geoms_state.pos[i_g, i_b]
+        quat = geoms_state.quat[i_g, i_b]
+        R = gu.qd_quat_to_R(quat, sap_info.precision[None])
+        sap_state.rigid_volume_verts[i_v, i_b] = R @ sap_info.rigid_volume_verts_rest[i_v] + pos
 
-                    selected_corners = qd.Vector([-1, -1, -1, -1], dt=gs.qd_int)
-                    for block_corner, element_corner in qd.static(qd.ndrange(4, 4)):
-                        if (
-                            self.rigid_fem_contact_tet_schwarz_block_vertices[i_slot, block_corner]
-                            == element_vertices[element_corner]
-                        ):
-                            selected_corners[block_corner] = element_corner
-                    scale = self.fem_solver.elements_i[i_e].V * dt2 * damping_beta_factor
-                    for block_row, axis_row, block_column, axis_column in qd.static(
-                        qd.ndrange(4, 3, 4, 3)
-                    ):
-                        local_row = 3 * block_row + axis_row
-                        local_column = 3 * block_column + axis_column
-                        if local_row >= local_column:
-                            element_row = selected_corners[block_row]
-                            element_column = selected_corners[block_column]
-                            if element_row >= 0 and element_column >= 0:
-                                value = 0.0
-                                for u, q in qd.static(qd.ndrange(3, 3)):
-                                    value += (
-                                        S[element_row, u]
-                                        * self.fem_solver.elements_el_hessian[i_b, u, q, i_e][
-                                            axis_row, axis_column
-                                        ]
-                                        * S[element_column, q]
-                                    )
-                                packed_idx = local_row * (local_row + 1) // 2 + local_column
-                                self.rigid_fem_contact_tet_schwarz_tet_packed_hff[
-                                    i_b, i_slot, packed_idx
-                                ] += scale * value
+    for i_e, i_b in qd.ndrange(
+        sap_info.rigid_volume_elems.shape[0],
+        sap_state.rigid_pressure_gradient.shape[1],
+        axes=qd.static(eoa(sap_state.rigid_pressure_gradient)),
+    ):
+        i_g = sap_info.rigid_volume_elems_geom_idx[i_e]
+        quat = geoms_state.quat[i_g, i_b]
+        R = gu.qd_quat_to_R(quat, sap_info.precision[None])
+        sap_state.rigid_pressure_gradient[i_e, i_b] = R @ sap_info.rigid_pressure_gradient_rest[i_e]
 
-            # Current rigid--FEM contact rows, including neighboring rows that
-            # touch any selected vertex.
-            for i_row in range(self.rigid_fem_contact.n_contact_pairs[None]):
-                if rigid_pairs[i_row].batch_idx != i_b:
-                    continue
-                world = qd.Matrix.cols(
-                    [
-                        rigid_pairs[i_row].tangent0,
-                        rigid_pairs[i_row].tangent1,
-                        rigid_pairs[i_row].normal,
-                    ]
+
+@qd.kernel(fastcache=True)
+def kernel_compute_fem_pressure_gradient(
+    fem_state: FEMState, sap_state: SAPState, fem_info: FEMInfo, sap_info: SAPInfo
+):
+    """Compute the gradient of the pressure field of every FEM element at its current shape."""
+    for i_e, i_b in qd.ndrange(
+        fem_info.elements.V.shape[0],
+        sap_state.fem_pressure_gradient.shape[1],
+        axes=qd.static(eoa(sap_state.fem_pressure_gradient)),
+    ):
+        sap_state.fem_pressure_gradient[i_e, i_b] = qd.Vector.zero(gs.qd_float, 3)
+
+        for i in qd.static(range(4)):
+            i_v0 = fem_info.elements.el2v[i_e][i]
+            i_v1 = fem_info.elements.el2v[i_e][(i + 1) % 4]
+            i_v2 = fem_info.elements.el2v[i_e][(i + 2) % 4]
+            i_v3 = fem_info.elements.el2v[i_e][(i + 3) % 4]
+            pos_v0 = fem_state.vertices.pos[i_v0, i_b]
+            pos_v1 = fem_state.vertices.pos[i_v1, i_b]
+            pos_v2 = fem_state.vertices.pos[i_v2, i_b]
+            pos_v3 = fem_state.vertices.pos[i_v3, i_b]
+
+            e10 = pos_v0 - pos_v1
+            e12 = pos_v2 - pos_v1
+            e13 = pos_v3 - pos_v1
+
+            area_vector = e12.cross(e13)
+            signed_volume = area_vector.dot(e10)
+            if qd.abs(signed_volume) > sap_info.precision[None] * e10.norm() * e12.norm() * e13.norm():
+                grad_i = area_vector / signed_volume
+                sap_state.fem_pressure_gradient[i_e, i_b] = (
+                    sap_state.fem_pressure_gradient[i_e, i_b] + grad_i * sap_info.fem_pressure[i_v0]
                 )
-                contact_block = world @ rigid_sap_info[i_row].G @ world.transpose()
-                selected_weights = qd.Vector.zero(gs.qd_float, 4)
-                row_element = rigid_pairs[i_row].geom_idx0
-                for block_corner, element_corner in qd.static(qd.ndrange(4, 4)):
+
+
+# ------------------------------------------------------------------------------------
+# -------------------------------------- BVH -----------------------------------------
+# ------------------------------------------------------------------------------------
+
+
+@qd.kernel(fastcache=True)
+def kernel_compute_fem_surface_tet_aabb(fem_state: FEMState, bvh_leaves: BVHLeaves, fem_info: FEMInfo):
+    """Fit the box of every FEM surface tet, the leaves of the trees of the FEM contacts."""
+    for i_se, i_b in qd.ndrange(
+        fem_info.surface_elements.shape[0], bvh_leaves.aabbs_min.shape[0], axes=qd.static(eoa(fem_state.vertices.pos))
+    ):
+        i_e = fem_info.surface_elements[i_se]
+        i_vs = fem_info.elements.el2v[i_e]
+
+        leaf_min = qd.Vector([np.inf, np.inf, np.inf], dt=gs.qd_float)
+        leaf_max = -leaf_min
+        for i in qd.static(range(4)):
+            pos_v = fem_state.vertices.pos[i_vs[i], i_b]
+            leaf_min = qd.min(leaf_min, pos_v)
+            leaf_max = qd.max(leaf_max, pos_v)
+        bvh_leaves.aabbs_min[i_b, i_se] = leaf_min
+        bvh_leaves.aabbs_max[i_b, i_se] = leaf_max
+
+
+# ------------------------------------------------------------------------------------
+# ------------------------------------ Contacts --------------------------------------
+# ------------------------------------------------------------------------------------
+
+
+@qd.kernel(fastcache=True)
+def kernel_update_link_equalities(
+    dyn_state: DynState,
+    constraint_state: ConstraintState,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    rigid_config: qd.template(),
+    link_equality_handler: qd.template(),
+):
+    """Build the constraints of the equalities coupling two links of every environment (see LinkEqualityHandler)."""
+    link_equality_handler.update(dyn_state, constraint_state, dyn_info, rigid_info, sap_info, rigid_config)
+
+
+@qd.kernel(fastcache=True)
+def kernel_update_contact(
+    fem_state: FEMState,
+    geoms_state: GeomsState,
+    free_verts_state: VertsState,
+    fixed_verts_state: VertsState,
+    sap_state: SAPState,
+    fem_tets_state: BVHState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    faces_info: FacesInfo,
+    verts_info: VertsInfo,
+    geoms_info: GeomsInfo,
+    sap_info: SAPInfo,
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+    errno: qd.Tensor,
+):
+    """Detect the contacts of every handler.
+
+    A handler past the share of the capacity of an environment drops its new contacts and flags its errors.
+    """
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    contact_handlers = qd.static(handlers.contacts)
+    for i_b in range(errno.shape[0]):
+        for contact in qd.static(contact_handlers):
+            contact.clear_contacts(i_b)
+    for contact in qd.static(contact_handlers):
+        contact.detection(
+            fem_state,
+            free_verts_state,
+            fixed_verts_state,
+            geoms_state,
+            sap_state,
+            fem_tets_state,
+            fem_info,
+            vertex_constraints,
+            links_info,
+            verts_info,
+            faces_info,
+            geoms_info,
+            sap_info,
+            rigid_config,
+            sap_config,
+            errno,
+        )
+    for i_h, handler in qd.static(enumerate(constraint_handlers)):
+        sap_state.constraint_order.handlers_n_constraints[i_h + 1] = (
+            sap_state.constraint_order.handlers_n_constraints[i_h] + handler.n_constraints()
+        )
+
+
+@qd.func
+def func_sort_env_keys(i_b: int, key: qd.Tensor, order: qd.Tensor, constraint_order: SAPConstraintOrder, n_passes: int):
+    """Sort the keys of the constraints of an environment with the slots they carry.
+
+    The radix sort is stable and orders 8 bits per pass over the n_passes lowest bytes of the keys.
+    """
+    i_s_start = constraint_order.envs_constraint_start[i_b]
+    i_s_end = constraint_order.envs_constraint_start[i_b + 1]
+    for i_pass in range(n_passes):
+        for i_d in range(256):
+            constraint_order.sort_histogram[i_d, i_b] = 0
+        for i_s in range(i_s_start, i_s_end):
+            i_d = qd.cast((key[i_s] >> qd.u64(8 * i_pass)) & qd.u64(255), gs.qd_int)
+            constraint_order.sort_histogram[i_d, i_b] = constraint_order.sort_histogram[i_d, i_b] + 1
+        i_n = i_s_start
+        for i_d in range(256):
+            n_digit = constraint_order.sort_histogram[i_d, i_b]
+            constraint_order.sort_histogram[i_d, i_b] = i_n
+            i_n = i_n + n_digit
+        for i_s in range(i_s_start, i_s_end):
+            i_d = qd.cast((key[i_s] >> qd.u64(8 * i_pass)) & qd.u64(255), gs.qd_int)
+            i_n = constraint_order.sort_histogram[i_d, i_b]
+            constraint_order.key_scratch[i_n] = key[i_s]
+            constraint_order.order_scratch[i_n] = order[i_s]
+            constraint_order.sort_histogram[i_d, i_b] = i_n + 1
+        for i_s in range(i_s_start, i_s_end):
+            key[i_s] = constraint_order.key_scratch[i_s]
+            order[i_s] = constraint_order.order_scratch[i_s]
+
+
+@qd.kernel(fastcache=True)
+def kernel_order_constraints(
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+):
+    """
+    Sort the constraints of every environment, split them into chunks, and list the contacts of each vertex and link.
+
+    The constraints of each environment sort by their key, and the lists follow that order. The detection gives the
+    contacts their slots in the order the threads find them, which changes from a run to another. Every sum of the solve
+    runs over the constraints in their sorted order (see func_compute_constraints), and every FEM vertex and rigid link
+    gathers its contacts in that order (see func_gather_fem_vertex and func_compute_link_wrench), so that the solve is
+    reproducible bitwise. An entry of the list of a vertex packs the slot of its contact with the corner of the contact
+    at the vertex, and of a link with the side of the contact on the link. The entries of each vertex and link are
+    counted as the keys are laid out, the counts summed into the start of each list, then the lanes of a block place the
+    entries of an environment in their sorted order by tiles.
+    """
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    # The FEM vertices a contact acts on at most, the corners of its two tets, and the links, its two sides. An entry of
+    # the lists of the contacts of each vertex and link packs the slot of the contact with its corner or its side, which
+    # spares the gathers a lookup of the slot of each sorted constraint.
+    N_CORNERS_MAX = qd.static(8)
+    N_SIDES_MAX = qd.static(2)
+    # The items of a chunk of the sorted constraints (see CHUNK_SIZE)
+    CHUNK_DIM = qd.static(32)
+    N_HANDLERS = qd.static(len(constraint_handlers))
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    # The lists of the contacts of the FEM vertices then of the rigid links
+    INCIDENCES = qd.static(
+        (
+            ContactIncidence(
+                sap_state.constraint_order.fem_incidence_start,
+                sap_state.constraint_order.fem_incidence,
+                sap_info.n_env_fem_entries,
+                n_entries_max=N_CORNERS_MAX,
+                is_fem=True,
+            ),
+        )
+        * sap_config.has_fem_contacts
+        + (
+            ContactIncidence(
+                sap_state.constraint_order.link_incidence_start,
+                sap_state.constraint_order.link_incidence,
+                sap_info.n_env_link_entries,
+                n_entries_max=N_SIDES_MAX,
+                is_fem=False,
+            ),
+        )
+        * sap_config.has_link_constraints
+    )
+    n_envs = sap_state.constraint_order.envs_constraint_start.shape[0] - 1
+    key_shift = qd.u64(sap_info.constraints_key_shift[None])
+    env_shift = qd.u64(sap_info.constraints_env_shift[None])
+
+    # The constraints of each environment follow those of the environments before it, in chunks
+    for _ in range(1):
+        i_s = 0
+        i_u = 0
+        for i_b in range(n_envs):
+            sap_state.constraint_order.envs_constraint_start[i_b] = i_s
+            sap_state.constraint_order.envs_unit_start[i_b] = i_u
+            n_env_constraints = 0
+            for handler in qd.static(constraint_handlers):
+                n_env_constraints = n_env_constraints + handler.envs_n_constraints(i_b)
+            for i_k in range((n_env_constraints + CHUNK_DIM - 1) // CHUNK_DIM):
+                sap_state.constraint_order.units_env[i_u] = i_b
+                sap_state.constraint_order.units_start[i_u] = i_s + i_k * CHUNK_DIM
+                i_u = i_u + 1
+            i_s = i_s + n_env_constraints
+            if qd.static(gs.backend == gs.cpu):
+                sap_state.constraint_order.envs_cursor[i_b] = sap_state.constraint_order.envs_constraint_start[i_b]
+        sap_state.constraint_order.envs_constraint_start[n_envs] = i_s
+        sap_state.constraint_order.envs_unit_start[n_envs] = i_u
+        sap_state.constraint_order.n_units[None] = i_u
+
+    # The entries of each target of an incidence are counted at the next target
+    for i_t in range(n_envs * N_LANES):
+        i_lane = i_t % N_LANES
+        i_b = i_t // N_LANES
+        for incidence in qd.static(INCIDENCES):
+            for i_x_ in range((incidence.starts.shape[0] + N_LANES - 1) // N_LANES):
+                i_x = i_x_ * N_LANES + i_lane
+                if i_x < incidence.starts.shape[0]:
+                    incidence.starts[i_x, i_b] = 0
+
+    # The key of every constraint, laid out by environment on CPU, then sorted. The device radix sort runs on GPU alone,
+    # while on CPU each environment sorts its own constraints by a radix sort of 8 bits per pass.
+    sap_state.constraint_order.n_sorted[None] = sap_state.constraint_order.handlers_n_constraints[N_HANDLERS]
+    for i_q in range(sap_state.constraint_order.handlers_n_constraints[N_HANDLERS]):
+        for i_h, handler in qd.static(enumerate(constraint_handlers)):
+            if (
+                sap_state.constraint_order.handlers_n_constraints[i_h] <= i_q
+                and i_q < sap_state.constraint_order.handlers_n_constraints[i_h + 1]
+            ):
+                i_c = i_q - sap_state.constraint_order.handlers_n_constraints[i_h]
+                i_b = handler.constraint_env(i_c)
+                i_s = i_q
+                if qd.static(gs.backend == gs.cpu):
+                    i_s = qd.atomic_add(sap_state.constraint_order.envs_cursor[i_b], 1)
+                sap_state.constraint_order.key[i_s] = (
+                    (qd.u64(i_b) << env_shift) | (qd.u64(i_h) << key_shift) | handler.constraint_key(i_c)
+                )
+                sap_state.constraint_order.order[i_s] = sap_info.handlers_slot_start[i_h] + i_c
+                for incidence in qd.static(INCIDENCES):
+                    for i_k in range(incidence.n_entries_max):
+                        i_x = func_contact_target(i_c, i_k, fem_info, handler, is_fem=incidence.is_fem)
+                        if i_x >= 0:
+                            qd.atomic_add(incidence.starts[i_x + 1, i_b], 1)
+    if qd.static(gs.backend == gs.cpu):
+        for i_b in range(n_envs):
+            func_sort_env_keys(
+                i_b,
+                sap_state.constraint_order.key,
+                sap_state.constraint_order.order,
+                sap_state.constraint_order,
+                n_passes=(sap_info.constraints_env_shift[None] + 7) // 8,
+            )
+    else:
+        # FIXME: quadrants#1098 - the device-resident count launches every phase of the sort with a saturating grid,
+        # whatever the number of constraints, which costs a few microseconds per phase at a single environment.
+        radix_sort(
+            sap_state.constraint_order.key,
+            sap_state.constraint_order.key_scratch,
+            sap_state.constraint_order.order,
+            sap_state.constraint_order.order_scratch,
+            sap_state.constraint_order.sort_scratch,
+            sap_state.constraint_order.n_sorted,
+            key_dtype=qd.u64,
+            has_values=True,
+            end_bit=qd.static(sap_config.constraints_sort_end_bit),
+            log256_max_n=qd.static(sap_config.constraints_sort_log256),
+        )
+
+    # The counts of each environment summed into the start of the list of each target, which the slot of the next target
+    # holds, the first slot holding the start of the lists of the environment.
+    for i_t in range(n_envs * N_LANES):
+        i_lane = i_t % N_LANES
+        i_b = i_t // N_LANES
+        for incidence in qd.static(INCIDENCES):
+            n_targets = incidence.starts.shape[0] - 1
+            i_n = i_b * incidence.n_env_entries[None]
+            if i_lane == 0:
+                incidence.starts[0, i_b] = i_n
+            for i_x_ in range((n_targets + N_LANES - 1) // N_LANES):
+                i_x = i_x_ * N_LANES + i_lane
+                n_entries = 0
+                if i_x < n_targets:
+                    n_entries = incidence.starts[i_x + 1, i_b]
+                n_entries_prefix = n_entries
+                n_entries_total = n_entries
+                if qd.static(N_LANES > 1):
+                    n_entries_prefix, n_entries_total = su.qd_block_scan(n_entries)
+                if i_x < n_targets:
+                    incidence.starts[i_x + 1, i_b] = i_n + n_entries_prefix - n_entries
+                i_n = i_n + n_entries_total
+
+    # The entries of each environment, placed by tiles in the sorted order of their constraints, each tile moving the
+    # start of the list of each target it holds to the next one, so that the lists end at the start of the next target.
+    # A lane ranks its entry among the entries of the same target in the tile, the first of them reserving their slots.
+    for i_t in range(n_envs * N_LANES):
+        i_lane = i_t % N_LANES
+        i_b = i_t // N_LANES
+        i_s_start = sap_state.constraint_order.envs_constraint_start[i_b]
+        n_env_constraints = sap_state.constraint_order.envs_constraint_start[i_b + 1] - i_s_start
+        for incidence in qd.static(INCIDENCES):
+            N_ENTRIES_MAX = qd.static(incidence.n_entries_max)
+            for i_k_ in range((n_env_constraints * N_ENTRIES_MAX + N_LANES - 1) // N_LANES):
+                i_k = i_k_ * N_LANES + i_lane
+                i_s = i_s_start + i_k // N_ENTRIES_MAX
+                i_x = -1
+                i_q = -1
+                if i_k < n_env_constraints * N_ENTRIES_MAX:
+                    i_q = sap_state.constraint_order.order[i_s]
+                    for i_h, handler in qd.static(enumerate(constraint_handlers)):
+                        if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                            i_c = i_q - sap_info.handlers_slot_start[i_h]
+                            i_x = func_contact_target(
+                                i_c, i_k % N_ENTRIES_MAX, fem_info, handler, is_fem=incidence.is_fem
+                            )
+                i_rank = 0
+                i_lane_first = i_lane
+                n_tile_entries = 1
+                if qd.static(N_LANES > 1):
+                    i_lane_first = N_LANES
+                    n_tile_entries = 0
+                    for i_lane_other in range(N_LANES):
+                        if su.qd_block_shuffle(i_x, i_lane_other) == i_x:
+                            i_lane_first = qd.min(i_lane_first, i_lane_other)
+                            n_tile_entries = n_tile_entries + 1
+                            if i_lane_other < i_lane:
+                                i_rank = i_rank + 1
+                i_n = 0
+                if i_x >= 0 and i_lane == i_lane_first:
+                    i_n = qd.atomic_add(incidence.starts[i_x + 1, i_b], n_tile_entries)
+                if qd.static(N_LANES > 1):
+                    i_n = su.qd_block_shuffle(i_n, i_lane_first)
+                if i_x >= 0:
+                    incidence.entries[i_n + i_rank] = i_q * N_ENTRIES_MAX + i_k % N_ENTRIES_MAX
+
+
+@qd.func
+def func_contact_target(i_c: int, i_k: int, fem_info: FEMInfo, handler: qd.template(), is_fem: qd.template()):
+    """Return the FEM vertex at a corner of a constraint, or the rigid link at its side, -1 past those of its handler.
+
+    The constraint is i_c of `handler`, and i_k its corner, or its side when `is_fem` is off.
+    """
+    i_x = -1
+    if qd.static(is_fem):
+        if qd.static(handler.n_fem_corners > 0):
+            if i_k < handler.n_fem_corners:
+                i_x = handler.fem_corner_vertex(i_c, i_k, fem_info)
+    else:
+        if qd.static(handler.n_rigid_sides > 0):
+            if i_k < handler.n_rigid_sides:
+                i_x = handler.rigid_side_link(i_c, i_k)
+    return i_x
+
+
+@qd.kernel(fastcache=True)
+def kernel_sum_contact_patches(
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+):
+    """
+    Sum the stiffness of the contact pairs of every patch into each of its pairs.
+
+    A patch gathers the pairs of one handler between the same two bodies of one environment, a body being a kinematic
+    tree of the rigid solver, an FEM entity, or the floor. The constraints sort by their patch key from their sorted
+    order (see kernel_order_constraints), which the radix sort keeps among equal keys, so that each patch sums its pairs
+    in an order the detection leaves unchanged and the sum is reproducible bitwise.
+    """
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    n_envs = sap_state.constraint_order.envs_constraint_start.shape[0] - 1
+    n_sorted = sap_state.constraint_order.n_sorted[None]
+    body_shift = qd.u64(sap_info.patches_body_bits[None])
+    handler_shift = qd.u64(sap_info.patches_handler_shift[None])
+    env_shift = qd.u64(sap_info.patches_env_shift[None])
+
+    # The patch key of every sorted constraint, an equality constraint keeping the null pair of bodies
+    for i_s in range(n_sorted):
+        i_q = sap_state.constraint_order.order[i_s]
+        i_b = qd.cast(sap_state.constraint_order.key[i_s] >> qd.u64(sap_info.constraints_env_shift[None]), gs.qd_int)
+        patch_key = qd.u64(i_b) << env_shift
+        for i_h, handler in qd.static(enumerate(constraint_handlers)):
+            if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                patch_key = patch_key | (qd.u64(i_h) << handler_shift)
+                if qd.static(isinstance(handler, BaseContactHandler) and not handler.is_bilateral):
+                    i_c = i_q - sap_info.handlers_slot_start[i_h]
+                    i_body0, i_body1 = handler.patch_bodies(i_c, fem_info, rigid_info, sap_info)
+                    patch_key = patch_key | (qd.u64(i_body0) << body_shift) | qd.u64(i_body1)
+        sap_state.constraint_order.patch_key[i_s] = patch_key
+        sap_state.constraint_order.patch_order[i_s] = i_s
+    if qd.static(gs.backend == gs.cpu):
+        for i_b in range(n_envs):
+            func_sort_env_keys(
+                i_b,
+                sap_state.constraint_order.patch_key,
+                sap_state.constraint_order.patch_order,
+                sap_state.constraint_order,
+                n_passes=(sap_info.patches_env_shift[None] + 7) // 8,
+            )
+    else:
+        radix_sort(
+            sap_state.constraint_order.patch_key,
+            sap_state.constraint_order.key_scratch,
+            sap_state.constraint_order.patch_order,
+            sap_state.constraint_order.order_scratch,
+            sap_state.constraint_order.sort_scratch,
+            sap_state.constraint_order.n_sorted,
+            key_dtype=qd.u64,
+            has_values=True,
+            end_bit=qd.static(sap_config.patches_sort_end_bit),
+            log256_max_n=qd.static(sap_config.constraints_sort_log256),
+        )
+
+    # The first constraint of each patch sums the stiffness of its pairs in their order, then gives it to each of them.
+    # The first pass sums, the second one writes.
+    for i_p in range(n_sorted):
+        if i_p == 0 or sap_state.constraint_order.patch_key[i_p] != sap_state.constraint_order.patch_key[i_p - 1]:
+            k_patch = gs.qd_float(0.0)
+            for i_pass in range(2):
+                for i_m in range(i_p, n_sorted):
                     if (
-                        self.rigid_fem_contact_tet_schwarz_block_vertices[i_slot, block_corner]
-                        == self.fem_solver.elements_i[row_element].el2v[element_corner]
+                        i_m > i_p
+                        and sap_state.constraint_order.patch_key[i_m] != sap_state.constraint_order.patch_key[i_p]
                     ):
-                        selected_weights[block_corner] = rigid_pairs[i_row].barycentric0[element_corner]
-                for block_row, axis_row, block_column, axis_column in qd.static(
-                    qd.ndrange(4, 3, 4, 3)
-                ):
-                    local_row = 3 * block_row + axis_row
-                    local_column = 3 * block_column + axis_column
-                    if local_row >= local_column:
-                        packed_idx = local_row * (local_row + 1) // 2 + local_column
-                        self.rigid_fem_contact_tet_schwarz_tet_packed_hff[i_b, i_slot, packed_idx] += (
-                            selected_weights[block_row]
-                            * selected_weights[block_column]
-                            * contact_block[axis_row, axis_column]
-                        )
-
-            # The floor-tet contact frame is world XYZ, so its current G is
-            # already the FEM--FEM 3x3 contact block.
-            if qd.static(self._fem_floor_contact_type == FEMFloorContactType.TET):
-                floor_pairs = qd.static(self.fem_floor_tet_contact.contact_pairs)
-                floor_sap_info = qd.static(self.fem_floor_tet_contact.contact_pairs.sap_info)
-                for i_row in range(self.fem_floor_tet_contact.n_contact_pairs[None]):
-                    if floor_pairs[i_row].batch_idx != i_b:
-                        continue
-                    selected_weights = qd.Vector.zero(gs.qd_float, 4)
-                    row_element = floor_pairs[i_row].geom_idx
-                    for block_corner, element_corner in qd.static(qd.ndrange(4, 4)):
-                        selected_vertex = self.rigid_fem_contact_tet_schwarz_block_vertices[
-                            i_slot, block_corner
-                        ]
-                        if selected_vertex == self.fem_solver.elements_i[row_element].el2v[element_corner]:
-                            selected_weights[block_corner] = floor_pairs[i_row].barycentric[element_corner]
-                            if qd.static(self.fem_solver._enable_vertex_constraints):
-                                if self.fem_solver.vertex_constraints.is_constrained[selected_vertex, i_b]:
-                                    selected_weights[block_corner] = 0.0
-                    for block_row, axis_row, block_column, axis_column in qd.static(
-                        qd.ndrange(4, 3, 4, 3)
-                    ):
-                        local_row = 3 * block_row + axis_row
-                        local_column = 3 * block_column + axis_column
-                        if local_row >= local_column:
-                            packed_idx = local_row * (local_row + 1) // 2 + local_column
-                            self.rigid_fem_contact_tet_schwarz_tet_packed_hff[
-                                i_b, i_slot, packed_idx
-                            ] += (
-                                selected_weights[block_row]
-                                * selected_weights[block_column]
-                                * floor_sap_info[i_row].G[axis_row, axis_column]
-                            )
-
-    @qd.kernel
-    def _build_rigid_fem_contact_tet_schwarz_link_mass_response(
-        self,
-        i_link_slot: qd.i32,
-        i_mode: qd.template(),
-        links_info: array_class.LinksInfo,
-        links_state: array_class.LinksState,
-        dofs_state: array_class.DofsState,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        self.rigid_fem_contact_patch_correction_load_rigid.fill(0.0)
-        for i_b in range(self._B):
-            if not (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            ):
-                continue
-            selected_link = self.rigid_fem_contact_tet_schwarz_enabled_link_by_slot[i_link_slot]
-            offset = links_state.i_pos[selected_link, i_b]
-            i_link = selected_link
-            while i_link >= 0:
-                link_maybe_batch = (
-                    [i_link, i_b]
-                    if qd.static(self.rigid_solver._options.batch_links_info)
-                    else i_link
-                )
-                for i_d_ in range(links_info.n_dofs[link_maybe_batch]):
-                    i_d = links_info.dof_end[link_maybe_batch] - 1 - i_d_
-                    angular = dofs_state.cdof_ang[i_d, i_b]
-                    linear = dofs_state.cdof_vel[i_d, i_b] + angular.cross(offset)
-                    if qd.static(i_mode < 3):
-                        self.rigid_fem_contact_patch_correction_load_rigid[i_b, i_d] += linear[
-                            i_mode
-                        ]
-                    else:
-                        self.rigid_fem_contact_patch_correction_load_rigid[i_b, i_d] += angular[
-                            i_mode - 3
-                        ]
-                i_link = links_info.parent_idx[link_maybe_batch]
-
-        self.rigid_solve_pcg(
-            self.rigid_fem_contact_patch_correction_load_rigid,
-            self.pcg_rigid_state_dof.z,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
-        )
-        for i_b in range(self._B):
-            active = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            )
-            finite = True
-            for i_d in range(self.rigid_solver.n_dofs):
-                value = self.pcg_rigid_state_dof[i_b, i_d].z if active else 0.0
-                self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                    i_b, i_link_slot, i_d, i_mode
-                ] = value
-                finite = finite and not qd.math.isnan(value) and not qd.math.isinf(value)
-            if active:
-                self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot] &= finite
-
-    @qd.kernel
-    def _reduce_rigid_fem_contact_tet_schwarz_link_delassus_column(
-        self,
-        i_link_slot: qd.i32,
-        i_mode: qd.template(),
-        links_info: array_class.LinksInfo,
-        links_state: array_class.LinksState,
-        dofs_state: array_class.DofsState,
-    ):
-        for i_b in range(self._B):
-            active = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            )
-            twist = qd.Vector.zero(gs.qd_float, 6)
-            if active:
-                selected_link = self.rigid_fem_contact_tet_schwarz_enabled_link_by_slot[
-                    i_link_slot
-                ]
-                offset = links_state.i_pos[selected_link, i_b]
-                i_link = selected_link
-                while i_link >= 0:
-                    link_maybe_batch = (
-                        [i_link, i_b]
-                        if qd.static(self.rigid_solver._options.batch_links_info)
-                        else i_link
-                    )
-                    for i_d_ in range(links_info.n_dofs[link_maybe_batch]):
-                        i_d = links_info.dof_end[link_maybe_batch] - 1 - i_d_
-                        coefficient = self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                            i_b, i_link_slot, i_d, i_mode
-                        ]
-                        angular = dofs_state.cdof_ang[i_d, i_b]
-                        linear = dofs_state.cdof_vel[i_d, i_b] + angular.cross(offset)
-                        for axis in qd.static(range(3)):
-                            twist[axis] += coefficient * linear[axis]
-                            twist[axis + 3] += coefficient * angular[axis]
-                    i_link = links_info.parent_idx[link_maybe_batch]
-            finite = True
-            for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                value = twist[row] if active else 0.0
-                self.rigid_fem_contact_tet_schwarz_link_delassus[
-                    i_b, i_link_slot
-                ][row, i_mode] = value
-                finite = finite and not qd.math.isnan(value) and not qd.math.isinf(value)
-            if active:
-                self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot] &= finite
-
-    @qd.kernel
-    def _initialize_rigid_fem_contact_tet_schwarz_link_twist_basis(self, i_link_slot: qd.i32):
-        for i_b in range(self._B):
-            if not (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            ):
-                continue
-            max_norm_sqr = 0.0
-            finite = True
-            for column in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                norm_sqr = 0.0
-                for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                    value = self.rigid_fem_contact_tet_schwarz_link_delassus[
-                        i_b, i_link_slot
-                    ][row, column]
-                    self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                        i_b, i_link_slot
-                    ][row, column] = value
-                    norm_sqr += value * value
-                    finite = finite and not qd.math.isnan(value) and not qd.math.isinf(value)
-                max_norm_sqr = qd.max(max_norm_sqr, norm_sqr)
-            self.rigid_fem_contact_tet_schwarz_link_q0_max_norm_sqr[
-                i_b, i_link_slot
-            ] = max_norm_sqr
-            self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot] &= finite
-
-    @qd.kernel
-    def _reduce_rigid_fem_contact_tet_schwarz_link_twist_dot(
-        self,
-        i_link_slot: qd.i32,
-        i_left: qd.template(),
-        i_right: qd.template(),
-    ):
-        for i_b in range(self._B):
-            value = 0.0
-            if (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            ):
-                for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                    value += (
-                        self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                            i_b, i_link_slot
-                        ][row, i_left]
-                        * self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                            i_b, i_link_slot
-                        ][row, i_right]
-                    )
-            self.rigid_fem_contact_tet_schwarz_link_reduction[i_b] = value
-
-    @qd.kernel
-    def _project_rigid_fem_contact_tet_schwarz_link_twist_mode(
-        self,
-        i_link_slot: qd.i32,
-        i_mode: qd.template(),
-        i_previous: qd.template(),
-    ):
-        for i_b in range(self._B):
-            if not (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            ):
-                continue
-            projection = self.rigid_fem_contact_tet_schwarz_link_reduction[i_b]
-            for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                    i_b, i_link_slot
-                ][row, i_mode] -= (
-                    projection
-                    * self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                        i_b, i_link_slot
-                    ][row, i_previous]
-                )
-
-    @qd.kernel
-    def _finish_rigid_fem_contact_tet_schwarz_link_twist_mode(
-        self, i_link_slot: qd.i32, i_mode: qd.template()
-    ):
-        for i_b in range(self._B):
-            active = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            )
-            norm_sqr = self.rigid_fem_contact_tet_schwarz_link_reduction[i_b]
-            threshold = (
-                CONTACT_PATCH_MGS_RELATIVE_NORM_SQUARED
-                * self.rigid_fem_contact_tet_schwarz_link_q0_max_norm_sqr[
-                    i_b, i_link_slot
-                ]
-            )
-            finite = not qd.math.isnan(norm_sqr) and not qd.math.isinf(norm_sqr)
-            retain = (
-                active
-                and self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot]
-                and finite
-                and norm_sqr > threshold
-            )
-            if retain:
-                inv_norm = qd.rsqrt(norm_sqr)
-                normalized_finite = True
-                for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                    value = (
-                        self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                            i_b, i_link_slot
-                        ][row, i_mode]
-                        * inv_norm
-                    )
-                    self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                        i_b, i_link_slot
-                    ][row, i_mode] = value
-                    normalized_finite = (
-                        normalized_finite
-                        and not qd.math.isnan(value)
-                        and not qd.math.isinf(value)
-                    )
-                if normalized_finite:
-                    self.rigid_fem_contact_tet_schwarz_link_rank[i_b, i_link_slot] += 1
-                    self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                        i_b, i_link_slot
-                    ] |= 1 << i_mode
-                else:
-                    self.rigid_fem_contact_tet_schwarz_link_basis_valid[
-                        i_b, i_link_slot
-                    ] = False
-                    for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                        self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                            i_b, i_link_slot
-                        ][row, i_mode] = 0.0
-            else:
-                if active and not finite:
-                    self.rigid_fem_contact_tet_schwarz_link_basis_valid[
-                        i_b, i_link_slot
-                    ] = False
-                for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                    self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                        i_b, i_link_slot
-                    ][row, i_mode] = 0.0
-
-    @qd.kernel
-    def _factor_rigid_fem_contact_tet_schwarz_link_reduced_metric(
-        self, i_link_slot: qd.i32
-    ):
-        for i_b in range(self._B):
-            if not (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            ):
-                continue
-            retained_mask = self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                i_b, i_link_slot
-            ]
-            valid = self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot]
-            for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                row_active = (retained_mask & (1 << row)) != 0
-                for column in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                    if row >= column:
-                        column_active = (retained_mask & (1 << column)) != 0
-                        packed_idx = row * (row + 1) // 2 + column
-                        value = 0.0
-                        if row_active and column_active:
-                            for left_axis, right_axis in qd.static(qd.ndrange(6, 6)):
-                                value += (
-                                    self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                                        i_b, i_link_slot
-                                    ][left_axis, row]
-                                    * self.rigid_fem_contact_tet_schwarz_link_delassus[
-                                        i_b, i_link_slot
-                                    ][left_axis, right_axis]
-                                    * self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                                        i_b, i_link_slot
-                                    ][right_axis, column]
-                                )
-                        elif row == column:
-                            value = 1.0
-                        self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                            i_b, i_link_slot, packed_idx
-                        ] = value
-
-            for column in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                column_active = (retained_mask & (1 << column)) != 0
-                diagonal_idx = column * (column + 1) // 2 + column
-                if column_active:
-                    diagonal = self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                        i_b, i_link_slot, diagonal_idx
-                    ]
-                    for previous in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                        if previous < column and (retained_mask & (1 << previous)) != 0:
-                            factor_idx = column * (column + 1) // 2 + previous
-                            factor_value = self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                i_b, i_link_slot, factor_idx
-                            ]
-                            diagonal -= factor_value * factor_value
-                    diagonal_finite = not qd.math.isnan(diagonal) and not qd.math.isinf(diagonal)
-                    if valid and diagonal_finite and diagonal > 0.0:
-                        diagonal = qd.sqrt(diagonal)
-                        self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                            i_b, i_link_slot, diagonal_idx
-                        ] = diagonal
-                        for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                            row_active = (retained_mask & (1 << row)) != 0
-                            if row > column and row_active:
-                                factor_idx = row * (row + 1) // 2 + column
-                                value = self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                    i_b, i_link_slot, factor_idx
-                                ]
-                                for previous in qd.static(
-                                    range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)
-                                ):
-                                    if previous < column and (retained_mask & (1 << previous)) != 0:
-                                        row_idx = row * (row + 1) // 2 + previous
-                                        column_idx = column * (column + 1) // 2 + previous
-                                        value -= (
-                                            self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                                i_b, i_link_slot, row_idx
-                                            ]
-                                            * self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                                i_b, i_link_slot, column_idx
-                                            ]
-                                        )
-                                value /= diagonal
-                                value_finite = not qd.math.isnan(value) and not qd.math.isinf(value)
-                                if valid and value_finite:
-                                    self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                        i_b, i_link_slot, factor_idx
-                                    ] = value
+                        break
+                    i_s = sap_state.constraint_order.patch_order[i_m]
+                    i_q = sap_state.constraint_order.order[i_s]
+                    for i_h, handler in qd.static(enumerate(constraint_handlers)):
+                        if qd.static(isinstance(handler, BaseContactHandler) and not handler.is_bilateral):
+                            if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                                i_c = i_q - sap_info.handlers_slot_start[i_h]
+                                if i_pass == 0:
+                                    k_patch = k_patch + handler.contact_pairs.contact_info.k[i_c]
                                 else:
-                                    valid = False
-                            elif row > column:
-                                factor_idx = row * (row + 1) // 2 + column
-                                self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                    i_b, i_link_slot, factor_idx
-                                ] = 0.0
+                                    handler.contact_pairs.contact_info.k_patch[i_c] = k_patch
+
+
+@qd.kernel(fastcache=True)
+def kernel_build_equality_constraints(
+    equalities_info: EqualitiesInfo,
+    joints_info: JointsInfo,
+    joint_equalities: SAPJointEqualities,
+    rigid_config: qd.template(),
+):
+    """Build the joint equality constraints of every environment, the same in all of them.
+
+    The joint equalities of environment i_b take the slots from i_b times their number, so that their order is the same
+    on every run.
+    """
+    n_env_constraints = joint_equalities.joint_equalities_idx.shape[0]
+    n_envs = joint_equalities.constraints.batch_idx.shape[0] // n_env_constraints
+    for i_b, i_k in qd.ndrange(n_envs, n_env_constraints):
+        i_e = joint_equalities.joint_equalities_idx[i_k]
+        i_c = i_b * n_env_constraints + i_k
+        i_j1 = equalities_info.eq_obj1id[i_e, i_b]
+        i_j2 = equalities_info.eq_obj2id[i_e, i_b]
+        I_j1 = [i_j1, i_b] if qd.static(rigid_config.batch_joints_info) else i_j1
+        joint_equalities.constraints.batch_idx[i_c] = i_b
+        joint_equalities.constraints.i_eq[i_c] = i_e
+        joint_equalities.constraints.i_dof1[i_c] = joints_info.dof_start[I_j1]
+        joint_equalities.constraints.i_qpos1[i_c] = joints_info.q_start[I_j1]
+        i_dof2 = -1
+        i_qpos2 = -1
+        if i_j2 >= 0:
+            I_j2 = [i_j2, i_b] if qd.static(rigid_config.batch_joints_info) else i_j2
+            i_dof2 = joints_info.dof_start[I_j2]
+            i_qpos2 = joints_info.q_start[I_j2]
+        joint_equalities.constraints.i_dof2[i_c] = i_dof2
+        joint_equalities.constraints.i_qpos2[i_c] = i_qpos2
+
+
+# ------------------------------------------------------------------------------------
+# ------------------------------------- Solve ----------------------------------------
+# ------------------------------------------------------------------------------------
+
+
+@qd.kernel(fastcache=True)
+def kernel_compute_regularization(
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    lagged_friction: SAPLaggedFriction,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    entities_info: EntitiesInfo,
+    links_info: LinksInfo,
+    equalities_info: EqualitiesInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+):
+    """Compute the regularization of every contact and equality constraint from its Delassus operator.
+
+    With lagged friction, the friction of each contact pair scales with the normal impulse the last solve gave the pair
+    of the same key, a pair without match keeping the estimate of its handler (see compute_regularization of
+    BaseContactHandler).
+    """
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    contact_handlers = qd.static(handlers.contacts)
+    for handler in qd.static(constraint_handlers):
+        if qd.static(isinstance(handler, DelassusRegularizationMixin) and not isinstance(handler, RigidFEMSnapHandler)):
+            handler.compute_regularization(
+                fem_state,
+                dofs_state,
+                links_state,
+                sap_state,
+                fem_info,
+                vertex_constraints,
+                links_info,
+                rigid_info,
+                sap_info,
+                sap_config,
+            )
+    if qd.static(sap_config.has_joint_equalities):
+        joint_equality_handler.compute_regularization(entities_info, equalities_info, rigid_info, sap_info)
+    if qd.static(joint_limit_handler is not None):
+        joint_limit_handler.compute_regularization(rigid_info, sap_info)
+    if qd.static(sap_config.enable_lagged_friction):
+        # The normal impulse of a near-rigid contact is so stiff in the normal velocity that no function of the
+        # start-of-step state predicts it, where the last solve gives it within its change over a substep. The pairs of
+        # the last solve of each environment sort by key (see kernel_update_vel), which a binary search looks up.
+        env_shift = qd.u64(sap_info.constraints_env_shift[None])
+        for i_s in range(sap_state.constraint_order.n_sorted[None]):
+            key = sap_state.constraint_order.key[i_s]
+            i_b = qd.cast(key >> env_shift, gs.qd_int)
+            i_k_lo = 0
+            i_k_hi = lagged_friction.n_contacts[i_b]
+            for _ in range(32):
+                if i_k_lo < i_k_hi:
+                    i_k_mid = (i_k_lo + i_k_hi) // 2
+                    if lagged_friction.key[i_k_mid, i_b] < key:
+                        i_k_lo = i_k_mid + 1
                     else:
-                        valid = False
+                        i_k_hi = i_k_mid
+            is_found = False
+            if i_k_lo < lagged_friction.n_contacts[i_b]:
+                is_found = lagged_friction.key[i_k_lo, i_b] == key
+            i_q = sap_state.constraint_order.order[i_s]
+            for i_h, handler in qd.static(enumerate(contact_handlers)):
+                if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                    i_c = i_q - sap_info.handlers_slot_start[i_h]
+                    handler.lag_normal_impulse(
+                        i_c, lagged_friction.normal_impulse[i_k_lo, i_b], sap_info.stiction_tolerance[None], is_found
+                    )
+    if qd.static(sap_config.has_fem and sap_config.use_fem_free_motion_predictor):
+        # New lagged-friction pairs estimate their impulse from the start-of-step velocity above.
+        for i_v, i_b in qd.ndrange(*sap_state.fem_vertices.v.shape, axes=qd.static(eoa(sap_state.fem_vertices.v))):
+            sap_state.fem_vertices.v[i_v, i_b] = sap_state.fem_vertices.predictor_velocity[i_v, i_b]
+
+
+@qd.kernel(fastcache=True)
+def kernel_update_vel(
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    lagged_friction: SAPLaggedFriction,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+    errno: qd.Tensor,
+):
+    """
+    Write the velocities of the solve back to the solvers, flagging the environments whose solve stopped at its Newton
+    iteration cap with a residual above CAP_RESIDUAL_MAX.
+
+    The environments still active at the end of the solve are those whose last convergence check failed. The links
+    in contact are marked constrained, as the constraint assembly of the rigid solver marks its own. With lagged
+    friction, the normal impulses of the contact pairs are stored for the next substep.
+    """
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    contact_handlers = qd.static(handlers.contacts)
+    for i_b in range(errno.shape[0]):
+        if sap_state.envs.is_active[i_b] and sap_state.envs.relative_residual[i_b] >= sap_info.cap_residual_max[None]:
+            errno[i_b] = errno[i_b] | SAPErrorCode.INVALID_SOLVE
+    if qd.static(sap_config.has_fem):
+        for i_v, i_b in qd.ndrange(*sap_state.fem_vertices.v.shape, axes=qd.static(eoa(fem_state.vertices.vel))):
+            fem_state.vertices.vel_next[i_v, i_b] = sap_state.fem_vertices.v[i_v, i_b]
+    if qd.static(sap_config.has_rigid):
+        for i_d, i_b in qd.ndrange(
+            sap_state.rigid_dofs.v.shape[0], errno.shape[0], axes=qd.static(eoa(dofs_state.vel))
+        ):
+            dofs_state.vel[i_d, i_b] = sap_state.rigid_dofs.v[i_d, i_b]
+    if qd.static(sap_config.has_link_constraints):
+        # A free body in contact or constrained keeps the standard update, which carries the impulse (see
+        # func_midpoint_eligible)
+        for handler in qd.static(constraint_handlers):
+            if qd.static(handler.n_rigid_sides > 0):
+                for i_c in range(handler.n_constraints()):
+                    i_b = handler.constraint_env(i_c)
+                    for i_side in qd.static(range(handler.n_rigid_sides)):
+                        i_l = handler.rigid_side_link(i_c, i_side)
+                        if i_l >= 0:
+                            func_mark_link_constrained(i_l, i_b, links_state)
+    if qd.static(sap_config.enable_lagged_friction):
+        # The key and the normal impulse of the contact pairs of every environment, in their sorted order, which the
+        # next substep looks up. The contact handlers precede the equality constraints, so that the contact pairs of an
+        # environment come first in its sorted constraints (see kernel_order_constraints).
+        env_shift = qd.u64(sap_info.constraints_env_shift[None])
+        for i_b in range(lagged_friction.n_contacts.shape[0]):
+            n_contacts = 0
+            for handler in qd.static(contact_handlers):
+                n_contacts = n_contacts + handler.envs_n_constraints(i_b)
+            lagged_friction.n_contacts[i_b] = n_contacts
+        for i_s in range(sap_state.constraint_order.n_sorted[None]):
+            key = sap_state.constraint_order.key[i_s]
+            i_b = qd.cast(key >> env_shift, gs.qd_int)
+            i_k = i_s - sap_state.constraint_order.envs_constraint_start[i_b]
+            i_q = sap_state.constraint_order.order[i_s]
+            for i_h, handler in qd.static(enumerate(contact_handlers)):
+                if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                    i_c = i_q - sap_info.handlers_slot_start[i_h]
+                    lagged_friction.key[i_k, i_b] = key
+                    lagged_friction.normal_impulse[i_k, i_b] = handler.normal_impulse(i_c)
+
+
+@qd.kernel(fastcache=True)
+def kernel_init_sap_solve(
+    newton_counter: qd.types.ndarray(qd.i32, ndim=0),
+    pcg_counter: qd.types.ndarray(qd.i32, ndim=0),
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    sap_config: qd.template(),
+):
+    """
+    Start the SAP solve of every environment from the start-of-substep velocities, with its Newton iterations left.
+
+    The entities in contact start from their velocities at the start of the substep, the solution of the previous one,
+    which the contacts of a resting or slowly changing scene leave close to the solution of this one, where the free
+    velocities are far from it. The rigid entities without contact start from their free velocities, which solve their
+    share of the cost exactly, and the FEM entities without contact from their inertia guess.
+    """
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    newton_counter[()] = sap_info.n_newton_iterations[None]
+    if qd.static(sap_config.has_fem):
+        # The velocities of the FEM vertices of each entity, which are also the reference of its cost, and the inertia of
+        # the rigid motions of the entity, which their Hessian starts from at every Newton iteration. A free vertex of an
+        # entity in contact starts from its velocity at the start of the substep, and of an entity without contact from
+        # the inertia guess, which gravity alone moves. A constrained vertex starts from the velocity that follows its
+        # constraint. The rigid motion (c_lin, c_ang) moves a vertex at c_lin + c_ang x d, d its position relative to
+        # x_ref, whose inertia sums a d^T d terms over the vertices that move, a being the inertia of a vertex in the
+        # cost. The lanes of a chunk take an environment and an entity, striding its vertices.
+        dt = sap_info.substep_dt[None]
+        inertia_factor = fem_info.dt2[None] * (fem_info.damping_alpha_dt[None] + 1.0)
+        for i_t in range(sap_state.fem_coarse.mass.shape[1] * sap_state.fem_coarse.mass.shape[0] * N_LANES):
+            n_entities = sap_state.fem_coarse.mass.shape[0]
+            i_lane = i_t % N_LANES
+            i_e = i_t // N_LANES % n_entities
+            i_b = i_t // (N_LANES * n_entities)
+            i_k_start = sap_info.entities_chunk_start[i_e]
+            i_k_last = sap_info.entities_chunk_start[i_e + 1] - 1
+            i_v_start = sap_info.chunks_vertex_start[i_k_start]
+            i_v_end = sap_info.chunks_vertex_end[i_k_last]
+            # The vertices of the entity holding a contact, summed over the lanes
+            n_contact_verts = 0
+            if qd.static(sap_config.has_fem_contacts):
+                for i_v_ in range((i_v_end - i_v_start + N_LANES - 1) // N_LANES):
+                    i_v = i_v_start + i_v_ * N_LANES + i_lane
+                    if i_v < i_v_end:
+                        if (
+                            sap_state.constraint_order.fem_incidence_start[i_v + 1, i_b]
+                            > sap_state.constraint_order.fem_incidence_start[i_v, i_b]
+                        ):
+                            n_contact_verts = n_contact_verts + 1
+                if qd.static(N_LANES > 1):
+                    n_contact_verts = su.qd_block_sum(n_contact_verts)
+            x_ref = fem_state.vertices.pos[i_v_start, i_b]
+            # The mass, then its first and second moments
+            mass = gs.qd_float(0.0)
+            mass_first = qd.Vector.zero(gs.qd_float, 3)
+            mass_second = qd.Matrix.zero(gs.qd_float, 3, 3)
+            has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+            for i_v_ in range((i_v_end - i_v_start + N_LANES - 1) // N_LANES):
+                i_v = i_v_start + i_v_ * N_LANES + i_lane
+                if i_v < i_v_end:
+                    v = fem_state.vertices.vel_next[i_v, i_b]
+                    if qd.static(sap_config.use_fem_free_motion_predictor):
+                        sap_state.fem_vertices.predictor_velocity[i_v, i_b] = v
+                    if func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints):
+                        v = fem_state.vertices.vel[i_v, i_b]
+                        if n_contact_verts == 0:
+                            v = v + fem_info.gravity[i_b] * dt
+                        fem_state.vertices.vel_next[i_v, i_b] = v
+                        fem_state.vertices.pos_next[i_v, i_b] = fem_state.vertices.pos[i_v, i_b] + v * dt
+                        a = fem_info.vertices.mass_over_dt2[i_v] * inertia_factor
+                        d = fem_state.vertices.pos[i_v, i_b] - x_ref
+                        mass = mass + a
+                        mass_first = mass_first + a * d
+                        mass_second = mass_second + a * (
+                            d.norm_sqr() * qd.Matrix.identity(gs.qd_float, 3) - d.outer_product(d)
+                        )
+                    sap_state.fem_vertices.v[i_v, i_b] = v
+            if qd.static(N_LANES > 1):
+                # The lanes sum scalars alone
+                mass = su.qd_block_sum(mass)
+                for k in qd.static(range(3)):
+                    mass_first[k] = su.qd_block_sum(mass_first[k])
+                    for l in qd.static(range(3)):
+                        mass_second[k, l] = su.qd_block_sum(mass_second[k, l])
+            if i_lane == 0:
+                sap_state.fem_coarse.x_ref[i_e, i_b] = x_ref
+                sap_state.fem_coarse.mass[i_e, i_b] = mass
+                sap_state.fem_coarse.mass_first[i_e, i_b] = mass_first
+                sap_state.fem_coarse.mass_second[i_e, i_b] = mass_second
+    if qd.static(sap_config.has_rigid):
+        # The rigid dofs of each kinematic tree, in contact when the contact lists of the links of the subtree of its
+        # root hold any contact.
+        for i_d, i_b in qd.ndrange(
+            sap_state.rigid_dofs.v.shape[0],
+            sap_state.envs.is_active.shape[0],
+            axes=qd.static(eoa(sap_state.rigid_dofs.v)),
+        ):
+            is_in_contact = False
+            if qd.static(sap_config.has_link_constraints):
+                i_r = sap_info.dofs_root_link_idx[i_d]
+                i_l_end = sap_info.links_subtree_end[i_r]
+                is_in_contact = (
+                    sap_state.constraint_order.link_incidence_start[i_l_end, i_b]
+                    > sap_state.constraint_order.link_incidence_start[i_r, i_b]
+                )
+            v = dofs_state.vel[i_d, i_b]
+            if is_in_contact:
+                v = dofs_state.vel_prev[i_d, i_b]
+            sap_state.rigid_dofs.v[i_d, i_b] = v
+    # An environment without constraint nor FEM vertex starts at the minimum of its cost, its free velocities, which its
+    # solve keeps without iterating.
+    for i_b in range(sap_state.envs.is_active.shape[0]):
+        is_active = (
+            sap_state.constraint_order.envs_constraint_start[i_b + 1]
+            > sap_state.constraint_order.envs_constraint_start[i_b]
+        )
+        if qd.static(sap_config.has_fem):
+            is_active = True
+        sap_state.envs.is_active[i_b] = is_active
+        sap_state.envs.energy_newton_prev[i_b] = qd.math.inf
+        if qd.static(sap_config.enable_completed_solver_health):
+            sap_state.envs.health_started[i_b] = is_active
+            sap_state.envs.health_norms[i_b] = qd.Vector.zero(gs.qd_float, 3)
+            sap_state.envs.health_pcg_started[i_b] = False
+            sap_state.envs.health_pcg_rtz[i_b] = 0.0
+            sap_state.envs.health_pcg_exhausted[i_b] = False
+            sap_state.envs.health_linesearch_exhausted[i_b] = False
+            sap_state.envs.is_pcg_active[i_b] = False
+            sap_state.envs.is_linesearch_active[i_b] = False
+    if qd.static(sap_config.has_fem):
+        # The gradient of the cost of the FEM vertices at their reference velocity, and its diagonal Hessian blocks. The
+        # energy of every material of the implicit solver is quadratic in the positions at the end of the substep, so
+        # that the cost of the vertices at v is 1/2 (v - v_ref)^T A (v - v_ref) + g_ref^T (v - v_ref) up to a constant,
+        # A being its Hessian and g_ref = -dt f(x + dt v_ref) its gradient at the reference velocity, f the forces of
+        # the implicit solver at the end positions. This spares solving the free velocities.
+        for i_e, i_b in qd.ndrange(
+            *fem_state.elements_energy.energy.shape, axes=qd.static(eoa(fem_state.elements_energy.energy))
+        ):
+            energy, gradient = func_element_energy_gradient_damped(i_e, i_b, fem_state, fem_info, fem_config)
+            fem_state.elements_energy.energy[i_e, i_b] = energy
+            fem_state.elements_energy.stress[i_e, i_b] = -fem_info.elements.V[i_e] * gradient
+        func_accumulate_vertices(
+            envs_is_active=fem_state.envs_solve.is_active,
+            pcg_counter=pcg_counter,
+            fem_state=fem_state,
+            fem_info=fem_info,
+            vertex_constraints=vertex_constraints,
+            fem_config=fem_config,
+            gather_Ap=False,
+            update_loop_flag=False,
+        )
+        for i_v, i_b in qd.ndrange(*sap_state.fem_vertices.v.shape, axes=qd.static(eoa(sap_state.fem_vertices.v))):
+            gradient_ref = qd.Vector.zero(gs.qd_float, 3)
+            has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+            if func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints):
+                gradient_ref = -fem_info.substep_dt[None] * fem_state.vertices_energy.force[i_v, i_b]
+            sap_state.fem_vertices.gradient_ref[i_v, i_b] = gradient_ref
+    if qd.static(sap_config.use_material_coarse):
+        func_prepare_material_coarse(
+            sap_state.constraint_order.fem_incidence_start,
+            fem_state,
+            sap_state.material_coarse,
+            fem_info,
+            vertex_constraints,
+            sap_info.material_regions,
+            fem_config,
+            sap_config.enable_cooperative_kernels,
+            sap_config.use_all_materials,
+        )
+
+
+@qd.func
+def func_is_fem_element_free(i_e: int, i_b: int, fem_info: FEMInfo, vertex_constraints: FEMVertexConstraints):
+    """Whether any vertex of a FEM element moves in the solve, unconstrained.
+
+    The element is i_e of the environment i_b. A contact of elements whose vertices are all constrained against the
+    floor, a static link or other such elements moves nothing, its Delassus operator being zero, so that the detection
+    drops it.
+    """
+    is_free = False
+    has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+    for i in qd.static(range(4)):
+        i_v = fem_info.elements.el2v[i_e][i]
+        is_free = is_free or func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints)
+    return is_free
+
+
+# ------------------------------------------------------------------------------------
+# ------------------------------ Fixed-order accumulation ------------------------------
+# ------------------------------------------------------------------------------------
+
+
+@qd.func
+def func_chunks_total(
+    i_b: int,
+    i_k_start: int,
+    i_k_end: int,
+    i_q: int,
+    i_lane: int,
+    sap_state: SAPState,
+    n_lanes: qd.template(),
+    n_sums: qd.template(),
+):
+    """
+    Return sums over a range of chunks of an environment, each added up over the chunks in order.
+
+    The `n_sums` sums from i_q of the environment i_b run over the chunks [i_k_start, i_k_end) of the vertices then the
+    dofs (see func_compute_vertices_dofs). With `n_lanes` above one, every lane of a chunk calls it with the same
+    arguments but its own lane i_lane, and gets the same bits: the lanes stride the chunks, then sum their shares along
+    a fixed tree. A single thread sums them in a row.
+    """
+    total = qd.Vector.zero(gs.qd_float, n_sums)
+    for i_k_ in range((i_k_end - i_k_start + n_lanes - 1) // n_lanes):
+        i_k = i_k_start + i_k_ * n_lanes + i_lane
+        if i_k < i_k_end:
+            for j in qd.static(range(n_sums)):
+                total[j] = total[j] + sap_state.vertices_dofs_partials[i_k, i_q + j, i_b]
+    if qd.static(n_lanes > 1):
+        for j in qd.static(range(n_sums)):
+            total[j] = su.qd_block_sum(total[j])
+    return total
+
+
+@qd.func
+def func_constraints_total(i_b: int, i_q: int, sap_state: SAPState):
+    """Return a sum of the constraints of an environment, added up over their chunks in order."""
+    total = gs.qd_float(0.0)
+    for i_u in range(
+        sap_state.constraint_order.envs_unit_start[i_b], sap_state.constraint_order.envs_unit_start[i_b + 1]
+    ):
+        total = total + sap_state.constraints_partials[i_u, i_q]
+    return total
+
+
+@qd.func
+def func_gather_fem_vertex(
+    i_t: int,
+    envs_is_active: qd.Tensor,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Add the elastic forces and the contact terms of a FEM vertex to it, in a fixed order.
+
+    The elastic forces are those of the elements at the corners of the vertex (see func_compute_fem_corner_force), and
+    the contact terms J^T x and, for the gradient operation `op`, J^T G J, summed over the contacts at the vertex in
+    their sorted order. x is the impulse of each contact for the gradient, and the product of its Hessian with the
+    Jacobian of the search direction for the conjugate gradient. The thread i_t takes a lane of a vertex of an
+    environment. On GPU the lanes of a tile stride the corners then the contacts of a vertex and sum their shares along
+    a fixed tree, on CPU one thread takes them in a row. The gradient takes the elastic forces and the contact impulses,
+    the product with the search direction both, and the product with the Newton step of the line search the elastic
+    forces alone.
+    """
+    # The corners an entry packs (see kernel_order_constraints), and the lanes of a GPU subgroup tile that gather
+    # together the element corners and the contacts of a vertex.
+    N_CORNERS_MAX = qd.static(8)
+    LOG2_GATHER_LANES = qd.static(3)
+    N_LANES = qd.static(2**LOG2_GATHER_LANES if sap_config.enable_cooperative_kernels else 1)
+    n_vertices = sap_state.fem_vertices.v.shape[0]
+    i_lane = i_t % N_LANES
+    i_v = i_t // N_LANES % n_vertices
+    i_b = i_t // (N_LANES * n_vertices)
+    elastic = qd.Vector.zero(gs.qd_float, 3)
+    Jt_x = qd.Vector.zero(gs.qd_float, 3)
+    JtGJ = qd.Matrix.zero(gs.qd_float, 3, 3)
+    # A constrained vertex follows its target, the elastic forces and the contacts on it dropped
+    has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+    is_free = func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints)
+    if envs_is_active[i_b]:
+        i_corner_start = fem_info.vertices_corners_start[i_v]
+        n_corners = fem_info.vertices_corners_start[i_v + 1] - i_corner_start
+        n_contacts = 0
+        i_n_start = 0
+        if qd.static(sap_config.has_fem_contacts and op != VertexDofOp.LINESEARCH_D2ELLA):
+            i_n_start = sap_state.constraint_order.fem_incidence_start[i_v, i_b]
+            if is_free:
+                n_contacts = sap_state.constraint_order.fem_incidence_start[i_v + 1, i_b] - i_n_start
+        for i_k_ in range((n_corners + n_contacts + N_LANES - 1) // N_LANES):
+            i_k = i_k_ * N_LANES + i_lane
+            if i_k < n_corners:
+                elastic = elastic + sap_state.fem_corner_forces[i_corner_start + i_k, i_b]
+            elif i_k < n_corners + n_contacts:
+                i_entry = sap_state.constraint_order.fem_incidence[i_n_start + i_k - n_corners]
+                i_q = i_entry // N_CORNERS_MAX
+                i_corner = i_entry % N_CORNERS_MAX
+                for i_h, handler in qd.static(enumerate(constraint_handlers)):
+                    if qd.static(handler.n_fem_corners > 0):
+                        if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                            i_c = i_q - sap_info.handlers_slot_start[i_h]
+                            w = handler.fem_corner_weight(i_c, i_corner)
+                            Jt_x = Jt_x + w * handler.contact_impulse(i_c, op=op)
+                            if qd.static(op == VertexDofOp.GRADIENT):
+                                JtGJ = JtGJ + w**2 * handler.contact_hessian(i_c)
+    if qd.static(N_LANES > 1):
+        for i in qd.static(range(3)):
+            elastic[i] = su.qd_block_sum(elastic[i], LOG2_GATHER_LANES)
+            if qd.static(op != VertexDofOp.LINESEARCH_D2ELLA):
+                Jt_x[i] = su.qd_block_sum(Jt_x[i], LOG2_GATHER_LANES)
+            if qd.static(op == VertexDofOp.GRADIENT):
+                for j in qd.static(range(3)):
+                    JtGJ[i, j] = su.qd_block_sum(JtGJ[i, j], LOG2_GATHER_LANES)
+    if not is_free:
+        elastic = qd.Vector.zero(gs.qd_float, 3)
+    if i_lane == 0 and envs_is_active[i_b]:
+        if qd.static(op == VertexDofOp.GRADIENT):
+            sap_state.fem_vertices.gradient[i_v, i_b] = (
+                sap_state.fem_vertices.gradient[i_v, i_b]
+                + sap_state.fem_vertices.gradient_ref[i_v, i_b]
+                + elastic
+                - Jt_x
+            )
+            sap_state.fem_vertices.impulse[i_v, i_b] = Jt_x
+            diag3x3 = sap_state.fem_vertices.diag3x3[i_v, i_b] + JtGJ
+            sap_state.fem_vertices.diag3x3[i_v, i_b] = diag3x3
+            sap_state.fem_vertices.prec[i_v, i_b] = diag3x3.inverse()
+        if qd.static(op == VertexDofOp.PCG_PTAP):
+            sap_state.fem_vertices.Ap[i_v, i_b] = sap_state.fem_vertices.Ap[i_v, i_b] + elastic + Jt_x
+        if qd.static(op == VertexDofOp.LINESEARCH_D2ELLA):
+            sap_state.fem_vertices.dp[i_v, i_b] = sap_state.fem_vertices.dp[i_v, i_b] + elastic
+
+
+@qd.func
+def func_compute_link_wrench(
+    i_t: int,
+    envs_is_active: qd.Tensor,
+    links_state: LinksState,
+    sap_state: SAPState,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Sum the wrench that the contacts of a link apply to it, in the sorted order of the contacts.
+
+    The thread i_t takes a lane of a share of a link of an environment. The wrench holds the force and the torque about
+    the root of the kinematic tree. The shares of a link (see N_LINK_WRENCH_SHARES) take its contacts in turn by chunks
+    (see CHUNK_SIZE), the lanes of each summing theirs along a fixed tree into one wrench per share. The force of a
+    contact is its impulse for the gradient (op VertexDofOp.GRADIENT), and the product of its Hessian with the Jacobian
+    of the search direction for the conjugate gradient (op VertexDofOp.PCG_PTAP). The dofs add up the wrenches of the
+    links of their subtree (see func_gather_rigid_dof). The gradient also sums the Hessians of the contacts with respect
+    to the spatial velocity of the link, which precondition the rigid dofs (see func_invert_rigid_hessian).
+    """
+    # The sides an entry packs (see kernel_order_constraints)
+    N_SIDES_MAX = qd.static(2)
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    N_SHARES = qd.static(2 if sap_config.enable_cooperative_kernels else 1)
+    n_links = sap_state.constraint_order.links_wrench_force.shape[0] // N_SHARES
+    i_lane = i_t % N_LANES
+    i_w = i_t // N_LANES % N_SHARES
+    i_l = i_t // (N_LANES * N_SHARES) % n_links
+    i_b = i_t // (N_LANES * N_SHARES * n_links)
+    wrench = qd.Vector.zero(gs.qd_float, 6)
+    hessian = qd.Matrix.zero(gs.qd_float, 6, 6)
+    if envs_is_active[i_b]:
+        i_n_start = sap_state.constraint_order.link_incidence_start[i_l, i_b]
+        i_n_end = sap_state.constraint_order.link_incidence_start[i_l + 1, i_b]
+        for i_n_ in range((i_n_end - i_n_start + N_SHARES * N_LANES - 1) // (N_SHARES * N_LANES)):
+            i_n = i_n_start + (i_n_ * N_SHARES + i_w) * N_LANES + i_lane
+            if i_n < i_n_end:
+                i_entry = sap_state.constraint_order.link_incidence[i_n]
+                i_q = i_entry // N_SIDES_MAX
+                i_side = i_entry % N_SIDES_MAX
+                for i_h, handler in qd.static(enumerate(constraint_handlers)):
+                    if qd.static(handler.n_rigid_sides > 0):
+                        if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                            i_c = i_q - sap_info.handlers_slot_start[i_h]
+                            f, torque = handler.side_wrench(i_c, i_side, links_state.root_COM[i_l, i_b], op=op)
+                            wrench[:3] = wrench[:3] + f
+                            wrench[3:] = wrench[3:] + torque
+                            if qd.static(op == VertexDofOp.GRADIENT):
+                                hessian = hessian + handler.side_hessian(i_c, links_state.root_COM[i_l, i_b])
+    if qd.static(N_LANES > 1):
+        for k in qd.static(range(6)):
+            wrench[k] = su.qd_block_sum(wrench[k])
+        if qd.static(op == VertexDofOp.GRADIENT):
+            for k, l in qd.static(qd.ndrange(6, 6)):
+                hessian[k, l] = su.qd_block_sum(hessian[k, l])
+    if qd.static(op == VertexDofOp.GRADIENT):
+        if i_lane == 0 and envs_is_active[i_b]:
+            sap_state.constraint_order.links_wrench_hessian[i_l * N_SHARES + i_w, i_b] = hessian
+    if i_lane == 0 and envs_is_active[i_b]:
+        sap_state.constraint_order.links_wrench_force[i_l * N_SHARES + i_w, i_b] = qd.Vector(
+            [wrench[0], wrench[1], wrench[2]]
+        )
+        sap_state.constraint_order.links_wrench_torque[i_l * N_SHARES + i_w, i_b] = qd.Vector(
+            [wrench[3], wrench[4], wrench[5]]
+        )
+
+
+@qd.func
+def func_gather_rigid_dof(
+    i_d: int,
+    i_b: int,
+    dofs_state: DofsState,
+    sap_state: SAPState,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    joint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Return J^T x at a rigid dof, summed over the constraints acting on it in a fixed order.
+
+    The contacts act on the dof i_d of the environment i_b through the wrench shares of the links of the subtree of the
+    dof, in order (see func_compute_link_wrench), then the joint equalities on it.
+    """
+    N_SHARES = qd.static(2 if sap_config.enable_cooperative_kernels else 1)
+    Jt_x = gs.qd_float(0.0)
+    if qd.static(sap_config.has_link_constraints):
+        i_l = sap_info.dofs_link_idx[i_d]
+        for i_w in range(i_l * N_SHARES, sap_info.links_subtree_end[i_l] * N_SHARES):
+            Jt_x = Jt_x + dofs_state.cdof_vel[i_d, i_b].dot(sap_state.constraint_order.links_wrench_force[i_w, i_b])
+            Jt_x = Jt_x + dofs_state.cdof_ang[i_d, i_b].dot(sap_state.constraint_order.links_wrench_torque[i_w, i_b])
+    for joint_handler in qd.static(joint_handlers):
+        Jt_x = Jt_x + joint_handler.gather_dof(i_d, i_b, op=op)
+    return Jt_x
+
+
+@qd.func
+def func_update_envs_active(
+    newton_counter: qd.Tensor,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+):
+    """
+    Stop the environments whose gradient is small enough, the others adding up the coarse Hessians of the contacts.
+
+    An environment stops once its gradient is small relative to its momentum, and the gradient of each of its bodies,
+    the kinematic trees of the rigid solver then the FEM entities, is small relative to the momentum and the impulses of
+    that body. The lanes of a chunk (see CHUNK_SIZE) take an environment, striding its bodies and adding up the Hessians
+    of its contacts restricted to the rigid motions of each FEM entity, which they stride in their sorted order.
+    """
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    for i_t in range(sap_state.envs.is_active.shape[0] * N_LANES):
+        i_lane = i_t % N_LANES
+        i_b = i_t // N_LANES
+        is_active = sap_state.envs.is_active[i_b]
+        if qd.static(N_LANES > 1):
+            # The first lane overwrites the flag below, which nothing orders after the reads of the other lanes, so they
+            # take the flag it read: lanes disagreeing on it would sum the coarse Hessians in divergent flow.
+            is_active = su.qd_block_shuffle(qd.cast(is_active, qd.i32), 0) != 0
+        if is_active:
+            atol = sap_info.convergence_atol[None]
+            rtol = sap_info.convergence_rtol[None]
+            n_trees = 0
+            if qd.static(sap_config.has_rigid):
+                n_trees = sap_info.n_rigid_trees[None]
+            n_entities = 0
+            if qd.static(sap_config.has_fem):
+                n_entities = sap_state.fem_coarse.mass.shape[0]
+            # Each lane sums the dofs of its own trees, then the lanes sum the vertex chunks of each FEM entity together,
+            # so that a large entity spreads over the lanes. The norms of the environment add up those of its bodies,
+            # each in a fixed order.
+            n_tree_rounds = (n_trees + N_LANES - 1) // N_LANES
+            norms = qd.Vector.zero(gs.qd_float, 3)
+            residual_max = gs.qd_float(0.0)
+            is_body_active = False
+            for i_round in range(n_tree_rounds + n_entities):
+                body_norms = qd.Vector.zero(gs.qd_float, 3)
+                if i_round < n_tree_rounds:
+                    if qd.static(sap_config.has_rigid):
+                        i_tree = i_round * N_LANES + i_lane
+                        if i_tree < n_trees:
+                            i_d_start = rigid_info.trees_dof_start[i_tree]
+                            for i_d in range(i_d_start, i_d_start + rigid_info.trees_n_dofs[i_tree]):
+                                mass = rigid_info.mass_mat[i_d, i_d, i_b]
+                                gradient = sap_state.rigid_dofs.gradient[i_d, i_b]
+                                v = sap_state.rigid_dofs.v[i_d, i_b]
+                                impulse = sap_state.rigid_dofs.impulse[i_d, i_b]
+                                body_norms = body_norms + qd.Vector(
+                                    [gradient**2 / mass, v**2 * mass, impulse**2 / mass]
+                                )
+                        norms = norms + body_norms
                 else:
-                    self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                        i_b, i_link_slot, diagonal_idx
-                    ] = 1.0
-            self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot] = valid
-            if not valid:
-                for packed_idx in qd.static(range(CONTACT_TET_SCHWARZ_LINK_PACKED_SIZE)):
-                    self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                        i_b, i_link_slot, packed_idx
-                    ] = 0.0
-
-    @qd.kernel
-    def _solve_rigid_fem_contact_tet_schwarz_dynamic_link_basis(
-        self, i_link_slot: qd.i32
-    ):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            active = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-                and self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot]
-            )
-            retained_mask = self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                i_b, i_link_slot
-            ]
-            rhs = qd.Vector.zero(gs.qd_float, 6)
-            if active:
-                for column, axis in qd.static(qd.ndrange(6, 6)):
-                    if (retained_mask & (1 << column)) != 0:
-                        rhs[column] += (
-                            self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                                i_b, i_link_slot, i_d, axis
-                            ]
-                            * self.rigid_fem_contact_tet_schwarz_link_twist_basis[
-                                i_b, i_link_slot
-                            ][axis, column]
+                    if qd.static(sap_config.has_fem):
+                        i_e = i_round - n_tree_rounds
+                        body_norms = func_chunks_total(
+                            i_b,
+                            sap_info.entities_chunk_start[i_e],
+                            sap_info.entities_chunk_start[i_e + 1],
+                            VertexDofSum.GRADIENT_NORM,
+                            i_lane,
+                            sap_state,
+                            n_lanes=N_LANES,
+                            n_sums=3,
                         )
-                for row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                    if (retained_mask & (1 << row)) != 0:
-                        value = rhs[row]
-                        for column in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                            if column < row and (retained_mask & (1 << column)) != 0:
-                                packed_idx = row * (row + 1) // 2 + column
-                                value -= (
-                                    self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                        i_b, i_link_slot, packed_idx
-                                    ]
-                                    * rhs[column]
-                                )
-                        diagonal_idx = row * (row + 1) // 2 + row
-                        rhs[row] = (
-                            value
-                            / self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                i_b, i_link_slot, diagonal_idx
-                            ]
-                        )
-                for reverse_row in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                    row = CONTACT_TET_SCHWARZ_LINK_DIMENSION - 1 - reverse_row
-                    if (retained_mask & (1 << row)) != 0:
-                        value = rhs[row]
-                        for column in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                            if column > row and (retained_mask & (1 << column)) != 0:
-                                packed_idx = column * (column + 1) // 2 + row
-                                value -= (
-                                    self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                        i_b, i_link_slot, packed_idx
-                                    ]
-                                    * rhs[column]
-                                )
-                        diagonal_idx = row * (row + 1) // 2 + row
-                        rhs[row] = (
-                            value
-                            / self.rigid_fem_contact_tet_schwarz_link_reduced_factor[
-                                i_b, i_link_slot, diagonal_idx
-                            ]
-                        )
-            for mode in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                    i_b, i_link_slot, i_d, mode
-                ] = rhs[mode] if active and (retained_mask & (1 << mode)) != 0 else 0.0
-
-    @qd.kernel
-    def _validate_rigid_fem_contact_tet_schwarz_dynamic_link_basis(
-        self,
-        i_link_slot: qd.i32,
-        links_info: array_class.LinksInfo,
-        links_state: array_class.LinksState,
-        dofs_state: array_class.DofsState,
-    ):
-        for i_b in range(self._B):
-            active = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-            )
-            if not active:
-                continue
-            retained_mask = self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                i_b, i_link_slot
-            ]
-            finite = True
-            selected_link = self.rigid_fem_contact_tet_schwarz_enabled_link_by_slot[i_link_slot]
-            offset = links_state.i_pos[selected_link, i_b]
-            for mode in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                retained = (retained_mask & (1 << mode)) != 0
-                if retained:
-                    twist = qd.Vector.zero(gs.qd_float, 6)
-                    i_link = selected_link
-                    while i_link >= 0:
-                        link_maybe_batch = (
-                            [i_link, i_b]
-                            if qd.static(self.rigid_solver._options.batch_links_info)
-                            else i_link
-                        )
-                        for i_d_ in range(links_info.n_dofs[link_maybe_batch]):
-                            i_d = links_info.dof_end[link_maybe_batch] - 1 - i_d_
-                            coefficient = self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                                i_b, i_link_slot, i_d, mode
-                            ]
-                            angular = dofs_state.cdof_ang[i_d, i_b]
-                            linear = dofs_state.cdof_vel[i_d, i_b] + angular.cross(offset)
-                            for axis in qd.static(range(3)):
-                                twist[axis] += coefficient * linear[axis]
-                                twist[axis + 3] += coefficient * angular[axis]
-                        i_link = links_info.parent_idx[link_maybe_batch]
-                    for axis in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                        finite = finite and not qd.math.isnan(twist[axis]) and not qd.math.isinf(
-                            twist[axis]
-                        )
-            self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot] &= finite
-
-    @qd.kernel
-    def _copy_rigid_fem_contact_tet_schwarz_link_basis_to_p(
-        self, i_link_slot: qd.i32, i_mode: qd.template()
-    ):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            self.pcg_fem_state_v[i_b, i_v].p = qd.Vector.zero(gs.qd_float, 3)
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            retained = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-                and self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot]
-                and (
-                    self.rigid_fem_contact_tet_schwarz_link_retained_mask[i_b, i_link_slot]
-                    & (1 << i_mode)
+                        # Every lane holds the sums of the entity, which the first one alone adds to those of the lanes
+                        if i_lane == 0:
+                            norms = norms + body_norms
+                # The momentum and the impulses of a body scale its own tolerance, so that a light body next to a large
+                # correction converges as well. The sums are squared norms, compared as norms like the tolerances.
+                gradient_norm = body_norms[VertexDofSum.GRADIENT_NORM]
+                scale_norm = qd.max(body_norms[VertexDofSum.MOMENTUM_NORM], body_norms[VertexDofSum.IMPULSE_NORM])
+                if qd.sqrt(gradient_norm) > atol + rtol * qd.sqrt(scale_norm):
+                    is_body_active = True
+                residual_max = qd.max(
+                    residual_max, qd.sqrt(gradient_norm / qd.max(scale_norm, sap_info.precision[None]))
                 )
-                != 0
-            )
-            self.pcg_rigid_state_dof[i_b, i_d].p = (
-                self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                    i_b, i_link_slot, i_d, i_mode
-                ]
-                if retained
-                else 0.0
-            )
-
-    @qd.kernel
-    def _reset_rigid_fem_contact_tet_schwarz_link_basis_hessian_invalid(
-        self, i_link_slot: qd.i32, i_mode: qd.i32
-    ):
-        for i_b in qd.ndrange(self._B):
-            self.rigid_fem_contact_tet_schwarz_link_hg_invalid[
-                i_b, i_link_slot, i_mode
-            ] = 0
-
-    @qd.kernel
-    def _cache_rigid_fem_contact_tet_schwarz_link_basis_hessian(
-        self, i_link_slot: qd.i32, i_mode: qd.i32
-    ):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            retained = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-                and self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot]
-                and (
-                    self.rigid_fem_contact_tet_schwarz_link_retained_mask[i_b, i_link_slot]
-                    & (1 << i_mode)
-                )
-                != 0
-            )
-            if retained:
-                value = self.pcg_fem_state_v[i_b, i_v].Ap
-                self.rigid_fem_contact_tet_schwarz_link_hg_fem[
-                    i_b, i_link_slot, i_v, i_mode
-                ] = value
-                nonfinite = False
-                for axis in qd.static(range(3)):
-                    nonfinite = (
-                        nonfinite
-                        or qd.math.isnan(value[axis])
-                        or qd.math.isinf(value[axis])
-                    )
-                if nonfinite:
-                    qd.atomic_max(
-                        self.rigid_fem_contact_tet_schwarz_link_hg_invalid[
-                            i_b, i_link_slot, i_mode
-                        ],
-                        1,
-                    )
-            else:
-                self.rigid_fem_contact_tet_schwarz_link_hg_fem[
-                    i_b, i_link_slot, i_v, i_mode
-                ] = qd.Vector.zero(gs.qd_float, 3)
-
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            retained = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-                and self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot]
-                and (
-                    self.rigid_fem_contact_tet_schwarz_link_retained_mask[i_b, i_link_slot]
-                    & (1 << i_mode)
-                )
-                != 0
-            )
-            if retained:
-                value = self.pcg_rigid_state_dof[i_b, i_d].Ap
-                self.rigid_fem_contact_tet_schwarz_link_hg_rigid[
-                    i_b, i_link_slot, i_d, i_mode
-                ] = value
-                if qd.math.isnan(value) or qd.math.isinf(value):
-                    qd.atomic_max(
-                        self.rigid_fem_contact_tet_schwarz_link_hg_invalid[
-                            i_b, i_link_slot, i_mode
-                        ],
-                        1,
-                    )
-            else:
-                self.rigid_fem_contact_tet_schwarz_link_hg_rigid[
-                    i_b, i_link_slot, i_d, i_mode
-                ] = 0.0
-
-    @qd.kernel
-    def _finalize_rigid_fem_contact_tet_schwarz_link_basis_hessian_validity(
-        self, i_link_slot: qd.i32, i_mode: qd.i32
-    ):
-        for i_b in qd.ndrange(self._B):
-            retained = (
-                self.rigid_fem_contact_tet_schwarz_batch_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_link_active[i_b, i_link_slot]
-                and self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, i_link_slot]
-                and (
-                    self.rigid_fem_contact_tet_schwarz_link_retained_mask[i_b, i_link_slot]
-                    & (1 << i_mode)
-                )
-                != 0
-            )
-            invalid = (
-                self.rigid_fem_contact_tet_schwarz_link_hg_invalid[
-                    i_b, i_link_slot, i_mode
-                ]
-                != 0
-            )
-            if retained and invalid:
-                self.rigid_fem_contact_tet_schwarz_link_basis_valid[
-                    i_b, i_link_slot
-                ] = False
-
-    @qd.kernel
-    def _assemble_rigid_fem_contact_tet_schwarz_coupled_blocks(self):
-        n_pairs = qd.min(
-            self.rigid_fem_contact_tet_schwarz_active_pair_count[None],
-            self._rigid_fem_contact_tet_schwarz_max_active_pairs,
-        )
-        for i_pair in range(n_pairs):
-            i_b = self.rigid_fem_contact_tet_schwarz_pair_batch[i_pair]
-            surface_slot = self.rigid_fem_contact_tet_schwarz_pair_surface_slot[i_pair]
-            link_slot = self.rigid_fem_contact_tet_schwarz_pair_link_slot[i_pair]
-            retained_mask = self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                i_b, link_slot
-            ]
-
-            for packed_idx in qd.static(range(CONTACT_TET_SCHWARZ_PACKED_SIZE)):
-                self.rigid_fem_contact_tet_schwarz_packed_factor[i_pair, packed_idx] = (
-                    self.rigid_fem_contact_tet_schwarz_tet_packed_hff[
-                        i_b, surface_slot, packed_idx
-                    ]
-                )
-
-            for mode in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                retained = (retained_mask & (1 << mode)) != 0
-                rigid_row = CONTACT_TET_SCHWARZ_DIMENSION + mode
-                for block_corner, axis in qd.static(qd.ndrange(4, 3)):
-                    fem_column = 3 * block_corner + axis
-                    packed_idx = rigid_row * (rigid_row + 1) // 2 + fem_column
-                    i_v = self.rigid_fem_contact_tet_schwarz_block_vertices[
-                        surface_slot, block_corner
-                    ]
-                    self.rigid_fem_contact_tet_schwarz_packed_factor[
-                        i_pair, packed_idx
-                    ] = (
-                        self.rigid_fem_contact_tet_schwarz_link_hg_fem[
-                            i_b, link_slot, i_v, mode
-                        ][axis]
-                        if retained
-                        else 0.0
-                    )
-
-                for previous_mode in qd.static(
-                    range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)
-                ):
-                    if previous_mode <= mode:
-                        previous_retained = (retained_mask & (1 << previous_mode)) != 0
-                        rigid_column = CONTACT_TET_SCHWARZ_DIMENSION + previous_mode
-                        packed_idx = rigid_row * (rigid_row + 1) // 2 + rigid_column
-                        value = 0.0
-                        if retained and previous_retained:
-                            for i_d in range(self.rigid_solver.n_dofs):
-                                value += (
-                                    self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                                        i_b, link_slot, i_d, mode
-                                    ]
-                                    * self.rigid_fem_contact_tet_schwarz_link_hg_rigid[
-                                        i_b, link_slot, i_d, previous_mode
-                                    ]
-                                )
-                        self.rigid_fem_contact_tet_schwarz_packed_factor[
-                            i_pair, packed_idx
-                        ] = value
-
-    @qd.kernel
-    def _factor_rigid_fem_contact_tet_schwarz_blocks(self):
-        n_pairs = qd.min(
-            self.rigid_fem_contact_tet_schwarz_active_pair_count[None],
-            self._rigid_fem_contact_tet_schwarz_max_active_pairs,
-        )
-        for i_pair in range(n_pairs):
-            i_b = self.rigid_fem_contact_tet_schwarz_pair_batch[i_pair]
-            link_slot = self.rigid_fem_contact_tet_schwarz_pair_link_slot[i_pair]
-            retained_mask = self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                i_b, link_slot
-            ]
-            rank = self.rigid_fem_contact_tet_schwarz_link_rank[i_b, link_slot]
-            valid = (
-                self.rigid_fem_contact_tet_schwarz_pair_compaction_valid[None]
-                and self.rigid_fem_contact_tet_schwarz_link_basis_valid[i_b, link_slot]
-            )
-            min_pivot = 0.0
-
-            for column in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                column_active = True
-                if qd.static(column >= CONTACT_TET_SCHWARZ_DIMENSION):
-                    column_active = (
-                        retained_mask & (1 << (column - CONTACT_TET_SCHWARZ_DIMENSION))
-                    ) != 0
-                diagonal_idx = column * (column + 1) // 2 + column
-                if column_active:
-                    diagonal = self.rigid_fem_contact_tet_schwarz_packed_factor[
-                        i_pair, diagonal_idx
-                    ]
-                    for previous in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                        previous_active = True
-                        if qd.static(previous >= CONTACT_TET_SCHWARZ_DIMENSION):
-                            previous_active = (
-                                retained_mask
-                                & (1 << (previous - CONTACT_TET_SCHWARZ_DIMENSION))
-                            ) != 0
-                        if previous < column and previous_active:
-                            factor_idx = column * (column + 1) // 2 + previous
-                            value = self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                i_pair, factor_idx
-                            ]
-                            diagonal -= value * value
-                    diagonal_finite = not qd.math.isnan(diagonal) and not qd.math.isinf(
-                        diagonal
-                    )
-                    if valid and diagonal_finite and diagonal > 0.0:
-                        if column == 0:
-                            min_pivot = diagonal
-                        else:
-                            min_pivot = qd.min(min_pivot, diagonal)
-                        diagonal = qd.sqrt(diagonal)
-                        self.rigid_fem_contact_tet_schwarz_packed_factor[
-                            i_pair, diagonal_idx
-                        ] = diagonal
-                        for row in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                            row_active = True
-                            if qd.static(row >= CONTACT_TET_SCHWARZ_DIMENSION):
-                                row_active = (
-                                    retained_mask
-                                    & (1 << (row - CONTACT_TET_SCHWARZ_DIMENSION))
-                                ) != 0
-                            if row > column and row_active:
-                                factor_idx = row * (row + 1) // 2 + column
-                                value = self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                    i_pair, factor_idx
-                                ]
-                                for previous in qd.static(
-                                    range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)
-                                ):
-                                    previous_active = True
-                                    if qd.static(
-                                        previous >= CONTACT_TET_SCHWARZ_DIMENSION
+            if qd.static(N_LANES > 1):
+                for j in qd.static(range(3)):
+                    norms[j] = su.qd_block_sum(norms[j])
+                is_body_active = su.qd_block_any(is_body_active)
+                residual_max = su.qd_block_max(residual_max)
+            # The tolerance of the environment scales with its momentum alone: the impulses holding a resting body
+            # against gravity would otherwise dominate it, leaving the slow motions of that body under the threshold so
+            # that they never damp out.
+            norm_thr = atol + rtol * qd.sqrt(norms[VertexDofSum.MOMENTUM_NORM])
+            is_active = is_body_active or qd.sqrt(norms[VertexDofSum.GRADIENT_NORM]) >= norm_thr
+            if i_lane == 0:
+                sap_state.envs.is_active[i_b] = is_active
+                sap_state.envs.relative_residual[i_b] = residual_max
+                if qd.static(sap_config.enable_completed_solver_health):
+                    sap_state.envs.health_norms[i_b] = norms
+                if is_active:
+                    newton_counter[()] = sap_state.loops.n_newton_next[()]
+        if qd.static(sap_config.has_fem):
+            if is_active:
+                i_s_start = sap_state.constraint_order.envs_constraint_start[i_b]
+                i_s_end = sap_state.constraint_order.envs_constraint_start[i_b + 1]
+                for i_e in range(sap_state.fem_coarse.mass.shape[0]):
+                    A = qd.Matrix.zero(gs.qd_float, 6, 6)
+                    for i_s_ in range((i_s_end - i_s_start + N_LANES - 1) // N_LANES):
+                        i_s = i_s_start + i_s_ * N_LANES + i_lane
+                        if i_s < i_s_end:
+                            i_q = sap_state.constraint_order.order[i_s]
+                            for i_h, handler in qd.static(enumerate(constraint_handlers)):
+                                if qd.static(handler.n_fem_corners > 0):
+                                    if (
+                                        sap_info.handlers_slot_start[i_h] <= i_q
+                                        and i_q < sap_info.handlers_slot_start[i_h + 1]
                                     ):
-                                        previous_active = (
-                                            retained_mask
-                                            & (
-                                                1
-                                                << (
-                                                    previous
-                                                    - CONTACT_TET_SCHWARZ_DIMENSION
-                                                )
+                                        i_c = i_q - sap_info.handlers_slot_start[i_h]
+                                        for i_side in range(handler.n_coarse_sides):
+                                            i_e_c, H = handler.coarse_hessian(
+                                                i_c, i_side, sap_state, fem_info, sap_info
                                             )
-                                        ) != 0
-                                    if previous < column and previous_active:
-                                        row_idx = row * (row + 1) // 2 + previous
-                                        column_idx = (
-                                            column * (column + 1) // 2 + previous
-                                        )
-                                        value -= (
-                                            self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                                i_pair, row_idx
-                                            ]
-                                            * self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                                i_pair, column_idx
-                                            ]
-                                        )
-                                value /= diagonal
-                                value_finite = not qd.math.isnan(value) and not qd.math.isinf(
-                                    value
-                                )
-                                if valid and value_finite:
-                                    self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                        i_pair, factor_idx
-                                    ] = value
-                                else:
-                                    valid = False
-                            elif row > column:
-                                factor_idx = row * (row + 1) // 2 + column
-                                self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                    i_pair, factor_idx
-                                ] = 0.0
-                    else:
-                        valid = False
-                else:
-                    for row in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                        if row >= column:
-                            packed_idx = row * (row + 1) // 2 + column
-                            self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                i_pair, packed_idx
-                            ] = 1.0 if row == column else 0.0
+                                            if i_e_c == i_e:
+                                                A = A + H
+                    if qd.static(N_LANES > 1):
+                        for k, l in qd.static(qd.ndrange(6, 6)):
+                            A[k, l] = su.qd_block_sum(A[k, l])
+                    if i_lane == 0:
+                        # The inertia of the rigid motions, from the moments of the vertices about x_ref
+                        mass = sap_state.fem_coarse.mass[i_e, i_b]
+                        first = gu.qd_vec_to_skew(sap_state.fem_coarse.mass_first[i_e, i_b])
+                        A[:3, :3] = A[:3, :3] + mass * qd.Matrix.identity(gs.qd_float, 3)
+                        A[:3, 3:] = A[:3, 3:] - first
+                        A[3:, :3] = A[3:, :3] + first
+                        A[3:, 3:] = A[3:, 3:] + sap_state.fem_coarse.mass_second[i_e, i_b]
+                        sap_state.fem_coarse.A_inv[i_e, i_b] = func_inverse_psd6(A, sap_info.coarse_pivot_rtol[None])
 
-            self.rigid_fem_contact_tet_schwarz_factor_valid[i_pair] = valid
-            self.rigid_fem_contact_tet_schwarz_pair_active_dimension[i_pair] = (
-                CONTACT_TET_SCHWARZ_DIMENSION + rank
+
+@qd.func
+def func_fem_coarse_contact_hessian(
+    i_v: int,
+    i_b: int,
+    contact_pos: qd.types.vector(3),
+    frame: qd.types.matrix(3, 3),
+    G: qd.types.matrix(3, 3),
+    sap_state: SAPState,
+    sap_info: SAPInfo,
+):
+    """
+    Return a FEM entity and the Hessian of one of its contacts restricted to its rigid motions.
+
+    The entity is the one of the vertex i_v of the environment i_b. `frame` holds the axes of the contact frame in its
+    columns, and `G` is the Hessian of the contact in that frame. The rigid motion (c_lin, c_ang) moves the contact
+    point at c_lin + c_ang x d, d its position relative to x_ref.
+    """
+    i_e = sap_info.fem_vertices_entity_idx[i_v]
+    S = gu.qd_vec_to_skew(contact_pos - sap_state.fem_coarse.x_ref[i_e, i_b])
+    # The contact velocity in the contact frame is J (c_lin, c_ang) with J = [F^T, -F^T S], F the frame, so that J^T G J
+    # holds the blocks of the Hessian of the contact in world axes, S^T being -S.
+    G_world = frame @ G @ frame.transpose()
+    G_world_S = G_world @ S
+    H = qd.Matrix.zero(gs.qd_float, 6, 6)
+    H[:3, :3] = G_world
+    H[:3, 3:] = -G_world_S
+    H[3:, :3] = S @ G_world
+    H[3:, 3:] = -S @ G_world_S
+    return i_e, H
+
+
+@qd.func
+def func_compute_fem_matrix_vector_product(
+    src: qd.Tensor,
+    dst: qd.Tensor,
+    envs_is_active: qd.Tensor,
+    fem_state: FEMState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+):
+    """
+    Compute the inertial part of a FEM Hessian product with a vector, and the corner forces of the elements.
+
+    The product of `src` goes to `dst`, and the vertices add the corner forces (see func_gather_fem_vertex).
+    """
+    inertia_factor = fem_info.dt2[None] * (fem_info.damping_alpha_dt[None] + 1.0)
+    for i_v, i_b in qd.ndrange(*dst.shape, axes=qd.static(eoa(dst))):
+        if envs_is_active[i_b]:
+            dst[i_v, i_b] = fem_info.vertices.mass_over_dt2[i_v] * src[i_v, i_b] * inertia_factor
+    for i_e, i_b in qd.ndrange(fem_info.elements.V.shape[0], dst.shape[1], axes=qd.static(eoa(dst))):
+        if envs_is_active[i_b]:
+            func_compute_fem_corner_force(i_e, i_b, src, fem_state, sap_state, fem_info, sap_info, fem_config)
+
+
+@qd.func
+def func_compute_fem_corner_force(
+    i_e: int,
+    i_b: int,
+    src: qd.Tensor,
+    fem_state: FEMState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+):
+    """
+    Compute the force of a FEM element at each of its corners along a displacement of the vertices.
+
+    The displacement is `src`, and the element is i_e of the environment i_b. The forces are the product of its elastic
+    Hessian with the displacement, computed once per element, which func_gather_fem_vertex sums at each vertex.
+    """
+    i_vs = fem_info.elements.el2v[i_e]
+    S = func_element_mapping_matrix(i_e, fem_info)
+    x = qd.Matrix.cols([src[i_vs[i], i_b] for i in qd.static(range(4))])
+    _, dP = func_elastic_product(i_e, i_b, S, x, fem_state, fem_info, fem_config)
+    forces = fem_info.elements.V[i_e] * fem_info.dt2[None] * fem_info.damping_beta_factor[None] * dP @ S.transpose()
+    for k in qd.static(range(4)):
+        i_rank = sap_info.fem_corners_rank[4 * i_e + k]
+        sap_state.fem_corner_forces[i_rank, i_b] = forces[:, k]
+
+
+@qd.func
+def func_compute_rigid_mass_mat_vec_product(
+    vec: qd.Tensor, out: qd.Tensor, envs_is_active: qd.Tensor, rigid_info: RigidInfo
+):
+    """Compute the product of the rigid mass matrix with a vector of the dofs, for the active environments."""
+    for i_d1, i_b in qd.ndrange(*out.shape, axes=qd.static(eoa(rigid_info.mass_mat))):
+        if envs_is_active[i_b]:
+            prod = gs.qd_float(0.0)
+            for i_d0 in range(vec.shape[0]):
+                prod = prod + rigid_info.mass_mat[i_d1, i_d0, i_b] * vec[i_d0, i_b]
+            out[i_d1, i_b] = prod
+
+
+@qd.func
+def func_link_point_jacobian_product(
+    i_l: int,
+    i_b: int,
+    pos: qd.types.vector(3),
+    x: qd.Tensor,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    links_info: LinksInfo,
+    sap_config: qd.template(),
+):
+    """
+    Return the products of the Jacobians of the velocity of a point attached to a link and of the angular velocity of
+    the link with a vector of the rigid dofs.
+
+    The point is `pos`, the link i_l and the vector `x`. The Jacobians are nonzero at the dofs of the link and of its
+    ancestors alone, which this func walks up to the root, so that no constraint stores a row of the Jacobian over every
+    dof.
+    """
+    Jx = qd.Vector.zero(gs.qd_float, 3)
+    Jx_ang = qd.Vector.zero(gs.qd_float, 3)
+    i_l_ = i_l
+    while i_l_ > -1:
+        I_l = [i_l_, i_b] if qd.static(sap_config.batch_links_info) else i_l_
+        t_pos = pos - links_state.root_COM[i_l_, i_b]
+        for i_d in range(links_info.dof_start[I_l], links_info.dof_end[I_l]):
+            _, J_d = gu.qd_transform_motion_by_trans_quat(
+                dofs_state.cdof_ang[i_d, i_b], dofs_state.cdof_vel[i_d, i_b], t_pos, gu.qd_identity_quat()
             )
-            self.rigid_fem_contact_tet_schwarz_pair_min_pivot[i_pair] = (
-                min_pivot if valid else 0.0
-            )
-            if not valid:
-                for packed_idx in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_PACKED_SIZE)):
-                    self.rigid_fem_contact_tet_schwarz_packed_factor[
-                        i_pair, packed_idx
-                    ] = 0.0
+            Jx = Jx + J_d * x[i_d, i_b]
+            Jx_ang = Jx_ang + dofs_state.cdof_ang[i_d, i_b] * x[i_d, i_b]
+        i_l_ = links_info.parent_idx[I_l]
+    return Jx, Jx_ang
 
-    @qd.kernel
-    def _accumulate_rigid_fem_contact_tet_schwarz_health(self):
-        for i_b in range(self._B):
-            if not self.rigid_fem_contact_tet_schwarz_batch_active[i_b]:
-                continue
-            active_count = 0
-            max_vertex_overlap = 0
-            max_link_overlap = 0
-            max_link_rank = 0
-            min_factor_pivot = 0.0
-            all_valid = self.rigid_fem_contact_tet_schwarz_pair_compaction_valid[None]
-            n_pairs = qd.min(
-                self.rigid_fem_contact_tet_schwarz_active_pair_count[None],
-                self._rigid_fem_contact_tet_schwarz_max_active_pairs,
-            )
-            for i_pair in range(n_pairs):
-                if self.rigid_fem_contact_tet_schwarz_pair_batch[i_pair] != i_b:
-                    continue
-                active_count += 1
-                pivot = self.rigid_fem_contact_tet_schwarz_pair_min_pivot[i_pair]
-                if active_count == 1:
-                    min_factor_pivot = pivot
-                else:
-                    min_factor_pivot = qd.min(min_factor_pivot, pivot)
-                all_valid = all_valid and self.rigid_fem_contact_tet_schwarz_factor_valid[
-                    i_pair
-                ]
-            for i_v in range(self.fem_solver.n_vertices):
-                max_vertex_overlap = qd.max(
-                    max_vertex_overlap,
-                    self.rigid_fem_contact_tet_schwarz_vertex_multiplicity[i_b, i_v],
+
+@qd.func
+def func_link_point_delassus(
+    i_l0: int,
+    i_l1: int,
+    i_b: int,
+    i_lane: int,
+    i_slot0: int,
+    pos: qd.types.vector(3),
+    chains_dof: qd.Tensor,
+    chains_w: qd.Tensor,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_config: qd.template(),
+    n_chain: int,
+    mode: int,
+):
+    """
+    Return the Delassus operator J M^-1 J^T in the world frame of a point attached to two links.
+
+    J is the Jacobian of the velocity of the point `pos` attached to the link i_l0 minus the one of the same point
+    attached to the link i_l1 (-1 for none) for `mode` 0, of their angular velocities for `mode` 1, and for `mode` 2 + s
+    of the sum of the velocity and of the angular velocity shifted by s rows, row k summing the linear row k and the
+    angular row (k + s) % 3. The diagonal of the last three gives the operator coupling the two velocities (see
+    LinkEqualityHandler.compute_delassus). With the factorization M = L^T D L of the mass matrix, J M^-1 J^T =
+    w^T D^-1 w where w = L^-T J^T. The rows of L only couple a dof to its ancestors, so that w is nonzero at the dofs of
+    the two kinematic chains alone. The func walks each chain from its link to the root, the dofs in decreasing order,
+    computing w0 and w1 of each chain apart and their cross terms at the dofs both chains share.
+
+    The dofs of the chains and their rows of w take the `n_chain` slots of each chain from i_slot0 in `chains_dof` and
+    `chains_w`: registers of the thread, shared memory of its block, or the scratch of its CPU thread (see
+    ChainStorage). The rows of w are flat, three entries each, as a local matrix of the registers takes no row access.
+    In shared memory, the i_lane-th lane of the block sums its share of each row of w and of the cross terms, which the
+    block then adds up.
+    """
+    N_LANES = qd.static(32 if sap_config.chain_storage == ChainStorage.SHARED else 1)
+    W = qd.Matrix.zero(gs.qd_float, 3, 3)
+    n_chain0 = 0
+    n_chain1 = 0
+    for i_c in range(2):
+        i_l_ = i_l0
+        if i_c == 1:
+            i_l_ = i_l1
+        n_dofs = 0
+        while i_l_ > -1:
+            I_l = [i_l_, i_b] if qd.static(sap_config.batch_links_info) else i_l_
+            t_pos = pos - links_state.root_COM[i_l_, i_b]
+            for i_d_ in range(links_info.n_dofs[I_l]):
+                i_d = links_info.dof_end[I_l] - 1 - i_d_
+                w_ang, w_lin = gu.qd_transform_motion_by_trans_quat(
+                    dofs_state.cdof_ang[i_d, i_b], dofs_state.cdof_vel[i_d, i_b], t_pos, gu.qd_identity_quat()
                 )
-            for link_slot in range(self._rigid_fem_contact_patch_n_enabled_links):
-                if self.rigid_fem_contact_tet_schwarz_link_active[i_b, link_slot]:
-                    max_link_overlap = qd.max(
-                        max_link_overlap,
-                        self.rigid_fem_contact_tet_schwarz_link_multiplicity[
-                            i_b, link_slot
-                        ],
-                    )
-                    max_link_rank = qd.max(
-                        max_link_rank,
-                        self.rigid_fem_contact_tet_schwarz_link_rank[i_b, link_slot],
-                    )
-                    all_valid = all_valid and self.rigid_fem_contact_tet_schwarz_link_basis_valid[
-                        i_b, link_slot
-                    ]
-            if not self.rigid_fem_contact_tet_schwarz_health_seen[i_b]:
-                self.rigid_fem_contact_tet_schwarz_health_seen[i_b] = True
-                self.rigid_fem_contact_tet_schwarz_min_active_block_count[i_b] = active_count
-                self.rigid_fem_contact_tet_schwarz_max_vertex_overlap[i_b] = max_vertex_overlap
-                self.rigid_fem_contact_tet_schwarz_max_link_overlap[i_b] = max_link_overlap
-                self.rigid_fem_contact_tet_schwarz_max_link_rank[i_b] = max_link_rank
-                self.rigid_fem_contact_tet_schwarz_min_factor_pivot[i_b] = min_factor_pivot
-                self.rigid_fem_contact_tet_schwarz_all_factors_valid[i_b] = all_valid
-            else:
-                self.rigid_fem_contact_tet_schwarz_min_active_block_count[i_b] = qd.min(
-                    self.rigid_fem_contact_tet_schwarz_min_active_block_count[i_b],
-                    active_count,
-                )
-                self.rigid_fem_contact_tet_schwarz_max_vertex_overlap[i_b] = qd.max(
-                    self.rigid_fem_contact_tet_schwarz_max_vertex_overlap[i_b],
-                    max_vertex_overlap,
-                )
-                self.rigid_fem_contact_tet_schwarz_max_link_overlap[i_b] = qd.max(
-                    self.rigid_fem_contact_tet_schwarz_max_link_overlap[i_b],
-                    max_link_overlap,
-                )
-                self.rigid_fem_contact_tet_schwarz_max_link_rank[i_b] = qd.max(
-                    self.rigid_fem_contact_tet_schwarz_max_link_rank[i_b],
-                    max_link_rank,
-                )
-                self.rigid_fem_contact_tet_schwarz_min_factor_pivot[i_b] = qd.min(
-                    self.rigid_fem_contact_tet_schwarz_min_factor_pivot[i_b],
-                    min_factor_pivot,
-                )
-                self.rigid_fem_contact_tet_schwarz_all_factors_valid[i_b] &= all_valid
-
-    @qd.kernel
-    def _begin_rigid_fem_contact_patch_outer_setup(self):
-        for i_b in range(self._B):
-            self.batch_pcg_active[i_b] = self.batch_active[i_b]
-        for i_b, i_patch in qd.ndrange(self._B, self._rigid_fem_contact_patch_n_templates):
-            self.rigid_fem_contact_patch_active_row_count[i_b, i_patch] = 0
-            self.rigid_fem_contact_patch_centroid[i_b, i_patch].fill(0.0)
-            self.rigid_fem_contact_patch_rank[i_b, i_patch] = 0
-            self.rigid_fem_contact_patch_retained_mask[i_b, i_patch] = 0
-            self.rigid_fem_contact_patch_usable[i_b, i_patch] = False
-            self.rigid_fem_contact_patch_q0_max_norm_sqr[i_b, i_patch] = 0.0
-            self.rigid_fem_contact_patch_transform[i_b, i_patch] = qd.Matrix.zero(gs.qd_float, 6, 6)
-            self.rigid_fem_contact_patch_coarse_matrix[i_b, i_patch] = qd.Matrix.zero(gs.qd_float, 6, 6)
-            self.rigid_fem_contact_patch_coarse_inverse[i_b, i_patch] = qd.Matrix.zero(gs.qd_float, 6, 6)
-            self.rigid_fem_contact_patch_raw_rhs[i_b, i_patch] = qd.Vector.zero(gs.qd_float, 6)
-            self.rigid_fem_contact_patch_transformed_rhs[i_b, i_patch] = qd.Vector.zero(gs.qd_float, 6)
-            self.rigid_fem_contact_patch_coarse_coeff[i_b, i_patch] = qd.Vector.zero(gs.qd_float, 6)
-            self.rigid_fem_contact_patch_raw_coeff[i_b, i_patch] = qd.Vector.zero(gs.qd_float, 6)
-
-        pairs = qd.static(self.rigid_fem_contact.contact_pairs)
-        for i_row in range(self.rigid_fem_contact.n_contact_pairs[None]):
-            i_b = pairs[i_row].batch_idx
-            link_slot = self.rigid_fem_contact_patch_link_slot_by_global_link[pairs[i_row].link_idx]
-            if not self.batch_pcg_active[i_b] or link_slot < 0:
-                continue
-            if not self._rigid_fem_contact_patch_row_is_active(i_row):
-                continue
-            i_patch = self._rigid_fem_contact_patch_index(pairs[i_row].geom_idx0, pairs[i_row].link_idx)
-            qd.atomic_add(self.rigid_fem_contact_patch_active_row_count[i_b, i_patch], 1)
-            for axis in qd.static(range(3)):
-                qd.atomic_add(
-                    self.rigid_fem_contact_patch_centroid[i_b, i_patch][axis],
-                    pairs[i_row].contact_pos[axis],
-                )
-
-        for i_b, i_patch in qd.ndrange(self._B, self._rigid_fem_contact_patch_n_templates):
-            count = self.rigid_fem_contact_patch_active_row_count[i_b, i_patch]
-            if count > 0:
-                self.rigid_fem_contact_patch_centroid[i_b, i_patch] /= count
-
-    @qd.kernel
-    def _clear_rigid_fem_contact_patch_template_scratch(self, i_patch: qd.i32):
-        self.rigid_fem_contact_patch_raw_fem.fill(0.0)
-        self.rigid_fem_contact_patch_raw_rigid.fill(0.0)
-        for i_b, i_v, i_mode in qd.ndrange(self._B, self.fem_solver.n_vertices, 6):
-            self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_mode].fill(0.0)
-            self.rigid_fem_contact_patch_hq_fem[i_b, i_patch, i_v, i_mode].fill(0.0)
-        for i_b, i_d, i_mode in qd.ndrange(self._B, self.rigid_solver.n_dofs, 6):
-            self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_mode] = 0.0
-            self.rigid_fem_contact_patch_hq_rigid[i_b, i_patch, i_d, i_mode] = 0.0
-
-    @qd.kernel
-    def _accumulate_rigid_fem_contact_patch_raw_mode(self, i_patch: qd.i32, i_mode: qd.template()):
-        pairs = qd.static(self.rigid_fem_contact.contact_pairs)
-        for i_row in range(self.rigid_fem_contact.n_contact_pairs[None]):
-            i_b = pairs[i_row].batch_idx
-            link_slot = self.rigid_fem_contact_patch_link_slot_by_global_link[pairs[i_row].link_idx]
-            if not self.batch_pcg_active[i_b] or link_slot < 0:
-                continue
-            if not self._rigid_fem_contact_patch_row_is_active(i_row):
-                continue
-            row_patch = self._rigid_fem_contact_patch_index(pairs[i_row].geom_idx0, pairs[i_row].link_idx)
-            if row_patch != i_patch:
-                continue
-
-            world_mode = qd.Vector.zero(gs.qd_float, 3)
-            if qd.static(i_mode < 3):
-                world_mode[i_mode] = 1.0
-            else:
-                rotation = qd.Vector.zero(gs.qd_float, 3)
-                rotation[i_mode - 3] = 1.0
-                arm = pairs[i_row].contact_pos - self.rigid_fem_contact_patch_centroid[i_b, i_patch]
-                world_mode = rotation.cross(arm)
-
-            i_e = pairs[i_row].geom_idx0
-            for corner in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_e].el2v[corner]
-                weight = pairs[i_row].barycentric0[corner]
-                for axis in qd.static(range(3)):
-                    qd.atomic_add(
-                        self.rigid_fem_contact_patch_raw_fem[i_b, i_v, i_mode][axis],
-                        weight * world_mode[axis],
-                    )
-            i_link = pairs[i_row].link_idx
-            support_start = self.rigid_fem_contact.link_support_offsets[i_link]
-            support_end = self.rigid_fem_contact.link_support_offsets[i_link + 1]
-            for support_index in range(support_start, support_end):
-                slot = support_index - support_start
-                i_d = self.rigid_fem_contact.link_support_dofs[support_index]
-                qd.atomic_add(
-                    self.rigid_fem_contact_patch_raw_rigid[i_b, i_d, i_mode],
-                    -self.rigid_fem_contact.J_rigid[i_row, slot].dot(world_mode),
-                )
-
-    @qd.kernel
-    def _apply_rigid_fem_contact_patch_block_preconditioner(
-        self,
-        i_patch: qd.i32,
-        i_mode: qd.template(),
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            raw = self.rigid_fem_contact_patch_raw_fem[i_b, i_v, i_mode]
-            self.pcg_fem_state_v[i_b, i_v].r = raw
-            self.pcg_fem_state_v[i_b, i_v].z = self.pcg_fem_state_v[i_b, i_v].prec @ raw
-            self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_mode] = self.pcg_fem_state_v[
-                i_b, i_v
-            ].z
-
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_rigid_state_dof[i_b, i_d].r = self.rigid_fem_contact_patch_raw_rigid[
-                    i_b, i_d, i_mode
-                ]
-        self.rigid_solve_pcg(
-            self.pcg_rigid_state_dof.r,
-            self.pcg_rigid_state_dof.z,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
-        )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_mode] = (
-                    self.pcg_rigid_state_dof[i_b, i_d].z
-                )
-
-    @qd.kernel
-    def _reduce_rigid_fem_contact_patch_q_dot(
-        self, i_patch: qd.i32, i_left: qd.template(), i_right: qd.template()
-    ):
-        self.rigid_fem_contact_patch_reduction.fill(0.0)
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                qd.atomic_add(
-                    self.rigid_fem_contact_patch_reduction[i_b],
-                    self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_left].dot(
-                        self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_right]
-                    ),
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                qd.atomic_add(
-                    self.rigid_fem_contact_patch_reduction[i_b],
-                    self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_left]
-                    * self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_right],
-                )
-
-    @qd.kernel
-    def _record_rigid_fem_contact_patch_q0_norm(
-        self, i_patch: qd.i32, i_mode: qd.template()
-    ):
-        for i_b in range(self._B):
-            norm_sqr = self.rigid_fem_contact_patch_reduction[i_b]
-            self.rigid_fem_contact_patch_raw_rhs[i_b, i_patch][i_mode] = norm_sqr
-            self.rigid_fem_contact_patch_q0_max_norm_sqr[i_b, i_patch] = qd.max(
-                self.rigid_fem_contact_patch_q0_max_norm_sqr[i_b, i_patch], norm_sqr
-            )
-
-    @qd.kernel
-    def _begin_rigid_fem_contact_patch_mgs_mode(self, i_patch: qd.i32, i_mode: qd.template()):
-        for i_b in range(self._B):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_transform[i_b, i_patch][i_mode, i_mode] = 1.0
-
-    @qd.kernel
-    def _project_rigid_fem_contact_patch_mgs_mode(
-        self, i_patch: qd.i32, i_mode: qd.template(), i_previous: qd.template()
-    ):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                projection = self.rigid_fem_contact_patch_reduction[i_b]
-                self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_mode] -= (
-                    projection
-                    * self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_previous]
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                projection = self.rigid_fem_contact_patch_reduction[i_b]
-                self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_mode] -= (
-                    projection
-                    * self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_previous]
-                )
-        for i_b, row in qd.ndrange(self._B, 6):
-            if self.batch_pcg_active[i_b]:
-                projection = self.rigid_fem_contact_patch_reduction[i_b]
-                self.rigid_fem_contact_patch_transform[i_b, i_patch][row, i_mode] -= (
-                    projection * self.rigid_fem_contact_patch_transform[i_b, i_patch][row, i_previous]
-                )
-
-    @qd.kernel
-    def _finish_rigid_fem_contact_patch_mgs_mode(self, i_patch: qd.i32, i_mode: qd.template()):
-        for i_b in range(self._B):
-            norm_sqr = self.rigid_fem_contact_patch_reduction[i_b]
-            threshold = (
-                CONTACT_PATCH_MGS_RELATIVE_NORM_SQUARED
-                * self.rigid_fem_contact_patch_q0_max_norm_sqr[i_b, i_patch]
-            )
-            finite = not qd.math.isnan(norm_sqr) and not qd.math.isinf(norm_sqr)
-            retain = (
-                self.batch_pcg_active[i_b]
-                and self.rigid_fem_contact_patch_active_row_count[i_b, i_patch] > 0
-                and finite
-                and norm_sqr > threshold
-            )
-            if retain:
-                inv_norm = qd.rsqrt(norm_sqr)
-                self.rigid_fem_contact_patch_rank[i_b, i_patch] += 1
-                self.rigid_fem_contact_patch_retained_mask[i_b, i_patch] |= 1 << i_mode
-                for row in qd.static(range(6)):
-                    self.rigid_fem_contact_patch_transform[i_b, i_patch][row, i_mode] *= inv_norm
-            else:
-                for row in qd.static(range(6)):
-                    self.rigid_fem_contact_patch_transform[i_b, i_patch][row, i_mode] = 0.0
-
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            retained = (self.rigid_fem_contact_patch_retained_mask[i_b, i_patch] & (1 << i_mode)) != 0
-            if retained:
-                self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_mode] *= qd.rsqrt(
-                    self.rigid_fem_contact_patch_reduction[i_b]
-                )
-            else:
-                self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_mode].fill(0.0)
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            retained = (self.rigid_fem_contact_patch_retained_mask[i_b, i_patch] & (1 << i_mode)) != 0
-            if retained:
-                self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_mode] *= qd.rsqrt(
-                    self.rigid_fem_contact_patch_reduction[i_b]
-                )
-            else:
-                self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_mode] = 0.0
-
-    @qd.kernel
-    def _copy_rigid_fem_contact_patch_q_to_p(self, i_patch: qd.i32, i_mode: qd.template()):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            self.pcg_fem_state_v[i_b, i_v].p = self.rigid_fem_contact_patch_q_fem[
-                i_b, i_patch, i_v, i_mode
-            ]
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            self.pcg_rigid_state_dof[i_b, i_d].p = self.rigid_fem_contact_patch_q_rigid[
-                i_b, i_patch, i_d, i_mode
-            ]
-
-    @qd.kernel
-    def _apply_rigid_fem_contact_patch_hessian(
-        self,
-        i_patch: qd.i32,
-        i_mode: qd.i32,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        self.compute_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_hq_fem[i_b, i_patch, i_v, i_mode] = (
-                    self.pcg_fem_state_v[i_b, i_v].Ap
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_hq_rigid[i_b, i_patch, i_d, i_mode] = (
-                    self.pcg_rigid_state_dof[i_b, i_d].Ap
-                )
-
-    @qd.kernel
-    def _reduce_rigid_fem_contact_patch_coarse_column(
-        self, i_patch: qd.i32, i_column: qd.template()
-    ):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            for i_row in qd.static(range(6)):
-                qd.atomic_add(
-                    self.rigid_fem_contact_patch_coarse_matrix[i_b, i_patch][i_row, i_column],
-                    self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_row].dot(
-                        self.rigid_fem_contact_patch_hq_fem[i_b, i_patch, i_v, i_column]
-                    ),
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            for i_row in qd.static(range(6)):
-                qd.atomic_add(
-                    self.rigid_fem_contact_patch_coarse_matrix[i_b, i_patch][i_row, i_column],
-                    self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_row]
-                    * self.rigid_fem_contact_patch_hq_rigid[i_b, i_patch, i_d, i_column],
-                )
-
-    @qd.kernel
-    def _finalize_rigid_fem_contact_patch_coarse_operator(self, i_patch: qd.i32):
-        for i_b in range(self._B):
-            retained_mask = self.rigid_fem_contact_patch_retained_mask[i_b, i_patch]
-            for row, column in qd.static(qd.ndrange(6, 6)):
-                row_retained = (retained_mask & (1 << row)) != 0
-                column_retained = (retained_mask & (1 << column)) != 0
-                if not row_retained or not column_retained:
-                    self.rigid_fem_contact_patch_coarse_matrix[i_b, i_patch][row, column] = (
-                        1.0 if row == column else 0.0
-                    )
-
-            coarse = self.rigid_fem_contact_patch_coarse_matrix[i_b, i_patch]
-            coarse_finite = True
-            for row, column in qd.static(qd.ndrange(6, 6)):
-                value = coarse[row, column]
-                coarse_finite = coarse_finite and not qd.math.isnan(value) and not qd.math.isinf(value)
-            inverse = coarse.inverse()
-            inverse_finite = True
-            for row, column in qd.static(qd.ndrange(6, 6)):
-                value = inverse[row, column]
-                inverse_finite = inverse_finite and not qd.math.isnan(value) and not qd.math.isinf(value)
-            usable = (
-                self.batch_pcg_active[i_b]
-                and self.rigid_fem_contact_patch_active_row_count[i_b, i_patch] > 0
-                and self.rigid_fem_contact_patch_rank[i_b, i_patch] > 0
-                and coarse_finite
-                and inverse_finite
-            )
-            self.rigid_fem_contact_patch_usable[i_b, i_patch] = usable
-            if usable:
-                self.rigid_fem_contact_patch_coarse_inverse[i_b, i_patch] = inverse
-            else:
-                self.rigid_fem_contact_patch_coarse_inverse[i_b, i_patch] = qd.Matrix.zero(
-                    gs.qd_float, 6, 6
-                )
-
-    @qd.kernel
-    def _accumulate_rigid_fem_contact_patch_health(self):
-        for i_b in range(self._B):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            active_count = 0
-            min_rank = 6
-            max_rank = 0
-            all_finite = True
-            for i_patch in range(self._rigid_fem_contact_patch_n_templates):
-                if self.rigid_fem_contact_patch_active_row_count[i_b, i_patch] > 0:
-                    active_count += 1
-                    rank = self.rigid_fem_contact_patch_rank[i_b, i_patch]
-                    min_rank = qd.min(min_rank, rank)
-                    max_rank = qd.max(max_rank, rank)
-                    all_finite = all_finite and self.rigid_fem_contact_patch_usable[i_b, i_patch]
-            if active_count == 0:
-                min_rank = 0
-            if not self.rigid_fem_contact_patch_health_seen[i_b]:
-                self.rigid_fem_contact_patch_health_seen[i_b] = True
-                self.rigid_fem_contact_patch_min_active_count[i_b] = active_count
-                self.rigid_fem_contact_patch_min_rank[i_b] = min_rank
-                self.rigid_fem_contact_patch_max_rank[i_b] = max_rank
-                self.rigid_fem_contact_patch_all_coarse_finite[i_b] = all_finite
-            else:
-                self.rigid_fem_contact_patch_min_active_count[i_b] = qd.min(
-                    self.rigid_fem_contact_patch_min_active_count[i_b], active_count
-                )
-                self.rigid_fem_contact_patch_min_rank[i_b] = qd.min(
-                    self.rigid_fem_contact_patch_min_rank[i_b], min_rank
-                )
-                self.rigid_fem_contact_patch_max_rank[i_b] = qd.max(
-                    self.rigid_fem_contact_patch_max_rank[i_b], max_rank
-                )
-                self.rigid_fem_contact_patch_all_coarse_finite[i_b] &= all_finite
-
-    def _prepare_rigid_fem_contact_patch_preconditioner(self):
-        self._begin_rigid_fem_contact_patch_outer_setup()
-        if self._enable_rigid_fem_contact_tet_schwarz_preconditioner:
-            self._begin_rigid_fem_contact_tet_schwarz_outer_setup()
-            self._mark_rigid_fem_contact_tet_schwarz_pairs()
-            self._compact_rigid_fem_contact_tet_schwarz_pairs()
-            self._count_rigid_fem_contact_tet_schwarz_pair_multiplicity()
-            self._assemble_rigid_fem_contact_tet_schwarz_blocks()
-            for i_link_slot in range(self._rigid_fem_contact_patch_n_enabled_links):
-                for i_mode in range(CONTACT_TET_SCHWARZ_LINK_DIMENSION):
-                    self._build_rigid_fem_contact_tet_schwarz_link_mass_response(
-                        i_link_slot,
-                        i_mode,
-                        links_info=self.rigid_solver.links_info,
-                        links_state=self.rigid_solver.links_state,
-                        dofs_state=self.rigid_solver.dofs_state,
-                        entities_info=self.rigid_solver.entities_info,
-                        rigid_global_info=self.rigid_solver._rigid_global_info,
-                    )
-                    self._reduce_rigid_fem_contact_tet_schwarz_link_delassus_column(
-                        i_link_slot,
-                        i_mode,
-                        links_info=self.rigid_solver.links_info,
-                        links_state=self.rigid_solver.links_state,
-                        dofs_state=self.rigid_solver.dofs_state,
-                    )
-                self._initialize_rigid_fem_contact_tet_schwarz_link_twist_basis(
-                    i_link_slot
-                )
-                for i_mode in range(CONTACT_TET_SCHWARZ_LINK_DIMENSION):
-                    for i_previous in range(i_mode):
-                        self._reduce_rigid_fem_contact_tet_schwarz_link_twist_dot(
-                            i_link_slot, i_previous, i_mode
-                        )
-                        self._project_rigid_fem_contact_tet_schwarz_link_twist_mode(
-                            i_link_slot, i_mode, i_previous
-                        )
-                    self._reduce_rigid_fem_contact_tet_schwarz_link_twist_dot(
-                        i_link_slot, i_mode, i_mode
-                    )
-                    self._finish_rigid_fem_contact_tet_schwarz_link_twist_mode(
-                        i_link_slot, i_mode
-                    )
-                self._factor_rigid_fem_contact_tet_schwarz_link_reduced_metric(
-                    i_link_slot
-                )
-                self._solve_rigid_fem_contact_tet_schwarz_dynamic_link_basis(
-                    i_link_slot
-                )
-                self._validate_rigid_fem_contact_tet_schwarz_dynamic_link_basis(
-                    i_link_slot,
-                    links_info=self.rigid_solver.links_info,
-                    links_state=self.rigid_solver.links_state,
-                    dofs_state=self.rigid_solver.dofs_state,
-                )
-                for i_mode in range(CONTACT_TET_SCHWARZ_LINK_DIMENSION):
-                    self._reset_rigid_fem_contact_tet_schwarz_link_basis_hessian_invalid(
-                        i_link_slot, i_mode
-                    )
-                    self._copy_rigid_fem_contact_tet_schwarz_link_basis_to_p(
-                        i_link_slot, i_mode
-                    )
-                    self._apply_rigid_fem_contact_tet_schwarz_hessian(
-                        rigid_global_info=self.rigid_solver._rigid_global_info,
-                    )
-                    self._cache_rigid_fem_contact_tet_schwarz_link_basis_hessian(
-                        i_link_slot, i_mode
-                    )
-                    self._finalize_rigid_fem_contact_tet_schwarz_link_basis_hessian_validity(
-                        i_link_slot, i_mode
-                    )
-            self._assemble_rigid_fem_contact_tet_schwarz_coupled_blocks()
-            self._factor_rigid_fem_contact_tet_schwarz_blocks()
-            self._accumulate_rigid_fem_contact_tet_schwarz_health()
-        for i_patch in range(self._rigid_fem_contact_patch_n_templates):
-            self._clear_rigid_fem_contact_patch_template_scratch(i_patch)
-            for i_mode in range(6):
-                self._accumulate_rigid_fem_contact_patch_raw_mode(i_patch, i_mode)
-                self._apply_rigid_fem_contact_patch_block_preconditioner(
-                    i_patch,
-                    i_mode,
-                    entities_info=self.rigid_solver.entities_info,
-                    rigid_global_info=self.rigid_solver._rigid_global_info,
-                )
-                self._reduce_rigid_fem_contact_patch_q_dot(i_patch, i_mode, i_mode)
-                self._record_rigid_fem_contact_patch_q0_norm(i_patch, i_mode)
-            for i_mode in range(6):
-                self._begin_rigid_fem_contact_patch_mgs_mode(i_patch, i_mode)
-                for i_previous in range(i_mode):
-                    self._reduce_rigid_fem_contact_patch_q_dot(i_patch, i_previous, i_mode)
-                    self._project_rigid_fem_contact_patch_mgs_mode(i_patch, i_mode, i_previous)
-                self._reduce_rigid_fem_contact_patch_q_dot(i_patch, i_mode, i_mode)
-                self._finish_rigid_fem_contact_patch_mgs_mode(i_patch, i_mode)
-            for i_mode in range(6):
-                self._copy_rigid_fem_contact_patch_q_to_p(i_patch, i_mode)
-                self._apply_rigid_fem_contact_patch_hessian(
-                    i_patch,
-                    i_mode,
-                    rigid_global_info=self.rigid_solver._rigid_global_info
-                )
-                self._reduce_rigid_fem_contact_patch_coarse_column(i_patch, i_mode)
-            self._finalize_rigid_fem_contact_patch_coarse_operator(i_patch)
-        self._accumulate_rigid_fem_contact_patch_health()
-
-    @qd.kernel
-    def _clear_rigid_fem_contact_patch_correction_state(self):
-        self.rigid_fem_contact_patch_raw_rhs.fill(0.0)
-        self.rigid_fem_contact_patch_transformed_rhs.fill(0.0)
-        self.rigid_fem_contact_patch_coarse_coeff.fill(0.0)
-        self.rigid_fem_contact_patch_raw_coeff.fill(0.0)
-        self.rigid_fem_contact_patch_correction_load_fem.fill(0.0)
-        self.rigid_fem_contact_patch_correction_load_rigid.fill(0.0)
-
-    @qd.kernel
-    def _accumulate_rigid_fem_contact_patch_rhs(self):
-        for i_b, i_patch, i_v in qd.ndrange(
-            self._B, self._rigid_fem_contact_patch_n_templates, self.fem_solver.n_vertices
-        ):
-            if self.batch_pcg_active[i_b] and self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                for i_mode in qd.static(range(6)):
-                    qd.atomic_add(
-                        self.rigid_fem_contact_patch_transformed_rhs[i_b, i_patch][i_mode],
-                        self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_mode].dot(
-                            self.pcg_fem_state_v[i_b, i_v].r
-                        ),
-                    )
-        for i_b, i_patch, i_d in qd.ndrange(
-            self._B, self._rigid_fem_contact_patch_n_templates, self.rigid_solver.n_dofs
-        ):
-            if self.batch_pcg_active[i_b] and self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                for i_mode in qd.static(range(6)):
-                    qd.atomic_add(
-                        self.rigid_fem_contact_patch_transformed_rhs[i_b, i_patch][i_mode],
-                        self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_mode]
-                        * self.pcg_rigid_state_dof[i_b, i_d].r,
-                    )
-
-    @qd.kernel
-    def _solve_rigid_fem_contact_patch_rhs(self):
-        for i_b, i_patch in qd.ndrange(self._B, self._rigid_fem_contact_patch_n_templates):
-            if self.batch_pcg_active[i_b] and self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                self.rigid_fem_contact_patch_coarse_coeff[i_b, i_patch] = (
-                    self.rigid_fem_contact_patch_coarse_inverse[i_b, i_patch]
-                    @ self.rigid_fem_contact_patch_transformed_rhs[i_b, i_patch]
-                )
-
-    @qd.kernel
-    def _accumulate_rigid_fem_contact_patch_correction_load(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            projected = self.pcg_fem_state_v[i_b, i_v].r
-            for i_patch in range(self._rigid_fem_contact_patch_n_templates):
-                if self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                    coeff = self.rigid_fem_contact_patch_coarse_coeff[i_b, i_patch]
-                    for i_mode in qd.static(range(6)):
-                        projected -= (
-                            self.rigid_fem_contact_patch_hq_fem[i_b, i_patch, i_v, i_mode]
-                            * coeff[i_mode]
-                        )
-            self.rigid_fem_contact_patch_correction_load_fem[i_b, i_v] = projected
-
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            projected = self.pcg_rigid_state_dof[i_b, i_d].r
-            for i_patch in range(self._rigid_fem_contact_patch_n_templates):
-                if self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                    coeff = self.rigid_fem_contact_patch_coarse_coeff[i_b, i_patch]
-                    for i_mode in qd.static(range(6)):
-                        projected -= (
-                            self.rigid_fem_contact_patch_hq_rigid[i_b, i_patch, i_d, i_mode]
-                            * coeff[i_mode]
-                        )
-            self.rigid_fem_contact_patch_correction_load_rigid[i_b, i_d] = projected
-
-    @qd.kernel
-    def _apply_rigid_fem_contact_patch_correction_p0(
-        self,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_fem_state_v[i_b, i_v].z = (
-                    self.pcg_fem_state_v[i_b, i_v].prec
-                    @ self.rigid_fem_contact_patch_correction_load_fem[i_b, i_v]
-                )
-        self.rigid_solve_pcg(
-            self.rigid_fem_contact_patch_correction_load_rigid,
-            self.pcg_rigid_state_dof.z,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
-        )
-
-    @qd.kernel
-    def _initialize_rigid_fem_contact_tet_schwarz_local_action(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_fem_state_v[i_b, i_v].z = qd.Vector.zero(gs.qd_float, 3)
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_rigid_state_dof[i_b, i_d].z = 0.0
-
-    @qd.kernel
-    def _solve_rigid_fem_contact_tet_schwarz_local_blocks(self):
-        n_pairs = qd.min(
-            self.rigid_fem_contact_tet_schwarz_active_pair_count[None],
-            self._rigid_fem_contact_tet_schwarz_max_active_pairs,
-        )
-        for i_pair in range(n_pairs):
-            i_b = self.rigid_fem_contact_tet_schwarz_pair_batch[i_pair]
-            if not (
-                self.batch_pcg_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_factor_valid[i_pair]
-            ):
-                continue
-            surface_slot = self.rigid_fem_contact_tet_schwarz_pair_surface_slot[i_pair]
-            link_slot = self.rigid_fem_contact_tet_schwarz_pair_link_slot[i_pair]
-            retained_mask = self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                i_b, link_slot
-            ]
-            for block_corner, axis in qd.static(qd.ndrange(4, 3)):
-                local_idx = 3 * block_corner + axis
-                i_v = self.rigid_fem_contact_tet_schwarz_block_vertices[
-                    surface_slot, block_corner
-                ]
-                multiplicity = self.rigid_fem_contact_tet_schwarz_vertex_multiplicity[i_b, i_v]
-                weight = qd.rsqrt(qd.cast(multiplicity, gs.qd_float))
-                self.rigid_fem_contact_tet_schwarz_work[i_pair, local_idx] = (
-                    weight * self.rigid_fem_contact_patch_correction_load_fem[i_b, i_v][axis]
-                )
-
-            link_multiplicity = self.rigid_fem_contact_tet_schwarz_link_multiplicity[
-                i_b, link_slot
-            ]
-            link_weight = qd.rsqrt(qd.cast(link_multiplicity, gs.qd_float))
-            for mode in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                value = 0.0
-                if (retained_mask & (1 << mode)) != 0:
-                    for i_d in range(self.rigid_solver.n_dofs):
-                        value += (
-                            self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                                i_b, link_slot, i_d, mode
-                            ]
-                            * self.rigid_fem_contact_patch_correction_load_rigid[i_b, i_d]
-                        )
-                    value *= link_weight
-                self.rigid_fem_contact_tet_schwarz_work[
-                    i_pair, CONTACT_TET_SCHWARZ_DIMENSION + mode
-                ] = value
-
-            for row in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                row_active = True
-                if qd.static(row >= CONTACT_TET_SCHWARZ_DIMENSION):
-                    row_active = (
-                        retained_mask & (1 << (row - CONTACT_TET_SCHWARZ_DIMENSION))
-                    ) != 0
-                if row_active:
-                    value = self.rigid_fem_contact_tet_schwarz_work[i_pair, row]
-                    for column in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                        column_active = True
-                        if qd.static(column >= CONTACT_TET_SCHWARZ_DIMENSION):
-                            column_active = (
-                                retained_mask
-                                & (1 << (column - CONTACT_TET_SCHWARZ_DIMENSION))
-                            ) != 0
-                        if column < row and column_active:
-                            packed_idx = row * (row + 1) // 2 + column
-                            value -= (
-                                self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                    i_pair, packed_idx
-                                ]
-                                * self.rigid_fem_contact_tet_schwarz_work[i_pair, column]
-                            )
-                    diagonal_idx = row * (row + 1) // 2 + row
-                    self.rigid_fem_contact_tet_schwarz_work[i_pair, row] = (
-                        value
-                        / self.rigid_fem_contact_tet_schwarz_packed_factor[
-                            i_pair, diagonal_idx
-                        ]
-                    )
-                else:
-                    self.rigid_fem_contact_tet_schwarz_work[i_pair, row] = 0.0
-
-            for reverse_row in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                row = CONTACT_TET_SCHWARZ_PAIR_DIMENSION - 1 - reverse_row
-                row_active = True
-                if row >= CONTACT_TET_SCHWARZ_DIMENSION:
-                    row_active = (
-                        retained_mask & (1 << (row - CONTACT_TET_SCHWARZ_DIMENSION))
-                    ) != 0
-                if row_active:
-                    value = self.rigid_fem_contact_tet_schwarz_work[i_pair, row]
-                    for column in qd.static(range(CONTACT_TET_SCHWARZ_PAIR_DIMENSION)):
-                        column_active = True
-                        if qd.static(column >= CONTACT_TET_SCHWARZ_DIMENSION):
-                            column_active = (
-                                retained_mask
-                                & (1 << (column - CONTACT_TET_SCHWARZ_DIMENSION))
-                            ) != 0
-                        if column > row and column_active:
-                            packed_idx = column * (column + 1) // 2 + row
-                            value -= (
-                                self.rigid_fem_contact_tet_schwarz_packed_factor[
-                                    i_pair, packed_idx
-                                ]
-                                * self.rigid_fem_contact_tet_schwarz_work[i_pair, column]
-                            )
-                    diagonal_idx = row * (row + 1) // 2 + row
-                    self.rigid_fem_contact_tet_schwarz_work[i_pair, row] = (
-                        value
-                        / self.rigid_fem_contact_tet_schwarz_packed_factor[
-                            i_pair, diagonal_idx
-                        ]
-                    )
-
-    @qd.kernel
-    def _scatter_rigid_fem_contact_tet_schwarz_local_blocks(self):
-        n_pairs = qd.min(
-            self.rigid_fem_contact_tet_schwarz_active_pair_count[None],
-            self._rigid_fem_contact_tet_schwarz_max_active_pairs,
-        )
-        for i_pair in range(n_pairs):
-            i_b = self.rigid_fem_contact_tet_schwarz_pair_batch[i_pair]
-            if not (
-                self.batch_pcg_active[i_b]
-                and self.rigid_fem_contact_tet_schwarz_factor_valid[i_pair]
-            ):
-                continue
-            surface_slot = self.rigid_fem_contact_tet_schwarz_pair_surface_slot[i_pair]
-            link_slot = self.rigid_fem_contact_tet_schwarz_pair_link_slot[i_pair]
-            retained_mask = self.rigid_fem_contact_tet_schwarz_link_retained_mask[
-                i_b, link_slot
-            ]
-            for block_corner, axis in qd.static(qd.ndrange(4, 3)):
-                local_idx = 3 * block_corner + axis
-                i_v = self.rigid_fem_contact_tet_schwarz_block_vertices[
-                    surface_slot, block_corner
-                ]
-                multiplicity = self.rigid_fem_contact_tet_schwarz_vertex_multiplicity[i_b, i_v]
-                weight = qd.rsqrt(qd.cast(multiplicity, gs.qd_float))
-                qd.atomic_add(
-                    self.pcg_fem_state_v.z[i_b, i_v][axis],
-                    weight * self.rigid_fem_contact_tet_schwarz_work[i_pair, local_idx],
-                )
-            link_multiplicity = self.rigid_fem_contact_tet_schwarz_link_multiplicity[
-                i_b, link_slot
-            ]
-            link_weight = qd.rsqrt(qd.cast(link_multiplicity, gs.qd_float))
-            for mode in qd.static(range(CONTACT_TET_SCHWARZ_LINK_DIMENSION)):
-                if (retained_mask & (1 << mode)) != 0:
-                    coefficient = (
-                        link_weight
-                        * self.rigid_fem_contact_tet_schwarz_work[
-                            i_pair, CONTACT_TET_SCHWARZ_DIMENSION + mode
-                        ]
-                    )
-                    for i_d in range(self.rigid_solver.n_dofs):
-                        qd.atomic_add(
-                            self.pcg_rigid_state_dof.z[i_b, i_d],
-                            self.rigid_fem_contact_tet_schwarz_link_basis_rigid[
-                                i_b, link_slot, i_d, mode
-                            ]
-                            * coefficient,
-                        )
-
-    def _apply_rigid_fem_contact_tet_schwarz_local_preconditioner(self):
-        self._initialize_rigid_fem_contact_tet_schwarz_local_action()
-        self._solve_rigid_fem_contact_tet_schwarz_local_blocks()
-        self._scatter_rigid_fem_contact_tet_schwarz_local_blocks()
-
-    @qd.kernel
-    def _save_rigid_fem_contact_tet_schwarz_incoming_p(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_tet_schwarz_saved_p_fem[i_b, i_v] = (
-                    self.pcg_fem_state_v[i_b, i_v].p
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_tet_schwarz_saved_p_rigid[i_b, i_d] = (
-                    self.pcg_rigid_state_dof[i_b, i_d].p
-                )
-
-    @qd.kernel
-    def _save_rigid_fem_contact_tet_schwarz_p0_and_set_hessian_input(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                value = self.pcg_fem_state_v[i_b, i_v].z
-                self.rigid_fem_contact_tet_schwarz_p0_fem[i_b, i_v] = value
-                self.pcg_fem_state_v[i_b, i_v].p = value
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                value = self.pcg_rigid_state_dof[i_b, i_d].z
-                self.rigid_fem_contact_tet_schwarz_p0_rigid[i_b, i_d] = value
-                self.pcg_rigid_state_dof[i_b, i_d].p = value
-
-    @qd.kernel
-    def _apply_rigid_fem_contact_tet_schwarz_hessian(
-        self, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        self.compute_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-
-    @qd.kernel
-    def _form_rigid_fem_contact_tet_schwarz_residual(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_correction_load_fem[i_b, i_v] -= (
-                    self.pcg_fem_state_v[i_b, i_v].Ap
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_correction_load_rigid[i_b, i_d] -= (
-                    self.pcg_rigid_state_dof[i_b, i_d].Ap
-                )
-
-    @qd.kernel
-    def _set_rigid_fem_contact_tet_schwarz_result_as_hessian_input(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_fem_state_v[i_b, i_v].p = self.pcg_fem_state_v[i_b, i_v].z
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_rigid_state_dof[i_b, i_d].p = self.pcg_rigid_state_dof[i_b, i_d].z
-
-    @qd.kernel
-    def _set_rigid_fem_contact_tet_schwarz_p0_load_from_hessian(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_correction_load_fem[i_b, i_v] = (
-                    self.pcg_fem_state_v[i_b, i_v].Ap
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.rigid_fem_contact_patch_correction_load_rigid[i_b, i_d] = (
-                    self.pcg_rigid_state_dof[i_b, i_d].Ap
-                )
-
-    @qd.kernel
-    def _finish_rigid_fem_contact_tet_schwarz_nested_action_and_restore_p(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_fem_state_v[i_b, i_v].z = (
-                    self.rigid_fem_contact_tet_schwarz_p0_fem[i_b, i_v]
-                    + self.pcg_fem_state_v[i_b, i_v].p
-                    - self.pcg_fem_state_v[i_b, i_v].z
-                )
-                self.pcg_fem_state_v[i_b, i_v].p = (
-                    self.rigid_fem_contact_tet_schwarz_saved_p_fem[i_b, i_v]
-                )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_rigid_state_dof[i_b, i_d].z = (
-                    self.rigid_fem_contact_tet_schwarz_p0_rigid[i_b, i_d]
-                    + self.pcg_rigid_state_dof[i_b, i_d].p
-                    - self.pcg_rigid_state_dof[i_b, i_d].z
-                )
-                self.pcg_rigid_state_dof[i_b, i_d].p = (
-                    self.rigid_fem_contact_tet_schwarz_saved_p_rigid[i_b, i_d]
-                )
-
-    def _apply_rigid_fem_contact_tet_schwarz_nested_preconditioner(self):
-        self._save_rigid_fem_contact_tet_schwarz_incoming_p()
-        self._apply_rigid_fem_contact_patch_correction_p0(
-            entities_info=self.rigid_solver.entities_info,
-            rigid_global_info=self.rigid_solver._rigid_global_info,
-        )
-        self._save_rigid_fem_contact_tet_schwarz_p0_and_set_hessian_input()
-        self._apply_rigid_fem_contact_tet_schwarz_hessian(
-            rigid_global_info=self.rigid_solver._rigid_global_info
-        )
-        self._form_rigid_fem_contact_tet_schwarz_residual()
-        self._apply_rigid_fem_contact_tet_schwarz_local_preconditioner()
-        self._set_rigid_fem_contact_tet_schwarz_result_as_hessian_input()
-        self._apply_rigid_fem_contact_tet_schwarz_hessian(
-            rigid_global_info=self.rigid_solver._rigid_global_info
-        )
-        self._set_rigid_fem_contact_tet_schwarz_p0_load_from_hessian()
-        self._apply_rigid_fem_contact_patch_correction_p0(
-            entities_info=self.rigid_solver.entities_info,
-            rigid_global_info=self.rigid_solver._rigid_global_info,
-        )
-        self._finish_rigid_fem_contact_tet_schwarz_nested_action_and_restore_p()
-
-    @qd.kernel
-    def _accumulate_rigid_fem_contact_patch_balancing_rhs(self):
-        for i_b, i_patch, i_v in qd.ndrange(
-            self._B, self._rigid_fem_contact_patch_n_templates, self.fem_solver.n_vertices
-        ):
-            if self.batch_pcg_active[i_b] and self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                for i_mode in qd.static(range(6)):
-                    qd.atomic_add(
-                        self.rigid_fem_contact_patch_raw_rhs[i_b, i_patch][i_mode],
-                        self.rigid_fem_contact_patch_hq_fem[i_b, i_patch, i_v, i_mode].dot(
-                            self.pcg_fem_state_v[i_b, i_v].z
-                        ),
-                    )
-        for i_b, i_patch, i_d in qd.ndrange(
-            self._B, self._rigid_fem_contact_patch_n_templates, self.rigid_solver.n_dofs
-        ):
-            if self.batch_pcg_active[i_b] and self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                for i_mode in qd.static(range(6)):
-                    qd.atomic_add(
-                        self.rigid_fem_contact_patch_raw_rhs[i_b, i_patch][i_mode],
-                        self.rigid_fem_contact_patch_hq_rigid[i_b, i_patch, i_d, i_mode]
-                        * self.pcg_rigid_state_dof[i_b, i_d].z,
-                    )
-
-    @qd.kernel
-    def _solve_rigid_fem_contact_patch_balancing_rhs(self):
-        for i_b, i_patch in qd.ndrange(self._B, self._rigid_fem_contact_patch_n_templates):
-            if self.batch_pcg_active[i_b] and self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                self.rigid_fem_contact_patch_raw_coeff[i_b, i_patch] = (
-                    self.rigid_fem_contact_patch_coarse_inverse[i_b, i_patch]
-                    @ self.rigid_fem_contact_patch_raw_rhs[i_b, i_patch]
-                )
-
-    @qd.kernel
-    def _apply_rigid_fem_contact_patch_balanced_update(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            correction = qd.Vector.zero(gs.qd_float, 3)
-            for i_patch in range(self._rigid_fem_contact_patch_n_templates):
-                if self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                    coeff = (
-                        self.rigid_fem_contact_patch_coarse_coeff[i_b, i_patch]
-                        - self.rigid_fem_contact_patch_raw_coeff[i_b, i_patch]
-                    )
-                    for i_mode in qd.static(range(6)):
-                        correction += (
-                            self.rigid_fem_contact_patch_q_fem[i_b, i_patch, i_v, i_mode]
-                            * coeff[i_mode]
-                        )
-            self.pcg_fem_state_v[i_b, i_v].z += correction
-
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            correction = 0.0
-            for i_patch in range(self._rigid_fem_contact_patch_n_templates):
-                if self.rigid_fem_contact_patch_usable[i_b, i_patch]:
-                    coeff = (
-                        self.rigid_fem_contact_patch_coarse_coeff[i_b, i_patch]
-                        - self.rigid_fem_contact_patch_raw_coeff[i_b, i_patch]
-                    )
-                    for i_mode in qd.static(range(6)):
-                        correction += (
-                            self.rigid_fem_contact_patch_q_rigid[i_b, i_patch, i_d, i_mode]
-                            * coeff[i_mode]
-                        )
-            self.pcg_rigid_state_dof[i_b, i_d].z += correction
-
-    def _apply_rigid_fem_contact_patch_correction(self):
-        self._clear_rigid_fem_contact_patch_correction_state()
-        self._accumulate_rigid_fem_contact_patch_rhs()
-        self._solve_rigid_fem_contact_patch_rhs()
-        self._accumulate_rigid_fem_contact_patch_correction_load()
-        if self._enable_rigid_fem_contact_tet_schwarz_preconditioner:
-            self._apply_rigid_fem_contact_tet_schwarz_nested_preconditioner()
+                w = w_lin
+                if mode == 1:
+                    w = w_ang
+                elif mode == 2:
+                    w = w_lin + w_ang
+                elif mode == 3:
+                    w = w_lin + qd.Vector([w_ang[1], w_ang[2], w_ang[0]])
+                elif mode == 4:
+                    w = w_lin + qd.Vector([w_ang[2], w_ang[0], w_ang[1]])
+                # The first lane starts from the row and every lane subtracts its share, so that a single lane
+                # subtracts the terms in the order of the chain
+                w_lane = qd.Vector.zero(gs.qd_float, 3)
+                if i_lane == 0:
+                    w_lane = w
+                for i_k_ in range((n_dofs + N_LANES - 1) // N_LANES):
+                    i_k = i_k_ * N_LANES + i_lane
+                    if i_k < n_dofs:
+                        j_d = chains_dof[i_slot0 + i_c * n_chain + i_k]
+                        L_ji = rigid_info.mass_mat_L[j_d, i_d, i_b]
+                        for i in qd.static(range(3)):
+                            w_lane[i] = w_lane[i] - L_ji * chains_w[3 * (i_slot0 + i_c * n_chain + i_k) + i]
+                w = w_lane
+                if qd.static(N_LANES > 1):
+                    for i in qd.static(range(3)):
+                        w[i] = su.qd_block_sum(w_lane[i])
+                    qd.simt.block.sync()
+                if i_lane == 0:
+                    chains_dof[i_slot0 + i_c * n_chain + n_dofs] = i_d
+                    for i in qd.static(range(3)):
+                        chains_w[3 * (i_slot0 + i_c * n_chain + n_dofs) + i] = w[i]
+                if qd.static(N_LANES > 1):
+                    qd.simt.block.sync()
+                n_dofs = n_dofs + 1
+                W = W + rigid_info.mass_mat_D_inv[i_d, i_b] * w.outer_product(w)
+            i_l_ = links_info.parent_idx[I_l]
+        if i_c == 0:
+            n_chain0 = n_dofs
         else:
-            self._apply_rigid_fem_contact_patch_correction_p0(
-                entities_info=self.rigid_solver.entities_info,
-                rigid_global_info=self.rigid_solver._rigid_global_info,
-            )
-        self._accumulate_rigid_fem_contact_patch_balancing_rhs()
-        self._solve_rigid_fem_contact_patch_balancing_rhs()
-        self._apply_rigid_fem_contact_patch_balanced_update()
-
-    @qd.func
-    def compute_fem_pcg_matrix_vector_product(self):
-        self.compute_fem_matrix_vector_product(self.pcg_fem_state_v.p, self.pcg_fem_state_v.Ap, self.batch_pcg_active)
-
-    @qd.func
-    def compute_rigid_pcg_matrix_vector_product(self, rigid_global_info: array_class.RigidGlobalInfo):
-        self.compute_rigid_mass_mat_vec_product(
-            self.pcg_rigid_state_dof.p,
-            self.pcg_rigid_state_dof.Ap,
-            self.batch_pcg_active,
-            rigid_global_info=rigid_global_info,
-        )
-
-    @qd.func
-    def compute_elastic_products(self, i_b, i_e, S, i_vs, src):
-        p9 = qd.Vector.zero(gs.qd_float, 9)
-        for i, j in qd.static(qd.ndrange(3, 4)):
-            p9[i * 3 : i * 3 + 3] = p9[i * 3 : i * 3 + 3] + (S[j, i] * src[i_b, i_vs[j]])
-
-        H9_p9 = qd.Vector.zero(gs.qd_float, 9)
-
+            n_chain1 = n_dofs
+    # The cross terms follow the same split over the lanes as the rows of w
+    W_lane = qd.Matrix.zero(gs.qd_float, 3, 3)
+    if i_lane == 0:
+        W_lane = W
+    for i_k0_ in range((n_chain0 + N_LANES - 1) // N_LANES):
+        i_k0 = i_k0_ * N_LANES + i_lane
+        if i_k0 < n_chain0:
+            i_d = chains_dof[i_slot0 + i_k0]
+            for i_k1 in range(n_chain1):
+                if i_d == chains_dof[i_slot0 + n_chain + i_k1]:
+                    w0 = qd.Vector([chains_w[3 * (i_slot0 + i_k0) + i] for i in qd.static(range(3))])
+                    w1 = qd.Vector([chains_w[3 * (i_slot0 + n_chain + i_k1) + i] for i in qd.static(range(3))])
+                    W_lane = W_lane - rigid_info.mass_mat_D_inv[i_d, i_b] * (
+                        w0.outer_product(w1) + w1.outer_product(w0)
+                    )
+    W = W_lane
+    if qd.static(N_LANES > 1):
         for i, j in qd.static(qd.ndrange(3, 3)):
-            H9_p9[i * 3 : i * 3 + 3] = H9_p9[i * 3 : i * 3 + 3] + (
-                self.fem_solver.elements_el_hessian[i_b, i, j, i_e] @ p9[j * 3 : j * 3 + 3]
+            W[i, j] = su.qd_block_sum(W_lane[i, j])
+    return W
+
+
+@qd.func
+def func_fem_delassus_vertex(
+    i_v: int,
+    i_b: int,
+    w: float,
+    fem_state: FEMState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+):
+    """Return the share of a weighted FEM vertex in the Delassus operator of a contact, J A^-1 J^T.
+
+    The vertex is i_v of the environment i_b, and its weight `w`. A constrained vertex follows its target whatever the
+    contact impulse, so that it has no share.
+    """
+    W = qd.Matrix.zero(gs.qd_float, 3, 3)
+    has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+    if func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints):
+        W = w**2 * fem_info.dt2_inv[None] * fem_state.vertices_solve.prec[i_v, i_b]
+    return W
+
+
+# ------------------------------------------------------------------------------------
+# ----------------------------------- Newton solve -----------------------------------
+# ------------------------------------------------------------------------------------
+# The funcs of the solve take the same arguments after their own, the states, infos and configs of the solvers and of
+# the coupler, then the constraint handlers.
+
+
+@qd.kernel(graph=True, fastcache=True)
+def kernel_sap_solve(
+    newton_counter: qd.types.ndarray(qd.i32, ndim=0),
+    pcg_counter: qd.types.ndarray(qd.i32, ndim=0),
+    linesearch_counter: qd.types.ndarray(qd.i32, ndim=0),
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+):
+    """
+    Run the Newton iterations of the SAP solve, each solving its step by preconditioned conjugate gradient and searching
+    the step size along it by an exact line search.
+
+    Each loop stops once no environment iterates on, or after the iterations its counter starts from. Each pass takes
+    the iterations left past the current one into its `n_*_next` member (see SAPSolveLoops), and puts them back into its
+    counter as soon as an environment iterates on. The loops run on the device as a graph, without a round-trip to the
+    host per iteration.
+    """
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    joint_handlers = qd.static(handlers.joints)
+    # FIXME: quadrants#1083 - statements before a nested graph do_while rerun on every pass when its body opens with bare
+    # statements, so the first thread of the first loop of each body takes its counter (see SAPSolveLoops).
+    while qd.graph.do_while(newton_counter):
+        func_sap_newton_gradient(
+            newton_counter,
+            fem_state,
+            dofs_state,
+            links_state,
+            sap_state,
+            fem_info,
+            vertex_constraints,
+            links_info,
+            rigid_info,
+            sap_info,
+            fem_config,
+            rigid_config,
+            sap_config,
+            constraint_handlers,
+            joint_handlers,
+        )
+        if qd.static(sap_config.has_rigid):
+            func_invert_rigid_hessian(dofs_state, sap_state, rigid_info, sap_info, sap_config)
+
+        if qd.static(sap_config.use_material_coarse):
+            func_update_material_coarse_contacts(
+                fem_state, sap_state, fem_info, vertex_constraints, sap_info, sap_config, constraint_handlers
             )
-        return p9, H9_p9
 
-    @qd.func
-    def compute_fem_matrix_vector_product(self, src, dst, active):
-        """
-        Compute the FEM matrix-vector product, including mass matrix and elasticity stiffness matrix.
-        """
-        dt2 = self.fem_solver._substep_dt**2
-        damping_alpha_factor = self.fem_solver._damping_alpha * self.fem_solver._substep_dt + 1.0
-        damping_beta_factor = self.fem_solver._damping_beta / self.fem_solver._substep_dt + 1.0
-
-        # Inerita
-        for i_b, i_v in qd.ndrange(self.fem_solver._B, self.fem_solver.n_vertices):
-            if not active[i_b]:
-                continue
-            dst[i_b, i_v] = (
-                self.fem_solver.elements_v_info[i_v].mass_over_dt2 * src[i_b, i_v] * dt2 * damping_alpha_factor
+        # The Newton step
+        func_init_pcg_solve(
+            fem_state,
+            dofs_state,
+            links_state,
+            sap_state,
+            fem_info,
+            vertex_constraints,
+            links_info,
+            rigid_info,
+            sap_info,
+            fem_config,
+            rigid_config,
+            sap_config,
+            constraint_handlers,
+            joint_handlers,
+        )
+        while qd.graph.do_while(pcg_counter):
+            func_one_pcg_iter(
+                pcg_counter,
+                fem_state,
+                dofs_state,
+                links_state,
+                sap_state,
+                fem_info,
+                vertex_constraints,
+                links_info,
+                rigid_info,
+                sap_info,
+                fem_config,
+                rigid_config,
+                sap_config,
+                constraint_handlers,
+                joint_handlers,
             )
 
-        # Elasticity
-        for i_b, i_e in qd.ndrange(self.fem_solver._B, self.fem_solver.n_elements):
-            if not active[i_b]:
-                continue
-            V_dt2 = self.fem_solver.elements_i[i_e].V * dt2
-            B = self.fem_solver.elements_i[i_e].B
-            S = qd.Matrix.zero(gs.qd_float, 4, 3)
-            S[:3, :] = B
-            S[3, :] = -B[0, :] - B[1, :] - B[2, :]
-            i_vs = self.fem_solver.elements_i[i_e].el2v
+        # The step size
+        func_init_exact_linesearch(
+            fem_state,
+            dofs_state,
+            links_state,
+            sap_state,
+            fem_info,
+            vertex_constraints,
+            links_info,
+            rigid_info,
+            sap_info,
+            fem_config,
+            rigid_config,
+            sap_config,
+            constraint_handlers,
+            joint_handlers,
+        )
+        while qd.graph.do_while(linesearch_counter):
+            func_one_exact_linesearch_iter(
+                linesearch_counter,
+                fem_state,
+                dofs_state,
+                links_state,
+                sap_state,
+                fem_info,
+                vertex_constraints,
+                links_info,
+                rigid_info,
+                sap_info,
+                fem_config,
+                rigid_config,
+                sap_config,
+                constraint_handlers,
+                joint_handlers,
+            )
 
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                for i in qd.static(range(4)):
-                    if self.fem_solver.vertex_constraints.is_constrained[i_vs[i], i_b]:
-                        S[i, :] = qd.Vector.zero(gs.qd_float, 3)
 
-            _, new_p9 = self.compute_elastic_products(i_b, i_e, S, i_vs, src)
-            # atomic
-            scale = V_dt2 * damping_beta_factor
-            for i in qd.static(range(4)):
-                dst[i_b, i_vs[i]] += (S[i, 0] * new_p9[0:3] + S[i, 1] * new_p9[3:6] + S[i, 2] * new_p9[6:9]) * scale
 
-    @qd.kernel
-    def init_pcg_solve(self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo):
-        self.init_pcg_state()
-        if qd.static(self.fem_solver.is_active):
-            self.init_fem_pcg_solve()
-        if qd.static(self.rigid_solver.is_active):
-            self.init_rigid_pcg_solve(entities_info=entities_info, rigid_global_info=rigid_global_info)
-        self.init_pcg_active()
+@qd.func
+def func_sap_newton_gradient(
+    newton_counter: qd.types.ndarray(qd.i32, ndim=0),
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+):
+    # The gradient of the cost, then the convergence check
+    func_init_unconstrained_gradient(
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+    )
+    func_compute_constraints(
+        sap_state.envs.is_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=ConstraintOp.GRADIENT_HESSIAN,
+    )
+    func_gather_constraints(
+        sap_state.envs.is_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.GRADIENT,
+    )
+    func_compute_vertices_dofs(
+        sap_state.envs.is_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.GRADIENT,
+    )
+    func_update_envs_active(
+        newton_counter, sap_state, fem_info, rigid_info, sap_info, sap_config, constraint_handlers
+    )
 
-    @qd.kernel
-    def _init_rigid_fem_contact_patch_pcg_baseline(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        self.init_pcg_state()
-        if qd.static(self.fem_solver.is_active):
-            self.init_fem_pcg_solve()
-        if qd.static(self.rigid_solver.is_active):
-            self.init_rigid_pcg_solve(entities_info=entities_info, rigid_global_info=rigid_global_info)
 
-    @qd.kernel
-    def _finish_rigid_fem_contact_patch_pcg_initialization(self):
-        for i_b in range(self._B):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_state[i_b].rTz = 0.0
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_state[i_b].rTz += self.pcg_fem_state_v[i_b, i_v].r.dot(
-                    self.pcg_fem_state_v[i_b, i_v].z
-                )
-                self.pcg_fem_state_v[i_b, i_v].p = self.pcg_fem_state_v[i_b, i_v].z
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_state[i_b].rTz += (
-                    self.pcg_rigid_state_dof[i_b, i_d].r * self.pcg_rigid_state_dof[i_b, i_d].z
-                )
-                self.pcg_rigid_state_dof[i_b, i_d].p = self.pcg_rigid_state_dof[i_b, i_d].z
-        self.init_pcg_active()
 
-    @qd.func
-    def init_pcg_state(self):
-        for i_b in qd.ndrange(self._B):
-            self.batch_pcg_active[i_b] = self.batch_active[i_b]
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_state[i_b].rTr = 0.0
-            self.pcg_state[i_b].rTz = 0.0
+@qd.kernel(fastcache=True)
+def kernel_sap_direct_gradient(
+    newton_counter: qd.types.ndarray(qd.i32, ndim=0),
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+):
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    joint_handlers = qd.static(handlers.joints)
+    func_sap_newton_gradient(
+        newton_counter,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+    )
 
-    @qd.func
-    def init_fem_pcg_solve(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_fem_state_v[i_b, i_v].x = 0.0
-            self.pcg_fem_state_v[i_b, i_v].r = -self.fem_state_v.gradient[i_b, i_v]
-            self.pcg_fem_state_v[i_b, i_v].z = self.pcg_fem_state_v[i_b, i_v].prec @ self.pcg_fem_state_v[i_b, i_v].r
-            self.pcg_fem_state_v[i_b, i_v].p = self.pcg_fem_state_v[i_b, i_v].z
-            self.pcg_state[i_b].rTr += self.pcg_fem_state_v[i_b, i_v].r.dot(self.pcg_fem_state_v[i_b, i_v].r)
-            self.pcg_state[i_b].rTz += self.pcg_fem_state_v[i_b, i_v].r.dot(self.pcg_fem_state_v[i_b, i_v].z)
 
-    @qd.func
-    def compute_rigid_mass_mat_vec_product(self, vec, out, active, rigid_global_info: array_class.RigidGlobalInfo):
-        """
-        Compute the rigid mass matrix-vector product.
-        """
-        out.fill(0.0)
-        for i_b, i_d0, i_d1 in qd.ndrange(self._B, self.rigid_solver.n_dofs, self.rigid_solver.n_dofs):
-            if not active[i_b]:
-                continue
-            out[i_b, i_d1] += rigid_global_info.mass_mat[i_d1, i_d0, i_b] * vec[i_b, i_d0]
 
-    # FIXME: This following two rigid solves are duplicated with the one in rigid_solver.py:func_solve_mass_batched
-    # Consider refactoring.
-    @qd.func
-    def rigid_solve_pcg(
-        self,
-        vec,
-        out,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        # Step 1: Solve w st. L^T @ w = y
-        for i_b, i_e in qd.ndrange(self._B, self.rigid_solver.n_entities):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            entity_dof_start = entities_info.dof_start[i_e]
-            entity_dof_end = entities_info.dof_end[i_e]
-            n_dofs = entities_info.n_dofs[i_e]
-            for i_d_ in range(n_dofs):
-                i_d = entity_dof_end - i_d_ - 1
-                out[i_b, i_d] = vec[i_b, i_d]
-                for j_d in range(i_d + 1, entity_dof_end):
-                    out[i_b, i_d] -= rigid_global_info.mass_mat_L[j_d, i_d, i_b] * out[i_b, j_d]
-
-        # Step 2: z = D^{-1} w
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            out[i_b, i_d] *= rigid_global_info.mass_mat_D_inv[i_d, i_b]
-
-        # Step 3: Solve x st. L @ x = z
-        for i_b, i_e in qd.ndrange(self._B, self.rigid_solver.n_entities):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            entity_dof_start = entities_info.dof_start[i_e]
-            entity_dof_end = entities_info.dof_end[i_e]
-            n_dofs = entities_info.n_dofs[i_e]
-            for i_d in range(entity_dof_start, entity_dof_end):
-                for j_d in range(entity_dof_start, i_d):
-                    out[i_b, i_d] -= rigid_global_info.mass_mat_L[i_d, j_d, i_b] * out[i_b, j_d]
-
-    @qd.func
-    def rigid_solve_jacobian(
-        self,
-        vec,
-        out,
-        n_contact_pairs,
-        i_bs,
-        dim,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        # Step 1: Solve w st. L^T @ w = y
-        for i_p, i_e, k in qd.ndrange(n_contact_pairs, self.rigid_solver.n_entities, dim):
-            i_b = i_bs[i_p]
-            entity_dof_start = entities_info.dof_start[i_e]
-            entity_dof_end = entities_info.dof_end[i_e]
-            n_dofs = entities_info.n_dofs[i_e]
-            for i_d_ in range(n_dofs):
-                i_d = entity_dof_end - i_d_ - 1
-                out[i_p, i_d][k] = vec[i_p, i_d][k]
-                for j_d in range(i_d + 1, entity_dof_end):
-                    out[i_p, i_d][k] -= rigid_global_info.mass_mat_L[j_d, i_d, i_b] * out[i_p, j_d][k]
-
-        # Step 2: z = D^{-1} w
-        for i_p, i_d, k in qd.ndrange(n_contact_pairs, self.rigid_solver.n_dofs, dim):
-            i_b = i_bs[i_p]
-            out[i_p, i_d][k] *= rigid_global_info.mass_mat_D_inv[i_d, i_b]
-
-        # Step 3: Solve x st. L @ x = z
-        for i_p, i_e, k in qd.ndrange(n_contact_pairs, self.rigid_solver.n_entities, dim):
-            i_b = i_bs[i_p]
-            entity_dof_start = entities_info.dof_start[i_e]
-            entity_dof_end = entities_info.dof_end[i_e]
-            n_dofs = entities_info.n_dofs[i_e]
-            for i_d in range(entity_dof_start, entity_dof_end):
-                for j_d in range(entity_dof_start, i_d):
-                    out[i_p, i_d][k] -= rigid_global_info.mass_mat_L[i_d, j_d, i_b] * out[i_p, j_d][k]
-
-    @qd.func
-    def rigid_solve_scalar_jacobian(
-        self,
-        vec,
-        out,
-        n_constraints,
-        i_bs,
-        dim,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        # Step 1: Solve w st. L^T @ w = y
-        for i_p, i_e in qd.ndrange(n_constraints, self.rigid_solver.n_entities):
-            i_b = i_bs[i_p]
-            entity_dof_start = entities_info.dof_start[i_e]
-            entity_dof_end = entities_info.dof_end[i_e]
-            n_dofs = entities_info.n_dofs[i_e]
-            for i_d_ in range(n_dofs):
-                i_d = entity_dof_end - i_d_ - 1
-                out[i_p, i_d] = vec[i_p, i_d]
-                for j_d in range(i_d + 1, entity_dof_end):
-                    out[i_p, i_d] -= rigid_global_info.mass_mat_L[j_d, i_d, i_b] * out[i_p, j_d]
-
-        # Step 2: z = D^{-1} w
-        for i_p, i_d in qd.ndrange(n_constraints, self.rigid_solver.n_dofs):
-            i_b = i_bs[i_p]
-            out[i_p, i_d] *= rigid_global_info.mass_mat_D_inv[i_d, i_b]
-
-        # Step 3: Solve x st. L @ x = z
-        for i_p, i_e in qd.ndrange(n_constraints, self.rigid_solver.n_entities):
-            i_b = i_bs[i_p]
-            entity_dof_start = entities_info.dof_start[i_e]
-            entity_dof_end = entities_info.dof_end[i_e]
-            n_dofs = entities_info.n_dofs[i_e]
-            for i_d in range(entity_dof_start, entity_dof_end):
-                for j_d in range(entity_dof_start, i_d):
-                    out[i_p, i_d] -= rigid_global_info.mass_mat_L[i_d, j_d, i_b] * out[i_p, j_d]
-
-    @qd.func
-    def init_rigid_pcg_solve(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_rigid_state_dof[i_b, i_d].x = 0.0
-            self.pcg_rigid_state_dof[i_b, i_d].r = -self.rigid_state_dof.gradient[i_b, i_d]
-            self.pcg_state[i_b].rTr += self.pcg_rigid_state_dof[i_b, i_d].r ** 2
-
-        self.rigid_solve_pcg(
-            self.pcg_rigid_state_dof.r,
-            self.pcg_rigid_state_dof.z,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
+@qd.kernel(graph=True, fastcache=True)
+def kernel_sap_direct_linesearch(
+    linesearch_counter: qd.types.ndarray(qd.i32, ndim=0),
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+):
+    handlers = qd.static(
+        SAPHandlers(
+            fem_floor_handler,
+            fem_self_handler,
+            rigid_floor_handler,
+            rigid_rigid_handler,
+            rigid_fem_handler,
+            rigid_fem_snap_handler,
+            link_equality_handler,
+            joint_equality_handler,
+            joint_limit_handler,
+        )
+    )
+    constraint_handlers = qd.static(handlers.constraints)
+    joint_handlers = qd.static(handlers.joints)
+    # The step size
+    func_init_exact_linesearch(
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+    )
+    while qd.graph.do_while(linesearch_counter):
+        func_one_exact_linesearch_iter(
+            linesearch_counter,
+            fem_state,
+            dofs_state,
+            links_state,
+            sap_state,
+            fem_info,
+            vertex_constraints,
+            links_info,
+            rigid_info,
+            sap_info,
+            fem_config,
+            rigid_config,
+            sap_config,
+            constraint_handlers,
+            joint_handlers,
         )
 
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_rigid_state_dof[i_b, i_d].p = self.pcg_rigid_state_dof[i_b, i_d].z
-            self.pcg_state[i_b].rTz += self.pcg_rigid_state_dof[i_b, i_d].r * self.pcg_rigid_state_dof[i_b, i_d].z
 
-    @qd.func
-    def init_pcg_active(self):
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            if qd.static(self._linear_solver == "enriched_pcg"):
-                threshold = self._enriched_pcg_initial_rTr[i_b] * self._enriched_pcg_rtol**2
-                self.batch_pcg_active[i_b] = self.pcg_state[i_b].rTr > threshold
+
+@qd.func
+def func_pack_sap_link_jacobian(
+    i_l: int,
+    i_b: int,
+    i_constraint: int,
+    i_slot: int,
+    n_fem_dofs: int,
+    point: qd.types.vector(3),
+    sign: float,
+    linear: qd.types.matrix(6, 3),
+    angular: qd.types.matrix(6, 3),
+    columns: qd.types.ndarray(ndim=2),
+    jacobian: qd.types.ndarray(ndim=3),
+    dofs_state: DofsState,
+    links_state: LinksState,
+    links_info: LinksInfo,
+    sap_config: qd.template(),
+):
+    """Pack a link's nonzero Jacobian columns along its kinematic chain."""
+    link = i_l
+    slot = i_slot
+    for _ in range(links_info.parent_idx.shape[0]):
+        if link >= 0:
+            I_l = [link, i_b] if qd.static(sap_config.batch_links_info) else link
+            shift = point - links_state.root_COM[link, i_b]
+            for i_d in range(links_info.dof_start[I_l], links_info.dof_end[I_l]):
+                motion_ang = dofs_state.cdof_ang[i_d, i_b]
+                motion_vel = dofs_state.cdof_vel[i_d, i_b]
+                _, velocity = gu.qd_transform_motion_by_trans_quat(
+                    motion_ang, motion_vel, shift, gu.qd_identity_quat()
+                )
+                values = sign * (linear @ velocity + angular @ motion_ang)
+                columns[i_constraint, slot] = n_fem_dofs + i_d
+                for j in qd.static(range(6)):
+                    jacobian[i_constraint, slot, j] = values[j]
+                slot = slot + 1
+            link = links_info.parent_idx[I_l]
+    return slot
+
+
+@qd.kernel(fastcache=True)
+def kernel_export_sap_contact_tangent(
+    columns: qd.types.ndarray(ndim=2),
+    jacobian: qd.types.ndarray(ndim=3),
+    hessians: qd.types.ndarray(ndim=3),
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    fem_floor_handler: qd.template(),
+    fem_self_handler: qd.template(),
+    rigid_floor_handler: qd.template(),
+    rigid_rigid_handler: qd.template(),
+    rigid_fem_handler: qd.template(),
+    rigid_fem_snap_handler: qd.template(),
+    link_equality_handler: qd.template(),
+    joint_equality_handler: qd.template(),
+    joint_limit_handler: qd.template(),
+):
+    """Pack the nonzero support of every active constraint in sorted order."""
+    handlers = qd.static(SAPHandlers(
+        fem_floor_handler, fem_self_handler, rigid_floor_handler, rigid_rigid_handler, rigid_fem_handler,
+        rigid_fem_snap_handler, link_equality_handler, joint_equality_handler, joint_limit_handler,
+    ).constraints)
+    for i_s in range(columns.shape[0]):
+        i_q = sap_state.constraint_order.order[i_s]
+        n_fem_dofs = 0
+        if qd.static(sap_config.has_fem):
+            n_fem_dofs = sap_state.fem_vertices.v.shape[0] * 3
+        for i_slot in range(columns.shape[1]):
+            columns[i_s, i_slot] = -1
+            for i_axis in qd.static(range(6)):
+                jacobian[i_s, i_slot, i_axis] = 0.0
+        H = qd.Matrix.zero(gs.qd_float, 6, 6)
+        for i_h, handler in qd.static(enumerate(handlers)):
+            i_start = sap_info.handlers_slot_start[i_h]
+            if i_start <= i_q < sap_info.handlers_slot_start[i_h + 1]:
+                i_c = i_q - i_start
+                i_b = handler.constraint_env(i_c)
+                if qd.static(isinstance(handler, BaseContactHandler)):
+                    H[:3, :3] = handler.contact_hessian(i_c)
+                    slot = 0
+                    if qd.static(handler.n_fem_corners > 0):
+                        has_vertex_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+                        for i_corner in qd.static(range(handler.n_fem_corners)):
+                            i_v = handler.fem_corner_vertex(i_c, i_corner, fem_info)
+                            if func_is_vertex_free(i_v, i_b, has_vertex_constraints, vertex_constraints):
+                                weight = handler.fem_corner_weight(i_c, i_corner)
+                                for i_axis in qd.static(range(3)):
+                                    columns[i_s, slot + i_axis] = 3 * i_v + i_axis
+                                    jacobian[i_s, slot + i_axis, i_axis] = weight
+                                slot = slot + 3
+                    if qd.static(handler.n_rigid_sides > 0):
+                        linear = qd.Matrix.zero(gs.qd_float, 6, 3)
+                        linear[:3, :] = qd.Matrix.identity(gs.qd_float, 3)
+                        angular = qd.Matrix.zero(gs.qd_float, 6, 3)
+                        for i_side in qd.static(range(handler.n_rigid_sides)):
+                            i_l = handler.rigid_side_link(i_c, i_side)
+                            point = handler.contact_pairs.contact_pos[i_c]
+                            sign = qd.static(handler.rigid_sides_sign[i_side])
+                            slot = func_pack_sap_link_jacobian(
+                                i_l, i_b, i_s, slot, n_fem_dofs,
+                                point, sign, linear, angular,
+                                columns, jacobian, dofs_state, links_state, links_info, sap_config,
+                            )
+                elif qd.static(isinstance(handler, JointEqualityHandler)):
+                    constraints = handler.joint_equalities.constraints
+                    H[0, 0] = constraints.constraint_info.G[i_c]
+                    columns[i_s, 0] = n_fem_dofs + constraints.i_dof1[i_c]
+                    jacobian[i_s, 0, 0] = 1.0
+                    i_d2 = constraints.i_dof2[i_c]
+                    if i_d2 >= 0:
+                        columns[i_s, 1] = n_fem_dofs + i_d2
+                        jacobian[i_s, 1, 0] = constraints.jac_dof2[i_c]
+                elif qd.static(isinstance(handler, JointLimitHandler)):
+                    row = handler.limits.rows
+                    tangent = row.constraint_info.G[i_c]
+                    if tangent > 0.0:
+                        H[0, 0] = tangent
+                        columns[i_s, 0] = n_fem_dofs + row.dof_idx[i_c]
+                        jacobian[i_s, 0, 0] = -1.0 if row.is_upper[i_c] else 1.0
+                elif qd.static(isinstance(handler, LinkEqualityHandler)):
+                    constraints = handler.link_equalities.constraints
+                    H = constraints.G[i_c]
+                    slot = 0
+                    linear = constraints.lin_dirs[i_c]
+                    angular = constraints.ang_dirs[i_c]
+                    for i_side in range(2):
+                        i_l = constraints.link_idx0[i_c]
+                        point = constraints.point0[i_c]
+                        sign = 1.0
+                        if i_side == 1:
+                            i_l = constraints.link_idx1[i_c]
+                            point = constraints.point1[i_c]
+                            sign = -1.0
+                        slot = func_pack_sap_link_jacobian(
+                            i_l, i_b, i_s, slot, n_fem_dofs,
+                            point, sign, linear, angular, columns, jacobian,
+                            dofs_state, links_state, links_info, sap_config,
+                        )
+        for i_axis, j_axis in qd.ndrange(6, 6):
+            hessians[i_s, i_axis, j_axis] = H[i_axis, j_axis]
+
+
+@qd.kernel(fastcache=True)
+def kernel_export_sap_patch_contacts(
+    i_handler: int,
+    patch_contacts: qd.types.ndarray(ndim=2),
+    contact_points: qd.types.ndarray(ndim=2),
+    order: SAPConstraintOrder,
+    pairs: RigidFEMPairs,
+    sap_info: SAPInfo,
+):
+    """Map sorted ordinary rigid–FEM contact rows to their tetrahedron, link and world point."""
+    for i_s in range(patch_contacts.shape[0]):
+        i_q = order.order[i_s]
+        begin = sap_info.handlers_slot_start[i_handler]
+        end = sap_info.handlers_slot_start[i_handler + 1]
+        selected = begin <= i_q < end
+        patch_contacts[i_s, 0] = -1
+        patch_contacts[i_s, 1] = -1
+        point = qd.Vector.zero(gs.qd_float, 3)
+        if selected:
+            i_c = i_q - begin
+            patch_contacts[i_s, 0] = pairs.geom_idx0[i_c]
+            patch_contacts[i_s, 1] = pairs.link_idx[i_c]
+            point = pairs.contact_pos[i_c]
+        for i_axis in qd.static(range(3)):
+            contact_points[i_s, i_axis] = point[i_axis]
+
+
+@qd.kernel(fastcache=True)
+def kernel_export_sap_rigid_link_twists(
+    link_twists: qd.types.ndarray(ndim=4),
+    dofs_state: DofsState,
+    links_state: LinksState,
+    links_info: LinksInfo,
+    sap_config: qd.template(),
+):
+    """Write the spatial velocity Jacobians transposed at the origins of the rigid links."""
+    for i_b, i_l in qd.ndrange(link_twists.shape[0], link_twists.shape[1]):
+        origin = links_state.pos[i_l, i_b]
+        link = i_l
+        for _ in range(link_twists.shape[1]):
+            if link >= 0:
+                I_l = [link, i_b] if qd.static(sap_config.batch_links_info) else link
+                shift = origin - links_state.root_COM[link, i_b]
+                for i_d in range(links_info.dof_start[I_l], links_info.dof_end[I_l]):
+                    angular = dofs_state.cdof_ang[i_d, i_b]
+                    linear = dofs_state.cdof_vel[i_d, i_b]
+                    _, velocity = gu.qd_transform_motion_by_trans_quat(
+                        angular, linear, shift, gu.qd_identity_quat()
+                    )
+                    for i_axis in qd.static(range(3)):
+                        link_twists[i_b, i_l, i_d, i_axis] = velocity[i_axis]
+                        link_twists[i_b, i_l, i_d, 3 + i_axis] = angular[i_axis]
+                link = links_info.parent_idx[I_l]
+
+
+@qd.kernel(fastcache=True)
+def kernel_set_sap_direct_direction(
+    direction: qd.types.ndarray(ndim=2), sap_state: SAPState, sap_config: qd.template()
+):
+    """Write each active environment's Newton step in the line search coordinates."""
+    if qd.static(sap_config.has_fem):
+        for i_v, i_b in qd.ndrange(sap_state.fem_vertices.x.shape[0], direction.shape[0]):
+            if sap_state.envs.is_active[i_b]:
+                sap_state.fem_vertices.x[i_v, i_b] = qd.Vector(
+                    [direction[i_b, 3 * i_v], direction[i_b, 3 * i_v + 1], direction[i_b, 3 * i_v + 2]],
+                    dt=gs.qd_float,
+                )
+    if qd.static(sap_config.has_rigid):
+        for i_d, i_b in qd.ndrange(sap_state.rigid_dofs.x.shape[0], direction.shape[0]):
+            if sap_state.envs.is_active[i_b]:
+                offset = 0
+                if qd.static(sap_config.has_fem):
+                    offset = 3 * sap_state.fem_vertices.x.shape[0]
+                sap_state.rigid_dofs.x[i_d, i_b] = direction[i_b, offset + i_d]
+
+
+@qd.func
+def func_init_unconstrained_gradient(
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+):
+    """
+    Set the diagonal blocks of the Hessian of the FEM vertices to their free motion ones, and compute the part of the
+    gradient the reference velocities set, A (v - v_ref) (see kernel_init_sap_solve).
+    """
+    if qd.static(sap_config.has_fem):
+        for i_v, i_b in qd.ndrange(*sap_state.fem_vertices.v.shape, axes=qd.static(eoa(sap_state.fem_vertices.v))):
+            if i_v == 0 and i_b == 0:
+                sap_state.loops.n_newton_next[()] = sap_state.loops.newton_counter[()] - 1
+                sap_state.loops.newton_counter[()] = 0
+            # The FEM solver solves for positions and SAP for velocities, so the Hessian scales by dt^2
+            sap_state.fem_vertices.diag3x3[i_v, i_b] = fem_state.vertices_solve.diag3x3[i_v, i_b] * fem_info.dt2[None]
+            sap_state.fem_vertices.v_diff[i_v, i_b] = (
+                sap_state.fem_vertices.v[i_v, i_b] - fem_state.vertices.vel_next[i_v, i_b]
+            )
+        func_compute_fem_matrix_vector_product(
+            sap_state.fem_vertices.v_diff,
+            sap_state.fem_vertices.gradient,
+            sap_state.envs.is_active,
+            fem_state,
+            sap_state,
+            fem_info,
+            sap_info,
+            fem_config,
+        )
+    if qd.static(sap_config.has_rigid):
+        for i_d, i_b in qd.ndrange(
+            sap_state.rigid_dofs.v.shape[0],
+            sap_state.envs.is_active.shape[0],
+            axes=qd.static(eoa(sap_state.rigid_dofs.v)),
+        ):
+            if qd.static(not sap_config.has_fem):
+                if i_d == 0 and i_b == 0:
+                    sap_state.loops.n_newton_next[()] = sap_state.loops.newton_counter[()] - 1
+                    sap_state.loops.newton_counter[()] = 0
+            sap_state.rigid_dofs.v_diff[i_d, i_b] = sap_state.rigid_dofs.v[i_d, i_b] - dofs_state.vel[i_d, i_b]
+        func_compute_rigid_mass_mat_vec_product(
+            sap_state.rigid_dofs.v_diff, sap_state.rigid_dofs.gradient, sap_state.envs.is_active, rigid_info
+        )
+
+
+@qd.func
+def func_compute_vertices_dofs(
+    envs_is_active: qd.Tensor,
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Run an operation of the solve on the FEM vertices and the rigid dofs of the active environments, in one loop.
+
+    `envs_is_active` holds the flags of the environments it runs on, and `op` is the operation, see VertexDofOp. Each
+    chunk of the vertices of an entity or of the dofs (see CHUNK_SIZE) sums the values of its items into its partials,
+    in a fixed order. The step size of the conjugate gradient update reads p^T A p from the partials of the previous
+    operation, which every lane of a chunk adds up alike (see func_chunks_total).
+    """
+    # The sums of a chunk of vertices or dofs (see N_VERTEX_DOF_SUMS)
+    N_SUMS = qd.static(8)
+    # The items of a chunk (see CHUNK_SIZE)
+    CHUNK_DIM = qd.static(32)
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    SUMS_IDX = qd.static(VertexDofSum.of_op(op))
+    for i_t in range(sap_state.vertices_dofs_partials.shape[2] * sap_state.vertices_dofs_partials.shape[0] * N_LANES):
+        n_vertex_chunks = sap_info.n_vertex_chunks[None]
+        n_chunks = sap_state.vertices_dofs_partials.shape[0]
+        i_lane = i_t % N_LANES
+        i_k = i_t // N_LANES % n_chunks
+        i_b = i_t // (N_LANES * n_chunks)
+        if qd.static(op == VertexDofOp.PCG_SEARCH_DIRECTION):
+            if i_t == 0:
+                sap_state.loops.n_pcg_next[()] = sap_state.loops.pcg_counter[()] - 1
+                sap_state.loops.pcg_counter[()] = 0
+        if qd.static(op == VertexDofOp.LINESEARCH_VELOCITY):
+            if i_t == 0:
+                sap_state.loops.n_linesearch_next[()] = sap_state.loops.linesearch_counter[()] - 1
+                sap_state.loops.linesearch_counter[()] = 0
+        alpha = gs.qd_float(0.0)
+        if qd.static(op == VertexDofOp.PCG_UPDATE):
+            # p^T A p of the FEM vertices then of the rigid dofs
+            pTAp_fem = gs.qd_float(0.0)
+            pTAp_rigid = gs.qd_float(0.0)
+            for i_part in range(2):
+                i_k_start, i_k_end = 0, n_vertex_chunks
+                if i_part == 1:
+                    i_k_start, i_k_end = n_vertex_chunks, n_chunks
+                pTAp_part = func_chunks_total(
+                    i_b, i_k_start, i_k_end, qd.static(VertexDofSum.PTAP), i_lane, sap_state, n_lanes=N_LANES, n_sums=1
+                )[0]
+                if i_part == 0:
+                    pTAp_fem = pTAp_part
+                else:
+                    pTAp_rigid = pTAp_part
+            rTz = sap_state.envs.rTz[i_b]
+            pTAp = pTAp_fem
+            is_part_active = sap_state.envs.is_pcg_fem_active[i_b]
+            if sap_state.envs.is_pcg_coupled[i_b]:
+                rTz = rTz + sap_state.envs.rTz_rigid[i_b]
+                pTAp = pTAp_fem + pTAp_rigid
+            elif i_k >= n_vertex_chunks:
+                rTz = sap_state.envs.rTz_rigid[i_b]
+                pTAp = pTAp_rigid
+                is_part_active = sap_state.envs.is_pcg_rigid_active[i_b]
+            # A direction along which the cost has no curvature, p^T A p underflowing, takes no step
+            if envs_is_active[i_b] and is_part_active and pTAp > 0.0:
+                alpha = rTz / pTAp
+        sums = qd.Vector.zero(gs.qd_float, N_SUMS)
+        if envs_is_active[i_b]:
+            # A scene without FEM entity holds a placeholder for their constraints
+            has_constraints = False
+            if qd.static(sap_config.has_fem):
+                has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+            for i_i_ in range(CHUNK_DIM // N_LANES):
+                i_i = i_i_ * N_LANES + i_lane
+                if qd.static(sap_config.has_fem):
+                    if i_k < n_vertex_chunks:
+                        i_v = sap_info.chunks_vertex_start[i_k] + i_i
+                        if i_v < sap_info.chunks_vertex_end[i_k]:
+                            sums = sums + func_compute_fem_vertex(
+                                i_v,
+                                i_b,
+                                has_constraints,
+                                alpha,
+                                fem_state,
+                                sap_state,
+                                fem_info,
+                                vertex_constraints,
+                                sap_info,
+                                sap_config,
+                                op=op,
+                            )
+                if qd.static(sap_config.has_rigid):
+                    if i_k >= n_vertex_chunks:
+                        i_d = (i_k - n_vertex_chunks) * CHUNK_DIM + i_i
+                        if i_d < sap_state.rigid_dofs.v.shape[0]:
+                            sums = sums + func_compute_rigid_dof(
+                                i_d,
+                                i_b,
+                                alpha,
+                                dofs_state,
+                                sap_state,
+                                rigid_info,
+                                sap_info,
+                                sap_config,
+                                joint_handlers,
+                                op=op,
+                            )
+        for i_q in qd.static(SUMS_IDX):
+            if qd.static(N_LANES > 1):
+                sums[i_q] = su.qd_block_sum(sums[i_q])
+            if i_lane == 0 and envs_is_active[i_b]:
+                sap_state.vertices_dofs_partials[i_k, i_q, i_b] = sums[i_q]
+
+
+@qd.func
+def func_compute_constraint_chunk(
+    i_t: int,
+    envs_is_active: qd.Tensor,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    links_info: LinksInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Run an operation of the solve on a chunk of the sorted constraints, and sum its values into the partials of the chunk.
+
+    The thread i_t takes a lane of a chunk (see CHUNK_SIZE), the lanes of each summing theirs along a fixed tree. See
+    func_compute_constraints.
+    """
+    # The sums of a chunk of constraints (see N_CONSTRAINT_SUMS)
+    N_SUMS = qd.static(3)
+    # The items of a chunk (see CHUNK_SIZE)
+    CHUNK_DIM = qd.static(32)
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    i_lane = i_t % N_LANES
+    i_u = i_t // N_LANES
+    i_b = sap_state.constraint_order.units_env[i_u]
+    is_active = i_u < sap_state.constraint_order.n_units[None] and envs_is_active[i_b]
+    sums = qd.Vector.zero(gs.qd_float, N_SUMS)
+    if is_active:
+        i_s_end = sap_state.constraint_order.envs_constraint_start[i_b + 1]
+        for i_i_ in range(CHUNK_DIM // N_LANES):
+            i_s = sap_state.constraint_order.units_start[i_u] + i_i_ * N_LANES + i_lane
+            if i_s < i_s_end:
+                i_q = sap_state.constraint_order.order[i_s]
+                for i_h, handler in qd.static(enumerate(constraint_handlers)):
+                    if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                        i_c = i_q - sap_info.handlers_slot_start[i_h]
+                        dell, d2ell, energy = handler.compute_solve_op(
+                            i_c,
+                            dofs_state,
+                            links_state,
+                            sap_state,
+                            fem_info,
+                            links_info,
+                            sap_info,
+                            sap_config,
+                            op=op,
+                        )
+                        if qd.static(op == ConstraintOp.LINE_DERIVATIVES):
+                            sums[ConstraintSum.DELL] = sums[ConstraintSum.DELL] + dell
+                            sums[ConstraintSum.D2ELL] = sums[ConstraintSum.D2ELL] + d2ell
+                        if qd.static(op == ConstraintOp.ENERGY):
+                            sums[ConstraintSum.ENERGY] = sums[ConstraintSum.ENERGY] + energy
+    for i_q in qd.static(ConstraintSum.of_op(op)):
+        if qd.static(N_LANES > 1):
+            sums[i_q] = su.qd_block_sum(sums[i_q])
+        if i_lane == 0 and is_active:
+            sap_state.constraints_partials[i_u, i_q] = sums[i_q]
+
+
+@qd.func
+def func_compute_constraints(
+    envs_is_active: qd.Tensor,
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Run an operation of the solve on the constraints of every handler whose environment is active.
+
+    `envs_is_active` holds the flags of the environments it runs on, and `op` is the operation, see ConstraintOp. The
+    constraints of each environment run in their sorted order (see kernel_order_constraints) by chunks, each summing the
+    values of its constraints into its partials in a fixed order, and each handler running its own branch, so that the
+    operation takes one launch whatever the number of handlers. The matrix-vector product also computes the elastic
+    corner forces along the search direction in the same launch (see func_compute_fem_corner_force), their threads
+    rounded up to whole subgroup tiles so that the lanes of each chunk of constraints stay converged. On GPU, the
+    capacity of the chunks bounds the loop, since a bound read on the device launches a full grid at every call, while on
+    CPU the threads take the chunks in use alone.
+    """
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    n_units = sap_state.constraint_order.units_env.shape[0]
+    if qd.static(gs.backend == gs.cpu):
+        n_units = sap_state.constraint_order.n_units[None]
+    # A loop bound reassigned under a static condition is read on the device, which launches a full grid, where a bound
+    # assigned once is a compile-time constant on fields, so that each static branch takes a loop of its own.
+    if qd.static(op == ConstraintOp.MATRIX_VECTOR_PRODUCT and sap_config.has_fem):
+        n_elements = fem_info.elements.V.shape[0]
+        n_corner_threads = (envs_is_active.shape[0] * n_elements + N_LANES - 1) // N_LANES * N_LANES
+        for i_t in range(n_corner_threads + n_units * N_LANES):
+            if i_t < n_corner_threads:
+                i_b = i_t // n_elements
+                if i_b < envs_is_active.shape[0]:
+                    if envs_is_active[i_b]:
+                        func_compute_fem_corner_force(
+                            i_t % n_elements,
+                            i_b,
+                            sap_state.fem_vertices.p,
+                            fem_state,
+                            sap_state,
+                            fem_info,
+                            sap_info,
+                            fem_config,
+                        )
             else:
-                self.batch_pcg_active[i_b] = self.pcg_state[i_b].rTr > self._pcg_threshold
-
-    def one_pcg_iter(self):
-        self._kernel_one_pcg_iter(
-            entities_info=self.rigid_solver.entities_info, rigid_global_info=self.rigid_solver._rigid_global_info
-        )
-
-    def _one_rigid_fem_contact_patch_pcg_iter(self):
-        self._begin_rigid_fem_contact_patch_pcg_iter(
-            entities_info=self.rigid_solver.entities_info,
-            rigid_global_info=self.rigid_solver._rigid_global_info,
-        )
-        self._apply_rigid_fem_contact_patch_correction()
-        self._finish_rigid_fem_contact_patch_pcg_iter()
-
-    @qd.kernel
-    def _kernel_one_pcg_iter(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        self.compute_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-        self.clear_pcg_state()
-        self.compute_pcg_pTAp()
-        self.compute_alpha()
-        self.compute_pcg_state(entities_info=entities_info, rigid_global_info=rigid_global_info)
-        self.check_pcg_convergence()
-        self.compute_p()
-
-    @qd.kernel
-    def _begin_rigid_fem_contact_patch_pcg_iter(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        self.compute_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-        self.clear_pcg_state()
-        self.compute_pcg_pTAp()
-        self.compute_alpha()
-        self.compute_pcg_state(entities_info=entities_info, rigid_global_info=rigid_global_info)
-
-    @qd.kernel
-    def _finish_rigid_fem_contact_patch_pcg_iter(self):
-        for i_b in range(self._B):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_state[i_b].rTz_new = 0.0
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_state[i_b].rTz_new += self.pcg_fem_state_v[i_b, i_v].r.dot(
-                    self.pcg_fem_state_v[i_b, i_v].z
+                func_compute_constraint_chunk(
+                    i_t - n_corner_threads,
+                    envs_is_active,
+                    dofs_state,
+                    links_state,
+                    sap_state,
+                    fem_info,
+                    links_info,
+                    sap_info,
+                    sap_config,
+                    constraint_handlers,
+                    op=op,
                 )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if self.batch_pcg_active[i_b]:
-                self.pcg_state[i_b].rTz_new += (
-                    self.pcg_rigid_state_dof[i_b, i_d].r * self.pcg_rigid_state_dof[i_b, i_d].z
+    else:
+        for i_t in range(n_units * N_LANES):
+            func_compute_constraint_chunk(
+                i_t,
+                envs_is_active,
+                dofs_state,
+                links_state,
+                sap_state,
+                fem_info,
+                links_info,
+                sap_info,
+                sap_config,
+                constraint_handlers,
+                op=op,
+            )
+
+
+@qd.func
+def func_gather_constraints(
+    envs_is_active: qd.Tensor,
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Gather the contacts into the wrench of each rigid link and into each FEM vertex.
+
+    See func_compute_link_wrench and func_gather_fem_vertex. `op` is the operation, see VertexDofOp.
+    """
+    # The lanes gathering a vertex (see func_gather_fem_vertex)
+    LOG2_GATHER_LANES = qd.static(3)
+    HAS_LINKS = qd.static(sap_config.has_link_constraints and op != VertexDofOp.LINESEARCH_D2ELLA)
+    # The wrenches hold a row per share of each link, which the lanes of a chunk take together
+    N_LINK_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    N_VERTEX_LANES = qd.static(2**LOG2_GATHER_LANES if sap_config.enable_cooperative_kernels else 1)
+    n_envs = envs_is_active.shape[0]
+    # The links then the vertices take one launch, the threads of the links filling whole subgroup tiles. Each static
+    # branch takes a loop of its own (see func_compute_constraints).
+    if qd.static(HAS_LINKS and sap_config.has_fem):
+        n_link_threads = sap_state.constraint_order.links_wrench_force.shape[0] * n_envs * N_LINK_LANES
+        for i_t in range(n_link_threads + n_envs * sap_state.fem_vertices.v.shape[0] * N_VERTEX_LANES):
+            if i_t < n_link_threads:
+                func_compute_link_wrench(
+                    i_t, envs_is_active, links_state, sap_state, sap_info, sap_config, constraint_handlers, op=op
                 )
-        self.check_pcg_convergence()
-        self.compute_p()
-
-    @qd.func
-    def compute_pcg_matrix_vector_product(self, rigid_global_info: array_class.RigidGlobalInfo):
-        """
-        Compute the matrix-vector product Ap used in the Preconditioned Conjugate Gradient method.
-        """
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_pcg_matrix_vector_product()
-        if qd.static(self.rigid_solver.is_active):
-            self.compute_rigid_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-        # Constraint
-        if qd.static(self.rigid_solver.is_active and self.rigid_solver.n_equalities > 0):
-            self.equality_constraint_handler.compute_Ap()
-        if qd.static(self._enable_sap_joint_limits):
-            self.joint_limit_constraint_handler.compute_Ap()
-        # Contact
-        for contact in qd.static(self.contact_handlers):
-            contact.compute_pcg_matrix_vector_product()
-
-    @qd.func
-    def clear_pcg_state(self):
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_state[i_b].pTAp = 0.0
-            self.pcg_state[i_b].rTr_new = 0.0
-            self.pcg_state[i_b].rTz_new = 0.0
-
-    @qd.func
-    def compute_pcg_pTAp(self):
-        """
-        Compute the product p^T @ A @ p used in the Preconditioned Conjugate Gradient method.
-
-        Notes
-        -----
-        Reference: https://en.wikipedia.org/wiki/Conjugate_gradient_method#The_preconditioned_conjugate_gradient_method
-        """
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_pcg_pTAp()
-        if qd.static(self.rigid_solver.is_active):
-            self.compute_rigid_pcg_pTAp()
-
-    @qd.func
-    def compute_fem_pcg_pTAp(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_state[i_b].pTAp += self.pcg_fem_state_v[i_b, i_v].p.dot(self.pcg_fem_state_v[i_b, i_v].Ap)
-
-    @qd.func
-    def compute_rigid_pcg_pTAp(self):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_state[i_b].pTAp += self.pcg_rigid_state_dof[i_b, i_d].p * self.pcg_rigid_state_dof[i_b, i_d].Ap
-
-    @qd.func
-    def compute_alpha(self):
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_state[i_b].alpha = self.pcg_state[i_b].rTz / self.pcg_state[i_b].pTAp
-
-    @qd.func
-    def compute_pcg_state(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_pcg_state()
-        if qd.static(self.rigid_solver.is_active):
-            self.compute_rigid_pcg_state(entities_info=entities_info, rigid_global_info=rigid_global_info)
-
-    @qd.func
-    def compute_fem_pcg_state(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_fem_state_v[i_b, i_v].x = (
-                self.pcg_fem_state_v[i_b, i_v].x + self.pcg_state[i_b].alpha * self.pcg_fem_state_v[i_b, i_v].p
-            )
-            self.pcg_fem_state_v[i_b, i_v].r = (
-                self.pcg_fem_state_v[i_b, i_v].r - self.pcg_state[i_b].alpha * self.pcg_fem_state_v[i_b, i_v].Ap
-            )
-            self.pcg_fem_state_v[i_b, i_v].z = self.pcg_fem_state_v[i_b, i_v].prec @ self.pcg_fem_state_v[i_b, i_v].r
-            self.pcg_state[i_b].rTr_new += self.pcg_fem_state_v[i_b, i_v].r.norm_sqr()
-            self.pcg_state[i_b].rTz_new += self.pcg_fem_state_v[i_b, i_v].r.dot(self.pcg_fem_state_v[i_b, i_v].z)
-
-    @qd.func
-    def compute_rigid_pcg_state(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_rigid_state_dof[i_b, i_d].x = (
-                self.pcg_rigid_state_dof[i_b, i_d].x + self.pcg_state[i_b].alpha * self.pcg_rigid_state_dof[i_b, i_d].p
-            )
-            self.pcg_rigid_state_dof[i_b, i_d].r = (
-                self.pcg_rigid_state_dof[i_b, i_d].r - self.pcg_state[i_b].alpha * self.pcg_rigid_state_dof[i_b, i_d].Ap
-            )
-            self.pcg_state[i_b].rTr_new += self.pcg_rigid_state_dof[i_b, i_d].r * self.pcg_rigid_state_dof[i_b, i_d].r
-
-        self.rigid_solve_pcg(
-            self.pcg_rigid_state_dof.r,
-            self.pcg_rigid_state_dof.z,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
-        )
-
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_state[i_b].rTz_new += self.pcg_rigid_state_dof[i_b, i_d].r * self.pcg_rigid_state_dof[i_b, i_d].z
-
-    @qd.func
-    def check_pcg_convergence(self):
-        # check convergence
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            if qd.static(self._linear_solver == "enriched_pcg"):
-                threshold = self._enriched_pcg_initial_rTr[i_b] * self._enriched_pcg_rtol**2
-                self.batch_pcg_active[i_b] = self.pcg_state[i_b].rTr_new > threshold
             else:
-                self.batch_pcg_active[i_b] = self.pcg_state[i_b].rTr_new > self._pcg_threshold
-        # update beta, rTr, rTz
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_state[i_b].beta = self.pcg_state[i_b].rTz_new / self.pcg_state[i_b].rTz
-            self.pcg_state[i_b].rTr = self.pcg_state[i_b].rTr_new
-            self.pcg_state[i_b].rTz = self.pcg_state[i_b].rTz_new
-
-    @qd.func
-    def compute_p(self):
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_p()
-        if qd.static(self.rigid_solver.is_active):
-            self.compute_rigid_p()
-
-    @qd.func
-    def compute_fem_p(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_fem_state_v[i_b, i_v].p = (
-                self.pcg_fem_state_v[i_b, i_v].z + self.pcg_state[i_b].beta * self.pcg_fem_state_v[i_b, i_v].p
+                func_gather_fem_vertex(
+                    i_t - n_link_threads,
+                    envs_is_active,
+                    sap_state,
+                    fem_info,
+                    vertex_constraints,
+                    sap_info,
+                    sap_config,
+                    constraint_handlers,
+                    op=op,
+                )
+    elif qd.static(HAS_LINKS):
+        for i_t in range(sap_state.constraint_order.links_wrench_force.shape[0] * n_envs * N_LINK_LANES):
+            func_compute_link_wrench(
+                i_t, envs_is_active, links_state, sap_state, sap_info, sap_config, constraint_handlers, op=op
+            )
+    elif qd.static(sap_config.has_fem):
+        for i_t in range(n_envs * sap_state.fem_vertices.v.shape[0] * N_VERTEX_LANES):
+            func_gather_fem_vertex(
+                i_t,
+                envs_is_active,
+                sap_state,
+                fem_info,
+                vertex_constraints,
+                sap_info,
+                sap_config,
+                constraint_handlers,
+                op=op,
             )
 
-    @qd.func
-    def compute_rigid_p(self):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_pcg_active[i_b]:
-                continue
-            self.pcg_rigid_state_dof[i_b, i_d].p = (
-                self.pcg_rigid_state_dof[i_b, i_d].z + self.pcg_state[i_b].beta * self.pcg_rigid_state_dof[i_b, i_d].p
-            )
 
-    def pcg_solve(self):
-        self.init_pcg_solve(
-            entities_info=self.rigid_solver.entities_info, rigid_global_info=self.rigid_solver._rigid_global_info
+@qd.func
+def func_compute_fem_vertex(
+    i_v: int,
+    i_b: int,
+    has_constraints: bool,
+    alpha: float,
+    fem_state: FEMState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    op: qd.template(),
+):
+    """
+    Run an operation of the solve on a FEM vertex, and return its share of the sums of the operation.
+
+    The vertex is i_v of the environment i_b, and the sums those of func_compute_vertices_dofs (see VertexDofSum). The
+    preconditioned residual z adds the rigid motion of the entity of each free vertex solving the residual restricted to
+    the rigid motions (see SAPFEMCoarse), which the per-environment loops solve between the loops computing r and those
+    using z. `alpha` is the step size of the conjugate gradient update.
+    """
+    # The sums of a chunk of vertices or dofs (see N_VERTEX_DOF_SUMS)
+    N_SUMS = qd.static(8)
+    sums = qd.Vector.zero(gs.qd_float, N_SUMS)
+    i_e = sap_info.fem_vertices_entity_idx[i_v]
+    is_free = func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints)
+    d = fem_state.vertices.pos[i_v, i_b] - sap_state.fem_coarse.x_ref[i_e, i_b]
+    dt2 = fem_info.dt2[None]
+    inertia = fem_info.vertices.mass_over_dt2[i_v] * dt2 * (fem_info.damping_alpha_dt[None] + 1.0)
+    if qd.static(op == VertexDofOp.GRADIENT):
+        # The norms weigh each vertex by the diagonal block D of the Hessian of its free motion, so that the residual
+        # left on a stiff entity counts by the velocity error it leaves.
+        D = fem_state.vertices_solve.diag3x3[i_v, i_b] * dt2
+        D_inv = fem_state.vertices_solve.prec[i_v, i_b] / dt2
+        gradient = sap_state.fem_vertices.gradient[i_v, i_b]
+        impulse = sap_state.fem_vertices.impulse[i_v, i_b]
+        v = sap_state.fem_vertices.v[i_v, i_b]
+        sums[VertexDofSum.GRADIENT_NORM] = gradient.dot(D_inv @ gradient)
+        sums[VertexDofSum.MOMENTUM_NORM] = v.dot(D @ v)
+        sums[VertexDofSum.IMPULSE_NORM] = impulse.dot(D_inv @ impulse)
+    if qd.static(op == VertexDofOp.PCG_INIT):
+        r = -sap_state.fem_vertices.gradient[i_v, i_b]
+        z = sap_state.fem_vertices.prec[i_v, i_b] @ r
+        sap_state.fem_vertices.x[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
+        sap_state.fem_vertices.r[i_v, i_b] = r
+        sap_state.fem_vertices.z[i_v, i_b] = z
+        sap_state.fem_vertices.p[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
+        sums[VertexDofSum.RTZ] = r.dot(z)
+    if qd.static(op == VertexDofOp.PCG_SEARCH_DIRECTION):
+        z = sap_state.fem_vertices.z[i_v, i_b]
+        if is_free:
+            sol = sap_state.fem_coarse.sol[i_e, i_b]
+            c_lin = qd.Vector([sol[0], sol[1], sol[2]])
+            c_ang = qd.Vector([sol[3], sol[4], sol[5]])
+            z = z + c_lin + c_ang.cross(d)
+            if qd.static(sap_config.use_material_coarse):
+                regions = sap_info.material_regions
+                coarse = sap_state.material_coarse
+                for i_k in range(regions.vertices_group_start[i_v], regions.vertices_group_start[i_v + 1]):
+                    i_g = regions.vertices_groups[i_k]
+                    if coarse.active[i_g, i_b]:
+                        offset = fem_state.vertices.pos[i_v, i_b] - coarse.center[i_g, i_b]
+                        z = z + func_region_basis(offset) @ coarse.solution[i_g, i_b]
+        p = z + sap_state.envs.beta[i_b] * sap_state.fem_vertices.p[i_v, i_b]
+        sap_state.fem_vertices.p[i_v, i_b] = p
+        sap_state.fem_vertices.Ap[i_v, i_b] = inertia * p
+    if qd.static(op == VertexDofOp.PCG_PTAP):
+        sums[VertexDofSum.PTAP] = sap_state.fem_vertices.p[i_v, i_b].dot(sap_state.fem_vertices.Ap[i_v, i_b])
+    if qd.static(op == VertexDofOp.PCG_UPDATE):
+        r = sap_state.fem_vertices.r[i_v, i_b] - alpha * sap_state.fem_vertices.Ap[i_v, i_b]
+        z = sap_state.fem_vertices.prec[i_v, i_b] @ r
+        sap_state.fem_vertices.x[i_v, i_b] = (
+            sap_state.fem_vertices.x[i_v, i_b] + alpha * sap_state.fem_vertices.p[i_v, i_b]
         )
-        for i in range(self._n_pcg_iterations):
-            self.one_pcg_iter()
+        sap_state.fem_vertices.r[i_v, i_b] = r
+        sap_state.fem_vertices.z[i_v, i_b] = z
+        sums[VertexDofSum.RTZ] = r.dot(z)
+    if qd.static(op == VertexDofOp.PCG_INIT or op == VertexDofOp.PCG_UPDATE):
+        # The residual restricted to the rigid motions, P^T r = (sum r, sum d x r) over the free vertices
+        if is_free:
+            r = sap_state.fem_vertices.r[i_v, i_b]
+            dxr = d.cross(r)
+            for k in qd.static(range(3)):
+                sums[VertexDofSum.COARSE_RHS + k] = r[k]
+                sums[VertexDofSum.COARSE_RHS + 3 + k] = dxr[k]
+    if qd.static(op == VertexDofOp.LINESEARCH_INIT):
+        sums[VertexDofSum.SLOPE] = sap_state.fem_vertices.x[i_v, i_b].dot(sap_state.fem_vertices.gradient[i_v, i_b])
+        sap_state.fem_vertices.x_prev[i_v, i_b] = sap_state.fem_vertices.v[i_v, i_b]
+    if qd.static(op == VertexDofOp.ENERGY):
+        v_diff = sap_state.fem_vertices.v[i_v, i_b] - fem_state.vertices.vel_next[i_v, i_b]
+        sap_state.fem_vertices.v_diff[i_v, i_b] = v_diff
+        gradient_ref = sap_state.fem_vertices.gradient_ref[i_v, i_b]
+        sums[VertexDofSum.ENERGY] = 0.5 * inertia * v_diff.norm_sqr() + gradient_ref.dot(v_diff)
+        sums[VertexDofSum.ENERGY_SCALE] = 0.5 * inertia * v_diff.norm_sqr() + qd.abs(gradient_ref.dot(v_diff))
+    if qd.static(op == VertexDofOp.LINESEARCH_D2ELLA):
+        sums[VertexDofSum.D2ELLA] = sap_state.fem_vertices.x[i_v, i_b].dot(sap_state.fem_vertices.dp[i_v, i_b])
+    if qd.static(op == VertexDofOp.LINESEARCH_VELOCITY):
+        v = sap_state.fem_vertices.x_prev[i_v, i_b] + sap_state.envs.step_size[i_b] * sap_state.fem_vertices.x[i_v, i_b]
+        sap_state.fem_vertices.v[i_v, i_b] = v
+        v_ref = fem_state.vertices.vel_next[i_v, i_b]
+        sums[VertexDofSum.DELL] = sap_state.fem_vertices.dp[i_v, i_b].dot(v - v_ref) + sap_state.fem_vertices.x[
+            i_v, i_b
+        ].dot(sap_state.fem_vertices.gradient_ref[i_v, i_b])
+    return sums
 
-    def _rigid_fem_contact_patch_pcg_solve(self):
-        self._init_rigid_fem_contact_patch_pcg_baseline(
-            entities_info=self.rigid_solver.entities_info,
-            rigid_global_info=self.rigid_solver._rigid_global_info,
+
+@qd.func
+def func_invert_rigid_hessian(
+    dofs_state: DofsState, sap_state: SAPState, rigid_info: RigidInfo, sap_info: SAPInfo, sap_config: qd.template()
+):
+    """
+    Invert the Hessian of the cost of every mass block of the rigid dofs of the active environments.
+
+    The Hessian of a block is its mass matrix plus J^T G J, the Hessians G of the contacts mapped to the dofs by their
+    Jacobians J. The contacts act on a dof through the links of its subtree, so that two dofs of a chain couple through
+    the contacts of the subtree of the deeper one, S_d^T K S_e, S the motion of a dof and K the Hessians of the contacts
+    of the links of that subtree with respect to their spatial velocity, summed in a fixed order (see
+    func_compute_link_wrench). Each block takes an LDL^T factor on its first dof, then each dof solves its unit vector,
+    its column of the inverse, which preconditions the rigid dofs of the conjugate gradient (see func_compute_rigid_dof).
+    """
+    N_SHARES = qd.static(2 if sap_config.enable_cooperative_kernels else 1)
+    # The Hessian, column by column: the entry of the dofs d and e lies at the start of the column of e plus d
+    for i_e, i_b in qd.ndrange(
+        sap_state.rigid_dofs.v.shape[0],
+        sap_state.envs.is_active.shape[0],
+        axes=qd.static(eoa(sap_state.rigid_dofs.v)),
+    ):
+        if sap_state.envs.is_active[i_b]:
+            i_n = sap_info.dofs_mass_inv_start[i_e]
+            for i_d in range(rigid_info.dofs_mass_block_start[i_e], rigid_info.dofs_mass_block_end[i_e]):
+                value = rigid_info.mass_mat[i_d, i_e, i_b]
+                if qd.static(sap_config.has_link_constraints):
+                    # The deeper of the two dofs, whose subtree holds the contacts acting on both of them
+                    i_l_d = sap_info.dofs_link_idx[i_d]
+                    i_l_e = sap_info.dofs_link_idx[i_e]
+                    i_l = qd.max(i_l_d, i_l_e)
+                    i_l_root = qd.min(i_l_d, i_l_e)
+                    if i_l < sap_info.links_subtree_end[i_l_root]:
+                        motion_d = qd.Vector.zero(gs.qd_float, 6)
+                        motion_d[:3] = dofs_state.cdof_vel[i_d, i_b]
+                        motion_d[3:] = dofs_state.cdof_ang[i_d, i_b]
+                        motion_e = qd.Vector.zero(gs.qd_float, 6)
+                        motion_e[:3] = dofs_state.cdof_vel[i_e, i_b]
+                        motion_e[3:] = dofs_state.cdof_ang[i_e, i_b]
+                        hessian_motion = qd.Vector.zero(gs.qd_float, 6)
+                        for i_w in range(i_l * N_SHARES, sap_info.links_subtree_end[i_l] * N_SHARES):
+                            hessian_motion = (
+                                hessian_motion + sap_state.constraint_order.links_wrench_hessian[i_w, i_b] @ motion_e
+                            )
+                        value = value + motion_d.dot(hessian_motion)
+                sap_state.rigid_hessian[i_n + i_d, i_b] = value
+
+    # The LDL^T factor of each block in place, L unit lower triangular below the diagonal of D
+    for i_d_start, i_b in qd.ndrange(
+        sap_state.rigid_dofs.v.shape[0],
+        sap_state.envs.is_active.shape[0],
+        axes=qd.static(eoa(sap_state.rigid_dofs.v)),
+    ):
+        if sap_state.envs.is_active[i_b] and rigid_info.dofs_mass_block_start[i_d_start] == i_d_start:
+            i_d_end = rigid_info.dofs_mass_block_end[i_d_start]
+            for j_d in range(i_d_start, i_d_end):
+                i_n_j = sap_info.dofs_mass_inv_start[j_d]
+                d_j = sap_state.rigid_hessian[i_n_j + j_d, i_b]
+                for k_d in range(i_d_start, j_d):
+                    i_n_k = sap_info.dofs_mass_inv_start[k_d]
+                    l_jk = sap_state.rigid_hessian[i_n_k + j_d, i_b]
+                    d_j = d_j - l_jk * l_jk * sap_state.rigid_hessian[i_n_k + k_d, i_b]
+                sap_state.rigid_hessian[i_n_j + j_d, i_b] = d_j
+                for i_d in range(j_d + 1, i_d_end):
+                    l_ij = sap_state.rigid_hessian[i_n_j + i_d, i_b]
+                    for k_d in range(i_d_start, j_d):
+                        i_n_k = sap_info.dofs_mass_inv_start[k_d]
+                        l_ij = l_ij - (
+                            sap_state.rigid_hessian[i_n_k + i_d, i_b]
+                            * sap_state.rigid_hessian[i_n_k + j_d, i_b]
+                            * sap_state.rigid_hessian[i_n_k + k_d, i_b]
+                        )
+                    sap_state.rigid_hessian[i_n_j + i_d, i_b] = l_ij / d_j
+
+    # The column of the inverse of each dof, its unit vector solved by the substitutions of the factor
+    for i_c, i_b in qd.ndrange(
+        sap_state.rigid_dofs.v.shape[0],
+        sap_state.envs.is_active.shape[0],
+        axes=qd.static(eoa(sap_state.rigid_dofs.v)),
+    ):
+        if sap_state.envs.is_active[i_b]:
+            i_d_start = rigid_info.dofs_mass_block_start[i_c]
+            i_d_end = rigid_info.dofs_mass_block_end[i_c]
+            i_n_c = sap_info.dofs_mass_inv_start[i_c]
+            for i_d in range(i_d_start, i_d_end):
+                x = gs.qd_float(0.0)
+                if i_d == i_c:
+                    x = 1.0
+                for k_d in range(i_d_start, i_d):
+                    i_n_k = sap_info.dofs_mass_inv_start[k_d]
+                    x = x - sap_state.rigid_hessian[i_n_k + i_d, i_b] * sap_state.rigid_mass_inv[i_n_c + k_d, i_b]
+                sap_state.rigid_mass_inv[i_n_c + i_d, i_b] = x
+            for i_d in range(i_d_start, i_d_end):
+                i_n_d = sap_info.dofs_mass_inv_start[i_d]
+                sap_state.rigid_mass_inv[i_n_c + i_d, i_b] = (
+                    sap_state.rigid_mass_inv[i_n_c + i_d, i_b] / sap_state.rigid_hessian[i_n_d + i_d, i_b]
+                )
+            for i_d_ in range(i_d_end - i_d_start):
+                i_d = i_d_end - i_d_ - 1
+                i_n_d = sap_info.dofs_mass_inv_start[i_d]
+                x = sap_state.rigid_mass_inv[i_n_c + i_d, i_b]
+                for k_d in range(i_d + 1, i_d_end):
+                    x = x - sap_state.rigid_hessian[i_n_d + k_d, i_b] * sap_state.rigid_mass_inv[i_n_c + k_d, i_b]
+                sap_state.rigid_mass_inv[i_n_c + i_d, i_b] = x
+
+
+@qd.func
+def func_compute_rigid_dof(
+    i_d: int,
+    i_b: int,
+    alpha: float,
+    dofs_state: DofsState,
+    sap_state: SAPState,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    joint_handlers: qd.template(),
+    op: qd.template(),
+):
+    """
+    Run an operation of the solve on a rigid dof, and return its share of the sums of the operation.
+
+    The dof is i_d of the environment i_b, and the sums those of func_compute_vertices_dofs (see VertexDofSum). The
+    inverse of the Hessian of each mass block, the mass matrix plus the Hessians of its contacts, preconditions the rigid
+    dofs (see func_invert_rigid_hessian). The Hessian applies the mass matrix itself, as M p = M z + beta M p_prev: the
+    product reads z, which no dof writes there, so that each dof updates its own share of M p without the search
+    direction of the others.
+    """
+    # The sums of a chunk of vertices or dofs (see N_VERTEX_DOF_SUMS)
+    N_SUMS = qd.static(8)
+    sums = qd.Vector.zero(gs.qd_float, N_SUMS)
+    if qd.static(op == VertexDofOp.GRADIENT):
+        Jt_gamma = func_gather_rigid_dof(
+            i_d, i_b, dofs_state, sap_state, sap_info, sap_config, joint_handlers, op=op
         )
-        self._apply_rigid_fem_contact_patch_correction()
-        self._finish_rigid_fem_contact_patch_pcg_initialization()
-        for _ in range(self._n_pcg_iterations):
-            self._one_rigid_fem_contact_patch_pcg_iter()
-
-    def _rigid_fem_snap_coarse_pcg_solve(self):
-        # These split PCG seams apply P0 and delay rTz/beta until z is corrected.
-        self._init_rigid_fem_contact_patch_pcg_baseline(
-            entities_info=self.rigid_solver.entities_info,
-            rigid_global_info=self.rigid_solver._rigid_global_info,
-        )
-        self.rigid_fem_snap_coarse.apply()
-        self._finish_rigid_fem_contact_patch_pcg_initialization()
-        for _ in range(self._n_pcg_iterations):
-            self._begin_rigid_fem_contact_patch_pcg_iter(
-                entities_info=self.rigid_solver.entities_info,
-                rigid_global_info=self.rigid_solver._rigid_global_info,
-            )
-            self.rigid_fem_snap_coarse.apply()
-            self._finish_rigid_fem_contact_patch_pcg_iter()
-
-    def _direct_numpy(self, field):
-        start = time.perf_counter()
-        value = field.to_numpy()
-        self._direct_transfer_seconds += time.perf_counter() - start
-        return value
-
-    def _prepare_sparse_direct_fem_momentum(self):
-        systems = [self.fem_solver.get_sparse_direct_velocity_system(i_b) for i_b in range(self._B)]
-        residual = np.stack([system[3] for system in systems], axis=0).reshape(
-            self._B, self.fem_solver.n_vertices, 3
-        )
-        start = time.perf_counter()
-        self._direct_fem_free_residual.from_numpy(np.asarray(residual, dtype=gs.np_float))
-        elapsed = time.perf_counter() - start
-        if self._linear_solver == "enriched_pcg":
-            self._enriched_transfer_seconds += elapsed
+        gradient = sap_state.rigid_dofs.gradient[i_d, i_b] - Jt_gamma
+        sap_state.rigid_dofs.gradient[i_d, i_b] = gradient
+        sap_state.rigid_dofs.impulse[i_d, i_b] = Jt_gamma
+    if qd.static(op == VertexDofOp.PCG_INIT or op == VertexDofOp.PCG_UPDATE):
+        # z = M^-1 r takes the row of the dof in the inverse of its mass block, which multiplies vectors that no dof
+        # writes in this loop: the gradient, the opposite of r, then A p, along which the update steps r and z alike.
+        mass_inv_y = gs.qd_float(0.0)
+        for j_d in range(rigid_info.dofs_mass_block_start[i_d], rigid_info.dofs_mass_block_end[i_d]):
+            y = sap_state.rigid_dofs.Ap[j_d, i_b]
+            if qd.static(op == VertexDofOp.PCG_INIT):
+                y = sap_state.rigid_dofs.gradient[j_d, i_b]
+            i_n = sap_info.dofs_mass_inv_start[j_d]
+            mass_inv_y = mass_inv_y + sap_state.rigid_mass_inv[i_n + i_d, i_b] * y
+        if qd.static(op == VertexDofOp.PCG_INIT):
+            sap_state.rigid_dofs.r[i_d, i_b] = -sap_state.rigid_dofs.gradient[i_d, i_b]
+            sap_state.rigid_dofs.z[i_d, i_b] = -mass_inv_y
+            sap_state.rigid_dofs.x[i_d, i_b] = 0.0
+            sap_state.rigid_dofs.p[i_d, i_b] = 0.0
+            sap_state.rigid_dofs.Mp[i_d, i_b] = 0.0
         else:
-            self._direct_transfer_seconds += elapsed
-        self._direct_fem_velocity_systems = systems
-
-    @staticmethod
-    def _append_direct_hessian_block(rows, cols, values, indices, jacobian, G):
-        if not indices:
-            return
-        indices = np.asarray(indices, dtype=np.int64)
-        local = np.asarray(jacobian, dtype=np.float64).T @ np.asarray(G, dtype=np.float64) @ np.asarray(
-            jacobian, dtype=np.float64
+            sap_state.rigid_dofs.r[i_d, i_b] = (
+                sap_state.rigid_dofs.r[i_d, i_b] - alpha * sap_state.rigid_dofs.Ap[i_d, i_b]
+            )
+            sap_state.rigid_dofs.z[i_d, i_b] = sap_state.rigid_dofs.z[i_d, i_b] - alpha * mass_inv_y
+            sap_state.rigid_dofs.x[i_d, i_b] = (
+                sap_state.rigid_dofs.x[i_d, i_b] + alpha * sap_state.rigid_dofs.p[i_d, i_b]
+            )
+        sums[VertexDofSum.RTZ] = sap_state.rigid_dofs.r[i_d, i_b] * sap_state.rigid_dofs.z[i_d, i_b]
+    if qd.static(op == VertexDofOp.PCG_SEARCH_DIRECTION):
+        beta = sap_state.envs.beta_rigid[i_b]
+        Mz = gs.qd_float(0.0)
+        for j_d in range(rigid_info.dofs_mass_block_start[i_d], rigid_info.dofs_mass_block_end[i_d]):
+            Mz = Mz + rigid_info.mass_mat[i_d, j_d, i_b] * sap_state.rigid_dofs.z[j_d, i_b]
+        sap_state.rigid_dofs.p[i_d, i_b] = sap_state.rigid_dofs.z[i_d, i_b] + beta * sap_state.rigid_dofs.p[i_d, i_b]
+        sap_state.rigid_dofs.Mp[i_d, i_b] = Mz + beta * sap_state.rigid_dofs.Mp[i_d, i_b]
+    if qd.static(op == VertexDofOp.PCG_PTAP):
+        Ap = sap_state.rigid_dofs.Mp[i_d, i_b] + func_gather_rigid_dof(
+            i_d, i_b, dofs_state, sap_state, sap_info, sap_config, joint_handlers, op=op
         )
-        local_rows, local_cols = np.nonzero(local)
-        rows.extend(indices[local_rows].tolist())
-        cols.extend(indices[local_cols].tolist())
-        values.extend(local[local_rows, local_cols].tolist())
+        sap_state.rigid_dofs.Ap[i_d, i_b] = Ap
+        sums[VertexDofSum.PTAP] = sap_state.rigid_dofs.p[i_d, i_b] * Ap
+    if qd.static(op == VertexDofOp.LINESEARCH_INIT):
+        sums[VertexDofSum.SLOPE] = sap_state.rigid_dofs.x[i_d, i_b] * sap_state.rigid_dofs.gradient[i_d, i_b]
+        sap_state.rigid_dofs.x_prev[i_d, i_b] = sap_state.rigid_dofs.v[i_d, i_b]
+    if qd.static(op == VertexDofOp.ENERGY):
+        sums[VertexDofSum.ENERGY] = (
+            0.5 * sap_state.rigid_dofs.v_diff[i_d, i_b] * sap_state.rigid_dofs.mass_v_diff[i_d, i_b]
+        )
+        sums[VertexDofSum.ENERGY_SCALE] = sums[VertexDofSum.ENERGY]
+    if qd.static(op == VertexDofOp.LINESEARCH_D2ELLA):
+        sums[VertexDofSum.D2ELLA] = sap_state.rigid_dofs.x[i_d, i_b] * sap_state.rigid_dofs.dp[i_d, i_b]
+    if qd.static(op == VertexDofOp.LINESEARCH_VELOCITY):
+        v = sap_state.rigid_dofs.x_prev[i_d, i_b] + sap_state.envs.step_size[i_b] * sap_state.rigid_dofs.x[i_d, i_b]
+        sap_state.rigid_dofs.v[i_d, i_b] = v
+        sums[VertexDofSum.DELL] = sap_state.rigid_dofs.dp[i_d, i_b] * (v - dofs_state.vel[i_d, i_b])
+    return sums
 
-    @staticmethod
-    def _direct_contact_columns(world_columns, world_to_contact):
-        indices = sorted(world_columns)
-        jacobian = np.column_stack([world_to_contact @ world_columns[index] for index in indices])
-        return indices, jacobian
 
-    @staticmethod
-    def _direct_accumulate_world_column(world_columns, index, value):
-        if index in world_columns:
-            world_columns[index] += value
+@qd.func
+def func_init_pcg_solve(
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+):
+    """
+    Start the conjugate gradient of the active environments from the sums of their residuals.
+
+    The lanes of a chunk (see CHUNK_SIZE) take an environment. The Newton step only needs to be accurate relative to the
+    gradient it reduces. An absolute bound on the residual stops the solve before it moves the light vertices, whose
+    residual impulses are small while their velocity errors are large, and the Newton iterations stall above their
+    convergence threshold. The FEM vertices and the rigid dofs reduce their own residual each, since the exact
+    preconditioner of the rigid dofs solves their share of r^T z within an iteration, which would stop a solve on the
+    sum early. Without constraint coupling them, they are two independent systems, which run a conjugate gradient each:
+    the step size of a joint solve tracks the larger share alone, so that the residual of a share orders of magnitude
+    smaller swings by orders of magnitude around its own threshold, running the solve to its iteration cap.
+    """
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    for i_b in range(sap_state.envs.is_active.shape[0]):
+        if i_b == 0:
+            sap_state.loops.pcg_counter[()] = sap_info.n_pcg_iterations[None]
+        sap_state.envs.is_pcg_active[i_b] = sap_state.envs.is_active[i_b]
+        # The first search direction is the preconditioned residual, which the first iteration sets from p = 0
+        sap_state.envs.beta[i_b] = 0.0
+        sap_state.envs.beta_rigid[i_b] = 0.0
+        is_coupled = False
+        for handler in qd.static(constraint_handlers):
+            if qd.static(handler.n_fem_corners > 0 and handler.n_rigid_sides > 0):
+                is_coupled = is_coupled or handler.envs_n_constraints(i_b) > 0
+        sap_state.envs.is_pcg_coupled[i_b] = is_coupled
+    func_compute_vertices_dofs(
+        sap_state.envs.is_pcg_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.PCG_INIT,
+    )
+    for i_t in range(sap_state.envs.is_active.shape[0] * N_LANES):
+        i_lane = i_t % N_LANES
+        i_b = i_t // N_LANES
+        is_active = sap_state.envs.is_pcg_active[i_b]
+        rTz_fem, rTz_rigid = func_pcg_residuals(
+            i_b, i_lane, is_active, fem_state, sap_state, vertex_constraints, sap_info, sap_config
+        )
+        if is_active and i_lane == 0:
+            sap_state.envs.rTz[i_b] = rTz_fem
+            sap_state.envs.rTz_rigid[i_b] = rTz_rigid
+            sap_state.envs.rTz_fem_threshold[i_b] = sap_info.pcg_threshold[None] * rTz_fem
+            sap_state.envs.rTz_rigid_threshold[i_b] = sap_info.pcg_threshold[None] * rTz_rigid
+            is_fem_active = rTz_fem > 0.0
+            is_rigid_active = rTz_rigid > 0.0
+            if sap_state.envs.is_pcg_coupled[i_b]:
+                is_fem_active = rTz_fem + rTz_rigid > 0.0
+                is_rigid_active = is_fem_active
+            sap_state.envs.is_pcg_fem_active[i_b] = is_fem_active
+            sap_state.envs.is_pcg_rigid_active[i_b] = is_rigid_active
+            sap_state.envs.is_pcg_active[i_b] = is_fem_active or is_rigid_active
+            if qd.static(sap_config.enable_completed_solver_health):
+                sap_state.envs.health_pcg_started[i_b] = True
+                sap_state.envs.health_pcg_rtz[i_b] = rTz_fem + rTz_rigid
+
+
+@qd.func
+def func_update_material_coarse_contacts(
+    fem_state: FEMState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+):
+    """Add the current contact tangent to each restricted FEM Hessian."""
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    coarse = sap_state.material_coarse
+    regions = sap_info.material_regions
+    n_groups, n_envs = coarse.active.shape
+    for i_t in range(n_groups * n_envs * N_LANES):
+        i_lane = i_t % N_LANES
+        i_g = i_t // N_LANES % n_groups
+        i_b = i_t // (N_LANES * n_groups)
+        H = qd.Matrix.zero(gs.qd_float, 6, 6)
+        is_active = sap_state.envs.is_active[i_b] and coarse.active[i_g, i_b]
+        if is_active:
+            has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+            center = coarse.center[i_g, i_b]
+            begin = sap_state.constraint_order.envs_constraint_start[i_b]
+            end = sap_state.constraint_order.envs_constraint_start[i_b + 1]
+            for i in range((end - begin + N_LANES - 1) // N_LANES):
+                i_s = begin + i * N_LANES + i_lane
+                if i_s < end:
+                    i_q = sap_state.constraint_order.order[i_s]
+                    for i_h, handler in qd.static(enumerate(constraint_handlers)):
+                        if qd.static(handler.n_fem_corners > 0):
+                            if sap_info.handlers_slot_start[i_h] <= i_q and i_q < sap_info.handlers_slot_start[i_h + 1]:
+                                i_c = i_q - sap_info.handlers_slot_start[i_h]
+                                J = qd.Matrix.zero(gs.qd_float, 3, 6)
+                                for i_corner in qd.static(range(handler.n_fem_corners)):
+                                    i_v = handler.fem_corner_vertex(i_c, i_corner, fem_info)
+                                    if (
+                                        func_region_has_vertex(i_g, i_v, regions)
+                                        and func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints)
+                                    ):
+                                        w = handler.fem_corner_weight(i_c, i_corner)
+                                        J = J + w * func_region_basis(fem_state.vertices.pos[i_v, i_b] - center)
+                                H = H + J.transpose() @ handler.contact_hessian(i_c) @ J
+        if qd.static(N_LANES > 1):
+            for i_m, i_n in qd.static(qd.ndrange(6, 6)):
+                H[i_m, i_n] = su.qd_block_sum(H[i_m, i_n])
+        if i_lane == 0 and is_active:
+            H = H + coarse.free_hessian[i_g, i_b]
+            H = 0.5 * (H + H.transpose())
+            coarse.inverse[i_g, i_b] = func_inverse_psd6(H, sap_info.coarse_pivot_rtol[None])
+
+
+@qd.func
+def func_pcg_residuals(
+    i_b: int,
+    i_lane: int,
+    is_active: bool,
+    fem_state: FEMState,
+    sap_state: SAPState,
+    vertex_constraints: FEMVertexConstraints,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+):
+    """
+    Return the products r^T z of the FEM vertices and of the rigid dofs of an environment.
+
+    The product of the vertices holds the share of the rigid motions of the FEM entities, whose solutions the first lane
+    stores for an active environment. Every lane of a chunk calls it for the environment i_b, adding up the residuals as
+    in func_chunks_total. The residual of each FEM entity restricted to its rigid motions is solved by the inverse of
+    its coarse Hessian (see SAPFEMCoarse).
+    """
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    rTz_fem = func_chunks_total(
+        i_b,
+        0,
+        sap_info.n_vertex_chunks[None],
+        qd.static(VertexDofSum.RTZ),
+        i_lane,
+        sap_state,
+        n_lanes=N_LANES,
+        n_sums=1,
+    )[0]
+    if qd.static(sap_config.has_fem):
+        for i_e in range(sap_state.fem_coarse.mass.shape[0]):
+            rhs = func_chunks_total(
+                i_b,
+                sap_info.entities_chunk_start[i_e],
+                sap_info.entities_chunk_start[i_e + 1],
+                qd.static(VertexDofSum.COARSE_RHS),
+                i_lane,
+                sap_state,
+                n_lanes=N_LANES,
+                n_sums=6,
+            )
+            if is_active:
+                sol = sap_state.fem_coarse.A_inv[i_e, i_b] @ rhs
+                if i_lane == 0:
+                    sap_state.fem_coarse.sol[i_e, i_b] = sol
+                rTz_fem = rTz_fem + rhs.dot(sol)
+    if qd.static(sap_config.use_material_coarse):
+        coarse = sap_state.material_coarse
+        # The first lane may update the PCG flag after this reduction. Take its value for the entire tile.
+        material_active = is_active
+        if qd.static(N_LANES > 1):
+            material_active = su.qd_block_shuffle(qd.cast(is_active, qd.i32), 0) != 0
+        for i_g in range(coarse.active.shape[0]):
+            if material_active and coarse.active[i_g, i_b]:
+                rhs = func_material_coarse_residual(
+                    i_g,
+                    i_b,
+                    i_lane,
+                    sap_state.fem_vertices.r,
+                    fem_state,
+                    coarse,
+                    vertex_constraints,
+                    sap_info.material_regions,
+                    sap_config.enable_cooperative_kernels,
+                )
+                sol = coarse.inverse[i_g, i_b] @ rhs
+                if i_lane == 0:
+                    coarse.solution[i_g, i_b] = sol
+                rTz_fem = rTz_fem + rhs.dot(sol)
+    rTz_rigid = func_chunks_total(
+        i_b,
+        sap_info.n_vertex_chunks[None],
+        sap_state.vertices_dofs_partials.shape[0],
+        qd.static(VertexDofSum.RTZ),
+        i_lane,
+        sap_state,
+        n_lanes=N_LANES,
+        n_sums=1,
+    )[0]
+    return rTz_fem, rTz_rigid
+
+
+@qd.func
+def func_one_pcg_iter(
+    pcg_counter: qd.Tensor,
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+):
+    """
+    Run one iteration of the preconditioned conjugate gradient solve of the Newton step.
+
+    The search direction p of the iteration is updated in the loop computing the inertial part of A p, the vertices and
+    the dofs gather the elastic and the constraint parts, then p^T A p, and the step size is computed in the loop
+    stepping the solution, so that the iteration takes the fewest loops. The environments whose residual is small enough
+    stop, the others taking beta.
+
+    See https://en.wikipedia.org/wiki/Conjugate_gradient_method#The_preconditioned_conjugate_gradient_method
+    """
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    func_compute_vertices_dofs(
+        sap_state.envs.is_pcg_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.PCG_SEARCH_DIRECTION,
+    )
+    func_compute_constraints(
+        sap_state.envs.is_pcg_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=ConstraintOp.MATRIX_VECTOR_PRODUCT,
+    )
+    func_gather_constraints(
+        sap_state.envs.is_pcg_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.PCG_PTAP,
+    )
+    func_compute_vertices_dofs(
+        sap_state.envs.is_pcg_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.PCG_PTAP,
+    )
+    func_compute_vertices_dofs(
+        sap_state.envs.is_pcg_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.PCG_UPDATE,
+    )
+    for i_t in range(sap_state.envs.is_active.shape[0] * N_LANES):
+        i_lane = i_t % N_LANES
+        i_b = i_t // N_LANES
+        is_active = sap_state.envs.is_pcg_active[i_b]
+        rTz_fem, rTz_rigid = func_pcg_residuals(
+            i_b, i_lane, is_active, fem_state, sap_state, vertex_constraints, sap_info, sap_config
+        )
+        if is_active and i_lane == 0:
+            rTz_fem_prev = sap_state.envs.rTz[i_b]
+            rTz_rigid_prev = sap_state.envs.rTz_rigid[i_b]
+            is_fem_active = sap_state.envs.is_pcg_fem_active[i_b] and rTz_fem > sap_state.envs.rTz_fem_threshold[i_b]
+            is_rigid_active = (
+                sap_state.envs.is_pcg_rigid_active[i_b] and rTz_rigid > sap_state.envs.rTz_rigid_threshold[i_b]
+            )
+            beta_fem = gs.qd_float(0.0)
+            beta_rigid = gs.qd_float(0.0)
+            if sap_state.envs.is_pcg_coupled[i_b]:
+                is_fem_active = (
+                    rTz_fem > sap_state.envs.rTz_fem_threshold[i_b]
+                    or rTz_rigid > sap_state.envs.rTz_rigid_threshold[i_b]
+                )
+                is_rigid_active = is_fem_active
+                beta_fem = (rTz_fem + rTz_rigid) / (rTz_fem_prev + rTz_rigid_prev)
+                beta_rigid = beta_fem
+            else:
+                # A part still iterating had r^T z above its threshold, which is non-negative
+                if is_fem_active:
+                    beta_fem = rTz_fem / rTz_fem_prev
+                if is_rigid_active:
+                    beta_rigid = rTz_rigid / rTz_rigid_prev
+            is_active = is_fem_active or is_rigid_active
+            sap_state.envs.is_pcg_fem_active[i_b] = is_fem_active
+            sap_state.envs.is_pcg_rigid_active[i_b] = is_rigid_active
+            sap_state.envs.is_pcg_active[i_b] = is_active
+            if qd.static(sap_config.enable_completed_solver_health):
+                sap_state.envs.health_pcg_rtz[i_b] = rTz_fem + rTz_rigid
+                if is_active and sap_state.loops.n_pcg_next[()] == 0:
+                    sap_state.envs.health_pcg_exhausted[i_b] = True
+            if is_active:
+                pcg_counter[()] = sap_state.loops.n_pcg_next[()]
+                sap_state.envs.beta[i_b] = beta_fem
+                sap_state.envs.beta_rigid[i_b] = beta_rigid
+                sap_state.envs.rTz[i_b] = rTz_fem
+                sap_state.envs.rTz_rigid[i_b] = rTz_rigid
+
+
+@qd.func
+def func_init_exact_linesearch(
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+):
+    """
+    Start the exact line search of the active environments along the Newton step, from the largest step size.
+
+    The slope, the cost and the second derivative of the free motion part of the cost along the step are computed at
+    its start, for the first pass of the line search (see func_one_exact_linesearch_iter).
+    """
+    # The items of a chunk (see CHUNK_SIZE)
+    CHUNK_DIM = qd.static(32)
+    N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
+    for i_b in range(sap_state.envs.is_active.shape[0]):
+        if i_b == 0:
+            sap_state.loops.linesearch_counter[()] = sap_info.n_linesearch_iterations[None] + 1
+        sap_state.envs.is_linesearch_active[i_b] = sap_state.envs.is_active[i_b]
+        if sap_state.envs.is_linesearch_active[i_b]:
+            sap_state.envs.step_size[i_b] = sap_info.linesearch_max_step_size[None]
+    func_compute_vertices_dofs(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.LINESEARCH_INIT,
+    )
+    # The shares of the cost of the solve at the start of the line search
+    if qd.static(sap_config.has_rigid):
+        for i_d, i_b in qd.ndrange(
+            sap_state.rigid_dofs.v.shape[0],
+            sap_state.envs.is_active.shape[0],
+            axes=qd.static(eoa(sap_state.rigid_dofs.v)),
+        ):
+            if sap_state.envs.is_linesearch_active[i_b]:
+                sap_state.rigid_dofs.v_diff[i_d, i_b] = sap_state.rigid_dofs.v[i_d, i_b] - dofs_state.vel[i_d, i_b]
+        func_compute_rigid_mass_mat_vec_product(
+            sap_state.rigid_dofs.v_diff,
+            sap_state.rigid_dofs.mass_v_diff,
+            sap_state.envs.is_linesearch_active,
+            rigid_info,
+        )
+    func_compute_vertices_dofs(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.ENERGY,
+    )
+    if qd.static(sap_config.has_fem):
+        # The elastic energy of the FEM elements of each environment, summed by chunks in a fixed order
+        for i_t in range(sap_state.elements_partials.shape[1] * sap_state.elements_partials.shape[0] * N_LANES):
+            n_element_chunks = sap_state.elements_partials.shape[0]
+            n_elements = fem_info.elements.V.shape[0]
+            i_lane = i_t % N_LANES
+            i_k = i_t // N_LANES % n_element_chunks
+            i_b = i_t // (N_LANES * n_element_chunks)
+            energy = gs.qd_float(0.0)
+            if sap_state.envs.is_linesearch_active[i_b]:
+                for i_i_ in range(CHUNK_DIM // N_LANES):
+                    i_e = i_k * CHUNK_DIM + i_i_ * N_LANES + i_lane
+                    if i_e < n_elements:
+                        S = func_element_mapping_matrix(i_e, fem_info)
+                        i_vs = fem_info.elements.el2v[i_e]
+                        x = qd.Matrix.cols([sap_state.fem_vertices.v_diff[i_vs[i], i_b] for i in qd.static(range(4))])
+                        dF, dP = func_elastic_product(i_e, i_b, S, x, fem_state, fem_info, fem_config)
+                        V_dt2 = fem_info.elements.V[i_e] * fem_info.dt2[None]
+                        energy = energy + 0.5 * (dF * dP).sum() * fem_info.damping_beta_factor[None] * V_dt2
+            if qd.static(N_LANES > 1):
+                energy = su.qd_block_sum(energy)
+            if i_lane == 0 and sap_state.envs.is_linesearch_active[i_b]:
+                sap_state.elements_partials[i_k, i_b] = energy
+    func_compute_constraints(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=ConstraintOp.ENERGY,
+    )
+    # The product of the Hessian of the free motion with the Newton step
+    if qd.static(sap_config.has_fem):
+        func_compute_fem_matrix_vector_product(
+            sap_state.fem_vertices.x,
+            sap_state.fem_vertices.dp,
+            sap_state.envs.is_linesearch_active,
+            fem_state,
+            sap_state,
+            fem_info,
+            sap_info,
+            fem_config,
+        )
+    if qd.static(sap_config.has_rigid):
+        func_compute_rigid_mass_mat_vec_product(
+            sap_state.rigid_dofs.x, sap_state.rigid_dofs.dp, sap_state.envs.is_linesearch_active, rigid_info
+        )
+    func_compute_constraints(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=ConstraintOp.SEARCH_DIRECTION,
+    )
+    func_gather_constraints(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.LINESEARCH_D2ELLA,
+    )
+    func_compute_vertices_dofs(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.LINESEARCH_D2ELLA,
+    )
+
+
+@qd.func
+def func_one_exact_linesearch_iter(
+    linesearch_counter: qd.Tensor,
+    fem_state: FEMState,
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    vertex_constraints: FEMVertexConstraints,
+    links_info: LinksInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    fem_config: qd.template(),
+    rigid_config: qd.template(),
+    sap_config: qd.template(),
+    constraint_handlers: qd.template(),
+    joint_handlers: qd.template(),
+):
+    """
+    Run one pass of the exact line search using rtsafe, a Newton-Raphson iteration safeguarded by bisection.
+
+    Each pass steps the velocities by the current step size and evaluates the derivative of the cost along the Newton
+    step f and its own derivative df there. The first pass evaluates the largest step size. An environment whose slope
+    along the Newton step is round-off takes the full step, or the largest step size where its cost still decreases, and
+    stops its solve when its last Newton iteration decreased its cost by no more than its round-off too. One whose cost
+    still decreases at the largest step size takes it, and the others start the bracket [alpha_min, alpha_max] holding
+    the root of f. The next passes shrink the bracket to the step size on the side where f has the sign it has at that
+    end, and the next step size takes a Newton step on f, or bisects the bracket when the Newton step leaves it or
+    reduces f too slowly.
+    """
+    func_compute_vertices_dofs(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=VertexDofOp.LINESEARCH_VELOCITY,
+    )
+    func_compute_constraints(
+        sap_state.envs.is_linesearch_active,
+        fem_state,
+        dofs_state,
+        links_state,
+        sap_state,
+        fem_info,
+        vertex_constraints,
+        links_info,
+        rigid_info,
+        sap_info,
+        fem_config,
+        rigid_config,
+        sap_config,
+        constraint_handlers,
+        joint_handlers,
+        op=ConstraintOp.LINE_DERIVATIVES,
+    )
+    for i_b in range(sap_state.envs.is_active.shape[0]):
+        if not sap_state.envs.is_linesearch_active[i_b]:
+            continue
+        # The first pass evaluates the largest step size, which the kernel counts as an extra iteration
+        is_first_pass = sap_state.loops.n_linesearch_next[()] == sap_info.n_linesearch_iterations[None]
+        cost_tol = gs.qd_float(0.0)
+        is_stagnating = False
+        if is_first_pass:
+            totals = func_chunks_total(
+                i_b,
+                0,
+                sap_state.vertices_dofs_partials.shape[0],
+                qd.static(VertexDofSum.SLOPE),
+                0,
+                sap_state,
+                n_lanes=1,
+                n_sums=3,
+            )
+            sap_state.envs.m[i_b] = totals[VertexDofSum.SLOPE]
+            # The cost and the magnitude of its terms, whose round-off its changes are compared to, the cost of the
+            # FEM vertices being known up to a constant (see kernel_init_sap_solve).
+            energy_elastic = gs.qd_float(0.0)
+            if qd.static(sap_config.has_fem):
+                for i_k in range(sap_info.n_element_chunks[None]):
+                    energy_elastic = energy_elastic + sap_state.elements_partials[i_k, i_b]
+            energy_constraints = func_constraints_total(i_b, qd.static(ConstraintSum.ENERGY), sap_state)
+            energy = totals[VertexDofSum.ENERGY] + energy_elastic + energy_constraints
+            energy_scale = (
+                func_chunks_total(
+                    i_b,
+                    0,
+                    sap_state.vertices_dofs_partials.shape[0],
+                    qd.static(VertexDofSum.ENERGY_SCALE),
+                    0,
+                    sap_state,
+                    n_lanes=1,
+                    n_sums=1,
+                )[0]
+                + energy_elastic
+                + energy_constraints
+            )
+            sap_state.envs.prev_energy[i_b] = energy_scale
+            # The solve stops once the last Newton iteration decreased its cost by no more than its round-off and the
+            # slope of this one is round-off too (see below): a tolerance on its gradient below what the precision of
+            # the simulation resolves would otherwise run it to the cap. The slope keeps an inexact Newton step that
+            # left a light body aside from stopping the step that resolves it.
+            energy_decrease = sap_state.envs.energy_newton_prev[i_b] - energy
+            sap_state.envs.energy_newton_prev[i_b] = energy
+            cost_tol = sap_info.linesearch_cost_atol[None] + sap_info.linesearch_cost_rtol[None] * energy_scale
+            is_stagnating = energy_decrease < cost_tol
+            sap_state.envs.d2ellA_dalpha2[i_b] = totals[VertexDofSum.D2ELLA]
+        dell_dalpha = func_chunks_total(
+            i_b,
+            0,
+            sap_state.vertices_dofs_partials.shape[0],
+            qd.static(VertexDofSum.DELL),
+            0,
+            sap_state,
+            n_lanes=1,
+            n_sums=1,
+        )[0]
+        sap_state.envs.dell_dalpha[i_b] = dell_dalpha + func_constraints_total(
+            i_b, qd.static(ConstraintSum.DELL), sap_state
+        )
+        sap_state.envs.d2ell_dalpha2[i_b] = sap_state.envs.d2ellA_dalpha2[i_b] + func_constraints_total(
+            i_b, qd.static(ConstraintSum.D2ELL), sap_state
+        )
+        if is_first_pass:
+            sap_state.envs.is_linesearch_active[i_b] = sap_state.envs.dell_dalpha[i_b] > 0.0
+            is_slope_roundoff = -sap_state.envs.m[i_b] < cost_tol
+            if is_slope_roundoff and is_stagnating:
+                sap_state.envs.is_active[i_b] = False
+            # When the slope is round-off, the full step is taken and the line search ends
+            if sap_state.envs.is_linesearch_active[i_b] and is_slope_roundoff:
+                sap_state.envs.is_linesearch_active[i_b] = False
+                sap_state.envs.step_size[i_b] = 1.0
+                if qd.static(sap_config.has_fem):
+                    for i_v in range(sap_state.fem_vertices.v.shape[0]):
+                        sap_state.fem_vertices.v[i_v, i_b] = (
+                            sap_state.fem_vertices.x_prev[i_v, i_b] + sap_state.fem_vertices.x[i_v, i_b]
+                        )
+                if qd.static(sap_config.has_rigid):
+                    for i_d in range(sap_state.rigid_dofs.v.shape[0]):
+                        sap_state.rigid_dofs.v[i_d, i_b] = (
+                            sap_state.rigid_dofs.x_prev[i_d, i_b] + sap_state.rigid_dofs.x[i_d, i_b]
+                        )
+            if sap_state.envs.is_linesearch_active[i_b]:
+                max_step_size = sap_info.linesearch_max_step_size[None]
+                sap_state.envs.dell_scale[i_b] = -sap_state.envs.m[i_b]
+                sap_state.envs.step_size[i_b] = qd.min(
+                    -sap_state.envs.m[i_b] / sap_state.envs.d2ell_dalpha2[i_b], max_step_size
+                )
+                sap_state.envs.alpha_min[i_b] = 0.0
+                sap_state.envs.alpha_max[i_b] = max_step_size
+                sap_state.envs.f_lower[i_b] = -1.0
+                sap_state.envs.f_upper[i_b] = sap_state.envs.dell_dalpha[i_b] / sap_state.envs.dell_scale[i_b]
+                sap_state.envs.alpha_tol[i_b] = sap_info.linesearch_ftol[None] * sap_state.envs.step_size[i_b]
+                sap_state.envs.minus_dalpha[i_b] = sap_state.envs.alpha_min[i_b] - sap_state.envs.alpha_max[i_b]
+                sap_state.envs.minus_dalpha_prev[i_b] = sap_state.envs.minus_dalpha[i_b]
+                if qd.abs(sap_state.envs.f_lower[i_b]) < sap_info.linesearch_ftol[None]:
+                    sap_state.envs.is_linesearch_active[i_b] = False
+                    sap_state.envs.step_size[i_b] = sap_state.envs.alpha_min[i_b]
+                if qd.abs(sap_state.envs.f_upper[i_b]) < sap_info.linesearch_ftol[None]:
+                    sap_state.envs.is_linesearch_active[i_b] = False
+                    sap_state.envs.step_size[i_b] = sap_state.envs.alpha_max[i_b]
         else:
-            world_columns[index] = np.asarray(value, dtype=np.float64).copy()
-
-    def _append_direct_scalar_constraints(self, handler, i_b, rigid_offset, rows, cols, values):
-        count = int(handler.n_constraints[None])
-        if count == 0:
-            return
-        batch_idx = self._direct_numpy(handler.constraints.batch_idx)[:count]
-        G = self._direct_numpy(handler.constraints.sap_info.G)[:count]
-        if isinstance(handler, RigidJointLimitConstraintHandler):
-            dof_idx = self._direct_numpy(handler.constraints.dof_idx)[:count]
-            jac = self._direct_numpy(handler.constraints.jac)[:count]
-            for i_c in range(count):
-                if int(batch_idx[i_c]) != i_b:
-                    continue
-                self._append_direct_hessian_block(
-                    rows,
-                    cols,
-                    values,
-                    [rigid_offset + int(dof_idx[i_c])],
-                    np.asarray([[jac[i_c]]], dtype=np.float64),
-                    np.asarray([[G[i_c]]], dtype=np.float64),
-                )
-            return
-
-        Jt = self._direct_numpy(handler.Jt)[:count]
-        for i_c in range(count):
-            if int(batch_idx[i_c]) != i_b:
-                continue
-            nonzero = np.flatnonzero(Jt[i_c])
-            self._append_direct_hessian_block(
-                rows,
-                cols,
-                values,
-                (rigid_offset + nonzero).tolist(),
-                Jt[i_c, nonzero][None, :],
-                np.asarray([[G[i_c]]], dtype=np.float64),
-            )
-
-    def _append_direct_contact_handler(self, handler, i_b, rigid_offset, elements, rows, cols, values):
-        count = int(handler.n_contact_pairs[None])
-        if count == 0:
-            return
-        pairs = handler.contact_pairs
-        batch_idx = self._direct_numpy(pairs.batch_idx)[:count]
-        G = self._direct_numpy(pairs.sap_info.G)[:count]
-
-        if isinstance(handler, FEMFloorTetContactHandler):
-            geom_idx = self._direct_numpy(pairs.geom_idx)[:count]
-            barycentric = self._direct_numpy(pairs.barycentric)[:count]
-            for i_p in range(count):
-                if int(batch_idx[i_p]) != i_b:
-                    continue
-                world_columns = {}
-                for local, vertex in enumerate(elements[int(geom_idx[i_p])]):
-                    for axis in range(3):
-                        value = np.zeros(3)
-                        value[axis] = barycentric[i_p, local]
-                        self._direct_accumulate_world_column(world_columns, 3 * int(vertex) + axis, value)
-                indices, jacobian = self._direct_contact_columns(world_columns, np.eye(3))
-                self._append_direct_hessian_block(rows, cols, values, indices, jacobian, G[i_p])
-            return
-
-        if isinstance(handler, FEMFloorVertContactHandler):
-            vertex_idx = self._direct_numpy(pairs.geom_idx)[:count]
-            for i_p in range(count):
-                if int(batch_idx[i_p]) != i_b:
-                    continue
-                indices = [3 * int(vertex_idx[i_p]) + axis for axis in range(3)]
-                self._append_direct_hessian_block(rows, cols, values, indices, np.eye(3), G[i_p])
-            return
-
-        if isinstance(handler, FEMSelfTetContactHandler):
-            geom_idx0 = self._direct_numpy(pairs.geom_idx0)[:count]
-            geom_idx1 = self._direct_numpy(pairs.geom_idx1)[:count]
-            barycentric0 = self._direct_numpy(pairs.barycentric0)[:count]
-            barycentric1 = self._direct_numpy(pairs.barycentric1)[:count]
-            tangent0 = self._direct_numpy(pairs.tangent0)[:count]
-            tangent1 = self._direct_numpy(pairs.tangent1)[:count]
-            normal = self._direct_numpy(pairs.normal)[:count]
-            for i_p in range(count):
-                if int(batch_idx[i_p]) != i_b:
-                    continue
-                world_columns = {}
-                for sign, geom_idx, barycentric in (
-                    (1.0, geom_idx0[i_p], barycentric0[i_p]),
-                    (-1.0, geom_idx1[i_p], barycentric1[i_p]),
-                ):
-                    for local, vertex in enumerate(elements[int(geom_idx)]):
-                        for axis in range(3):
-                            value = np.zeros(3)
-                            value[axis] = sign * barycentric[local]
-                            self._direct_accumulate_world_column(world_columns, 3 * int(vertex) + axis, value)
-                world_to_contact = np.column_stack((tangent0[i_p], tangent1[i_p], normal[i_p])).T
-                indices, jacobian = self._direct_contact_columns(world_columns, world_to_contact)
-                self._append_direct_hessian_block(rows, cols, values, indices, jacobian, G[i_p])
-            return
-
-        if isinstance(handler, RigidFEMVertexSnapHandler):
-            vertex_idx = self._direct_numpy(pairs.vertex_idx)[:count]
-            rigid_J = self._direct_numpy(handler.Jt)[:count]
-            for i_p in range(count):
-                if int(batch_idx[i_p]) != i_b:
-                    continue
-                world_columns = {}
-                vertex = int(vertex_idx[i_p])
-                for axis in range(3):
-                    value = np.zeros(3)
-                    value[axis] = 1.0
-                    self._direct_accumulate_world_column(world_columns, 3 * vertex + axis, value)
-                for dof in np.flatnonzero(np.linalg.norm(rigid_J[i_p], axis=1)):
-                    self._direct_accumulate_world_column(
-                        world_columns, rigid_offset + int(dof), -rigid_J[i_p, dof]
-                    )
-                indices, jacobian = self._direct_contact_columns(world_columns, np.eye(3))
-                self._append_direct_hessian_block(rows, cols, values, indices, jacobian, G[i_p])
-            return
-
-        if isinstance(handler, RigidFemTriTetContactHandler):
-            geom_idx = self._direct_numpy(pairs.geom_idx0)[:count]
-            weights = self._direct_numpy(pairs.mechanical_weights0)[:count]
-            link_idx = self._direct_numpy(pairs.link_idx)[:count]
-            tangent0 = self._direct_numpy(pairs.tangent0)[:count]
-            tangent1 = self._direct_numpy(pairs.tangent1)[:count]
-            normal = self._direct_numpy(pairs.normal)[:count]
-            rigid_J = self._direct_numpy(handler.J_rigid)[:count]
-            support_offsets = self._direct_numpy(handler.link_support_offsets)
-            support_dofs = self._direct_numpy(handler.link_support_dofs)
-            for i_p in range(count):
-                if int(batch_idx[i_p]) != i_b:
-                    continue
-                world_columns = {}
-                for local, vertex in enumerate(elements[int(geom_idx[i_p])]):
-                    for axis in range(3):
-                        value = np.zeros(3)
-                        value[axis] = weights[i_p, local]
-                        self._direct_accumulate_world_column(world_columns, 3 * int(vertex) + axis, value)
-                link = int(link_idx[i_p])
-                start, end = int(support_offsets[link]), int(support_offsets[link + 1])
-                for slot, support_index in enumerate(range(start, end)):
-                    dof = int(support_dofs[support_index])
-                    self._direct_accumulate_world_column(
-                        world_columns, rigid_offset + dof, -rigid_J[i_p, slot]
-                    )
-                world_to_contact = np.column_stack((tangent0[i_p], tangent1[i_p], normal[i_p])).T
-                indices, jacobian = self._direct_contact_columns(world_columns, world_to_contact)
-                self._append_direct_hessian_block(rows, cols, values, indices, jacobian, G[i_p])
-            return
-
-        if isinstance(handler, RigidContactHandler):
-            rigid_J = self._direct_numpy(handler.Jt)[:count]
-            has_contact_frame = isinstance(handler, RigidRigidContactHandler)
-            if has_contact_frame:
-                tangent0 = self._direct_numpy(pairs.tangent0)[:count]
-                tangent1 = self._direct_numpy(pairs.tangent1)[:count]
-                normal = self._direct_numpy(pairs.normal)[:count]
-            for i_p in range(count):
-                if int(batch_idx[i_p]) != i_b:
-                    continue
-                world_to_contact = (
-                    np.column_stack((tangent0[i_p], tangent1[i_p], normal[i_p])).T
-                    if has_contact_frame
-                    else np.eye(3)
-                )
-                nonzero = np.flatnonzero(np.linalg.norm(rigid_J[i_p], axis=1))
-                indices = (rigid_offset + nonzero).tolist()
-                jacobian = world_to_contact @ rigid_J[i_p, nonzero].T
-                self._append_direct_hessian_block(rows, cols, values, indices, jacobian, G[i_p])
-
-    def _sparse_direct_newton_solve(self):
-        active = self._direct_numpy(self.batch_active).astype(bool, copy=False)
-        fem_gradient = self._direct_numpy(self.fem_state_v.gradient)
-        rigid_gradient = self._direct_numpy(self.rigid_state_dof.gradient)
-        rigid_mass = self._direct_numpy(self.rigid_solver._rigid_global_info.mass_mat)
-        elements = self._direct_numpy(self.fem_solver.elements_i.el2v)
-        transfer_before_assembly = self._direct_transfer_seconds
-
-        fem_direction = np.zeros_like(fem_gradient)
-        rigid_direction = np.zeros_like(rigid_gradient)
-        assembly_wall = 0.0
-        factor_wall = 0.0
-        solve_wall = 0.0
-        rigid_offset = 3 * self.fem_solver.n_vertices
-
-        for i_b in np.flatnonzero(active):
-            assembly_start = time.perf_counter()
-            A_f = self._direct_fem_velocity_systems[int(i_b)][0]
-            M_r = sp.csc_matrix(rigid_mass[:, :, int(i_b)])
-            H = sp.block_diag((A_f, M_r), format="csc")
-            rows, cols, values = [], [], []
-            if self.rigid_solver.n_equalities > 0:
-                self._append_direct_scalar_constraints(
-                    self.equality_constraint_handler, int(i_b), rigid_offset, rows, cols, values
-                )
-            if self._enable_sap_joint_limits:
-                self._append_direct_scalar_constraints(
-                    self.joint_limit_constraint_handler, int(i_b), rigid_offset, rows, cols, values
-                )
-            for handler in self.contact_handlers:
-                self._append_direct_contact_handler(
-                    handler, int(i_b), rigid_offset, elements, rows, cols, values
-                )
-            if values:
-                H += sp.coo_matrix((values, (rows, cols)), shape=H.shape).tocsc()
-            H.sum_duplicates()
-            H.sort_indices()
-            assembly_wall += time.perf_counter() - assembly_start
-
-            factor_start = time.perf_counter()
-            factor = spla.splu(H)
-            factor_wall += time.perf_counter() - factor_start
-
-            rhs = -np.concatenate((fem_gradient[int(i_b)].reshape(-1), rigid_gradient[int(i_b)]))
-            solve_start = time.perf_counter()
-            direction = factor.solve(rhs)
-            solve_wall += time.perf_counter() - solve_start
-            fem_direction[int(i_b)] = direction[:rigid_offset].reshape(self.fem_solver.n_vertices, 3)
-            rigid_direction[int(i_b)] = direction[rigid_offset:]
-
-        transfer_during_assembly = self._direct_transfer_seconds - transfer_before_assembly
-        self._direct_assembly_seconds += max(0.0, assembly_wall - transfer_during_assembly)
-        self._direct_factor_seconds += factor_wall
-        self._direct_solve_seconds += solve_wall
-        transfer_start = time.perf_counter()
-        self.pcg_fem_state_v.x.from_numpy(np.asarray(fem_direction, dtype=gs.np_float))
-        self.pcg_rigid_state_dof.x.from_numpy(np.asarray(rigid_direction, dtype=gs.np_float))
-        self._direct_transfer_seconds += time.perf_counter() - transfer_start
-        self.batch_pcg_active.fill(False)
-        self.pcg_state.rTr.fill(0.0)
-        self.pcg_state.rTz.fill(0.0)
-
-    @qd.func
-    def compute_total_energy(
-        self,
-        i_step: qd.i32,
-        energy: qd.template(),
-        dofs_state: array_class.DofsState,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        energy.fill(0.0)
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_energy(i_step, energy)
-        if qd.static(self.rigid_solver.is_active):
-            self.compute_rigid_energy(energy, dofs_state=dofs_state, rigid_global_info=rigid_global_info)
-        # Constraint
-        if qd.static(self.rigid_solver.is_active and self.rigid_solver.n_equalities > 0):
-            self.equality_constraint_handler.compute_energy(energy)
-        if qd.static(self._enable_sap_joint_limits):
-            self.joint_limit_constraint_handler.compute_energy(energy)
-        # Contact
-        for contact in qd.static(self.contact_handlers):
-            contact.compute_energy(energy)
-
-    @qd.func
-    def compute_fem_energy(self, i_step: qd.i32, energy: qd.template()):
-        dt2 = self.fem_solver._substep_dt**2
-        damping_alpha_factor = self.fem_solver._damping_alpha * self.fem_solver._substep_dt + 1.0
-        damping_beta_factor = self.fem_solver._damping_beta / self.fem_solver._substep_dt + 1.0
-
-        # Inertia
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.fem_state_v.v_diff[i_b, i_v] = (
-                self.fem_state_v.v[i_b, i_v] - self.fem_solver.elements_v[i_step + 1, i_v, i_b].vel
-            )
-            energy[i_b] += (
-                0.5
-                * self.fem_solver.elements_v_info[i_v].mass_over_dt2
-                * self.fem_state_v.v_diff[i_b, i_v].norm_sqr()
-                * dt2
-                * damping_alpha_factor
-            )
-            if qd.static(self._use_original_momentum_objective):
-                energy[i_b] -= self._direct_fem_free_residual[i_b, i_v].dot(
-                    self.fem_state_v.v_diff[i_b, i_v]
-                )
-
-        # Elastic
-        for i_b, i_e in qd.ndrange(self._B, self.fem_solver.n_elements):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-
-            V_dt2 = self.fem_solver.elements_i[i_e].V * dt2
-            B = self.fem_solver.elements_i[i_e].B
-            S = qd.Matrix.zero(gs.qd_float, 4, 3)
-            S[:3, :] = B
-            S[3, :] = -B[0, :] - B[1, :] - B[2, :]
-            i_vs = self.fem_solver.elements_i[i_e].el2v
-
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                for i in qd.static(range(4)):
-                    if self.fem_solver.vertex_constraints.is_constrained[i_vs[i], i_b]:
-                        S[i, :] = qd.Vector.zero(gs.qd_float, 3)
-
-            p9, H9_p9 = self.compute_elastic_products(i_b, i_e, S, i_vs, self.fem_state_v.v_diff)
-            energy[i_b] += 0.5 * p9.dot(H9_p9) * damping_beta_factor * V_dt2
-
-    @qd.func
-    def compute_rigid_energy(
-        self, energy: qd.template(), dofs_state: array_class.DofsState, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        # Kinetic energy
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.rigid_state_dof.v_diff[i_b, i_d] = self.rigid_state_dof.v[i_b, i_d] - dofs_state.vel[i_d, i_b]
-        self.compute_rigid_mass_mat_vec_product(
-            self.rigid_state_dof.v_diff,
-            self.rigid_state_dof.mass_v_diff,
-            self.batch_linesearch_active,
-            rigid_global_info=rigid_global_info,
-        )
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            energy[i_b] += 0.5 * self.rigid_state_dof.v_diff[i_b, i_d] * self.rigid_state_dof.mass_v_diff[i_b, i_d]
-
-    @qd.kernel
-    def init_exact_linesearch(
-        self, i_step: qd.i32, dofs_state: array_class.DofsState, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        self._func_init_linesearch(self._linesearch_max_step_size)
-        self.compute_total_energy(
-            i_step, self.linesearch_state.prev_energy, dofs_state=dofs_state, rigid_global_info=rigid_global_info
-        )
-        self.prepare_search_direction_data(rigid_global_info=rigid_global_info)
-        self.update_velocity_linesearch()
-        self.compute_line_energy_gradient_hessian(i_step, dofs_state=dofs_state)
-        self.check_initial_exact_linesearch_convergence()
-        self.init_newton_linesearch()
-
-    @qd.func
-    def init_newton_linesearch(self):
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state[i_b].dell_scale = -self.linesearch_state[i_b].m
-            self.linesearch_state[i_b].step_size = qd.min(
-                -self.linesearch_state[i_b].m / self.linesearch_state[i_b].d2ell_dalpha2, self._linesearch_max_step_size
-            )
-            self.linesearch_state[i_b].alpha_min = 0.0
-            self.linesearch_state[i_b].alpha_max = self._linesearch_max_step_size
-            self.linesearch_state[i_b].f_lower = -1.0
-            self.linesearch_state[i_b].f_upper = (
-                self.linesearch_state[i_b].dell_dalpha / self.linesearch_state[i_b].dell_scale
-            )
-            self.linesearch_state[i_b].alpha_tol = self._linesearch_ftol * self.linesearch_state[i_b].step_size
-            self.linesearch_state[i_b].minus_dalpha = (
-                self.linesearch_state[i_b].alpha_min - self.linesearch_state[i_b].alpha_max
-            )
-            self.linesearch_state[i_b].minus_dalpha_prev = self.linesearch_state[i_b].minus_dalpha
-            if qd.abs(self.linesearch_state[i_b].f_lower) < self._linesearch_ftol:
-                self.batch_linesearch_active[i_b] = False
-                self.linesearch_state[i_b].step_size = self.linesearch_state[i_b].alpha_min
-            if qd.abs(self.linesearch_state[i_b].f_upper) < self._linesearch_ftol:
-                self.batch_linesearch_active[i_b] = False
-                self.linesearch_state[i_b].step_size = self.linesearch_state[i_b].alpha_max
-
-    @qd.func
-    def compute_line_energy_gradient_hessian(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        self.init_linesearch_energy_gradient_hessian()
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_energy_alpha(i_step, self.linesearch_state.energy)
-            self.compute_fem_gradient_alpha(i_step)
-
-        if qd.static(self.rigid_solver.is_active):
-            self.compute_rigid_energy_alpha(self.linesearch_state.energy, dofs_state=dofs_state)
-            self.compute_rigid_gradient_alpha(dofs_state=dofs_state)
-        # Constraint
-        if qd.static(self.rigid_solver.is_active and self.rigid_solver.n_equalities > 0):
-            self.equality_constraint_handler.compute_energy_gamma_G()
-            self.equality_constraint_handler.update_gradient_hessian_alpha()
-        if qd.static(self._enable_sap_joint_limits):
-            self.joint_limit_constraint_handler.compute_energy_gamma_G()
-            self.joint_limit_constraint_handler.update_gradient_hessian_alpha()
-        # Contact
-        for contact in qd.static(self.contact_handlers):
-            contact.compute_energy_gamma_G()
-            contact.update_gradient_hessian_alpha()
-
-    @qd.func
-    def init_linesearch_energy_gradient_hessian(self):
-        energy = qd.static(self.linesearch_state.energy)
-        alpha = qd.static(self.linesearch_state.step_size)
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-
-            # energy
-            energy[i_b] = (
-                self.linesearch_state.prev_energy[i_b]
-                + 0.5 * alpha[i_b] ** 2 * self.linesearch_state[i_b].d2ellA_dalpha2
-            )
-
-            # gradient
-            self.linesearch_state[i_b].dell_dalpha = 0.0
-
-            # hessian
-            self.linesearch_state.d2ell_dalpha2[i_b] = self.linesearch_state.d2ellA_dalpha2[i_b]
-
-    @qd.func
-    def compute_fem_gradient_alpha(self, i_step: qd.i32):
-        dp = qd.static(self.linesearch_fem_state_v.dp)
-        v = qd.static(self.fem_state_v.v)
-        v_star = qd.static(self.fem_solver.elements_v.vel)
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state.dell_dalpha[i_b] += dp[i_b, i_v].dot(v[i_b, i_v] - v_star[i_step + 1, i_v, i_b])
-            if qd.static(self._use_original_momentum_objective):
-                self.linesearch_state.dell_dalpha[i_b] -= self.pcg_fem_state_v[i_b, i_v].x.dot(
-                    self._direct_fem_free_residual[i_b, i_v]
-                )
-
-    @qd.func
-    def compute_rigid_gradient_alpha(self, dofs_state: array_class.DofsState):
-        dp = qd.static(self.linesearch_rigid_state_dof.dp)
-        v = qd.static(self.rigid_state_dof.v)
-        v_star = qd.static(dofs_state.vel)
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state.dell_dalpha[i_b] += dp[i_b, i_d] * (v[i_b, i_d] - v_star[i_d, i_b])
-
-    @qd.func
-    def compute_fem_energy_alpha(self, i_step: qd.i32, energy: qd.template()):
-        alpha = qd.static(self.linesearch_state.step_size)
-        dp = qd.static(self.linesearch_fem_state_v.dp)
-        v = qd.static(self.fem_state_v.v)
-        v_star = qd.static(self.fem_solver.elements_v.vel)
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            energy[i_b] += alpha[i_b] * dp[i_b, i_v].dot(v[i_b, i_v] - v_star[i_step + 1, i_v, i_b])
-            if qd.static(self._use_original_momentum_objective):
-                energy[i_b] -= alpha[i_b] * self.pcg_fem_state_v[i_b, i_v].x.dot(
-                    self._direct_fem_free_residual[i_b, i_v]
-                )
-
-    @qd.func
-    def compute_rigid_energy_alpha(self, energy: qd.template(), dofs_state: array_class.DofsState):
-        alpha = qd.static(self.linesearch_state.step_size)
-        dp = qd.static(self.linesearch_rigid_state_dof.dp)
-        v = qd.static(self.rigid_state_dof.v)
-        v_star = qd.static(dofs_state.vel)
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            energy[i_b] += alpha[i_b] * dp[i_b, i_d] * (v[i_b, i_d] - v_star[i_d, i_b])
-
-    @qd.func
-    def prepare_search_direction_data(self, rigid_global_info: array_class.RigidGlobalInfo):
-        if qd.static(self.fem_solver.is_active):
-            self.prepare_fem_search_direction_data()
-        if qd.static(self.rigid_solver.is_active):
-            self.prepare_rigid_search_direction_data(rigid_global_info=rigid_global_info)
-        # Constraint
-        if qd.static(self.rigid_solver.is_active and self.rigid_solver.n_equalities > 0):
-            self.equality_constraint_handler.prepare_search_direction_data()
-        if qd.static(self._enable_sap_joint_limits):
-            self.joint_limit_constraint_handler.prepare_search_direction_data()
-        # Contact
-        for contact in qd.static(self.contact_handlers):
-            contact.prepare_search_direction_data()
-        self.compute_d2ellA_dalpha2()
-
-    @qd.func
-    def compute_d2ellA_dalpha2(self):
-        for i_b in qd.ndrange(self._B):
-            self.linesearch_state[i_b].d2ellA_dalpha2 = 0.0
-        if qd.static(self.fem_solver.is_active):
-            self.compute_fem_d2ellA_dalpha2()
-        if qd.static(self.rigid_solver.is_active):
-            self.compute_rigid_d2ellA_dalpha2()
-
-    @qd.func
-    def compute_fem_d2ellA_dalpha2(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state[i_b].d2ellA_dalpha2 += self.pcg_fem_state_v[i_b, i_v].x.dot(
-                self.linesearch_fem_state_v[i_b, i_v].dp
-            )
-
-    @qd.func
-    def compute_rigid_d2ellA_dalpha2(self):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state[i_b].d2ellA_dalpha2 += (
-                self.pcg_rigid_state_dof[i_b, i_d].x * self.linesearch_rigid_state_dof[i_b, i_d].dp
-            )
-
-    @qd.func
-    def prepare_fem_search_direction_data(self):
-        self.compute_fem_matrix_vector_product(
-            self.pcg_fem_state_v.x, self.linesearch_fem_state_v.dp, self.batch_linesearch_active
-        )
-
-    @qd.func
-    def prepare_rigid_search_direction_data(self, rigid_global_info: array_class.RigidGlobalInfo):
-        self.compute_rigid_mass_mat_vec_product(
-            self.pcg_rigid_state_dof.x,
-            self.linesearch_rigid_state_dof.dp,
-            self.batch_linesearch_active,
-            rigid_global_info=rigid_global_info,
-        )
-
-    @qd.func
-    def _func_init_linesearch(self, step_size: float):
-        for i_b in qd.ndrange(self._B):
-            self.batch_linesearch_active[i_b] = self.batch_active[i_b]
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state[i_b].step_size = step_size
-            self.linesearch_state[i_b].m = 0.0
-
-        if qd.static(self.fem_solver.is_active):
-            self._func_init_fem_linesearch()
-        if qd.static(self.rigid_solver.is_active):
-            self._func_init_rigid_linesearch()
-
-    @qd.func
-    def _func_init_fem_linesearch(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state[i_b].m += self.pcg_fem_state_v[i_b, i_v].x.dot(self.fem_state_v.gradient[i_b, i_v])
-            self.linesearch_fem_state_v[i_b, i_v].x_prev = self.fem_state_v.v[i_b, i_v]
-
-    @qd.func
-    def _func_init_rigid_linesearch(self):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state[i_b].m += (
-                self.pcg_rigid_state_dof[i_b, i_d].x * self.rigid_state_dof.gradient[i_b, i_d]
-            )
-            self.linesearch_rigid_state_dof[i_b, i_d].x_prev = self.rigid_state_dof.v[i_b, i_d]
-
-    @qd.func
-    def check_initial_exact_linesearch_convergence(self):
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.batch_linesearch_active[i_b] = self.linesearch_state[i_b].dell_dalpha > 0.0
-
-        if qd.static(self.fem_solver.is_active):
-            self.update_initial_fem_state()
-        if qd.static(self.rigid_solver.is_active):
-            self.update_initial_rigid_state()
-
-        if qd.static(not self._use_original_momentum_objective):
-            # When tolerance is small but gradient norm is small, take step 1.0 and end, this is a rare case,
-            # directly copied from Drake.
-            for i_b in range(self._B):
-                if not self.batch_linesearch_active[i_b]:
-                    continue
-                err_threshold = (
-                    self._sap_convergence_atol + self._sap_convergence_rtol * self.linesearch_state[i_b].prev_energy
-                )
-                if -self.linesearch_state[i_b].m < err_threshold:
-                    self.batch_linesearch_active[i_b] = False
-                    self.linesearch_state[i_b].step_size = 1.0
-
-    @qd.func
-    def update_initial_fem_state(self):
-        if qd.static(not self._use_original_momentum_objective):
-            for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-                if not self.batch_linesearch_active[i_b]:
-                    continue
-                err_threshold = (
-                    self._sap_convergence_atol
-                    + self._sap_convergence_rtol * self.linesearch_state[i_b].prev_energy
-                )
-                if -self.linesearch_state[i_b].m < err_threshold:
-                    self.fem_state_v.v[i_b, i_v] = (
-                        self.linesearch_fem_state_v[i_b, i_v].x_prev + self.pcg_fem_state_v[i_b, i_v].x
-                    )
-
-    @qd.func
-    def update_initial_rigid_state(self):
-        if qd.static(not self._use_original_momentum_objective):
-            for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-                if not self.batch_linesearch_active[i_b]:
-                    continue
-                err_threshold = (
-                    self._sap_convergence_atol
-                    + self._sap_convergence_rtol * self.linesearch_state[i_b].prev_energy
-                )
-                if -self.linesearch_state[i_b].m < err_threshold:
-                    self.rigid_state_dof.v[i_b, i_d] = (
-                        self.linesearch_rigid_state_dof[i_b, i_d].x_prev + self.pcg_rigid_state_dof[i_b, i_d].x
-                    )
-
-    def one_linesearch_iter(self, i_step: qd.i32):
-        self.update_velocity_linesearch()
-        self.compute_total_energy(i_step, self.linesearch_state.energy)
-        self.check_linesearch_convergence()
-
-    @qd.func
-    def update_velocity_linesearch(self):
-        if qd.static(self.fem_solver.is_active):
-            self.update_fem_velocity_linesearch()
-        if qd.static(self.rigid_solver.is_active):
-            self.update_rigid_velocity_linesearch()
-
-    @qd.func
-    def update_fem_velocity_linesearch(self):
-        for i_b, i_v in qd.ndrange(self._B, self.fem_solver.n_vertices):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.fem_state_v.v[i_b, i_v] = (
-                self.linesearch_fem_state_v[i_b, i_v].x_prev
-                + self.linesearch_state[i_b].step_size * self.pcg_fem_state_v[i_b, i_v].x
-            )
-
-    @qd.func
-    def update_rigid_velocity_linesearch(self):
-        for i_b, i_d in qd.ndrange(self._B, self.rigid_solver.n_dofs):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.rigid_state_dof.v[i_b, i_d] = (
-                self.linesearch_rigid_state_dof[i_b, i_d].x_prev
-                + self.linesearch_state[i_b].step_size * self.pcg_rigid_state_dof[i_b, i_d].x
-            )
-
-    def exact_linesearch(self, i_step: qd.i32):
-        """
-        Note
-        ------
-        Exact line search using rtsafe
-        https://github.com/RobotLocomotion/drake/blob/master/multibody/contact_solvers/sap/sap_solver.h#L393
-        """
-        self.init_exact_linesearch(
-            i_step, dofs_state=self.rigid_solver.dofs_state, rigid_global_info=self.rigid_solver._rigid_global_info
-        )
-        for i in range(self._n_linesearch_iterations):
-            self.one_exact_linesearch_iter(i_step, dofs_state=self.rigid_solver.dofs_state)
-
-    @qd.kernel
-    def one_exact_linesearch_iter(self, i_step: qd.i32, dofs_state: array_class.DofsState):
-        self.update_velocity_linesearch()
-        self.compute_line_energy_gradient_hessian(i_step, dofs_state=dofs_state)
-        self.compute_f_df_bracket()
-        self.find_next_step_size()
-
-    @qd.func
-    def compute_f_df_bracket(self):
-        """
-        Compute the function (derivative of total energy) value and its derivative to alpha.
-        Update the bracket for the next step size.
-
-        The bracket is defined by [alpha_min, alpha_max] which is the range that contains the root of df/dalpha = 0.
-        """
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_linesearch_active[i_b]:
-                continue
-            self.linesearch_state[i_b].f = (
-                self.linesearch_state[i_b].dell_dalpha / self.linesearch_state[i_b].dell_scale
-            )
-            self.linesearch_state[i_b].df = (
-                self.linesearch_state[i_b].d2ell_dalpha2 / self.linesearch_state[i_b].dell_scale
-            )
-            if qd.math.sign(self.linesearch_state[i_b].f) != qd.math.sign(self.linesearch_state[i_b].f_upper):
-                self.linesearch_state[i_b].alpha_min = self.linesearch_state[i_b].step_size
-                self.linesearch_state[i_b].f_lower = self.linesearch_state[i_b].f
+            sap_state.envs.f[i_b] = sap_state.envs.dell_dalpha[i_b] / sap_state.envs.dell_scale[i_b]
+            sap_state.envs.df[i_b] = sap_state.envs.d2ell_dalpha2[i_b] / sap_state.envs.dell_scale[i_b]
+            if qd.math.sign(sap_state.envs.f[i_b]) != qd.math.sign(sap_state.envs.f_upper[i_b]):
+                sap_state.envs.alpha_min[i_b] = sap_state.envs.step_size[i_b]
+                sap_state.envs.f_lower[i_b] = sap_state.envs.f[i_b]
             else:
-                self.linesearch_state[i_b].alpha_max = self.linesearch_state[i_b].step_size
-                self.linesearch_state[i_b].f_upper = self.linesearch_state[i_b].f
-            if qd.abs(self.linesearch_state[i_b].f) < self._linesearch_ftol:
-                self.batch_linesearch_active[i_b] = False
-
-    @qd.func
-    def find_next_step_size(self):
-        for i_b in qd.ndrange(self._B):
-            if not self.batch_linesearch_active[i_b]:
+                sap_state.envs.alpha_max[i_b] = sap_state.envs.step_size[i_b]
+                sap_state.envs.f_upper[i_b] = sap_state.envs.f[i_b]
+            if qd.abs(sap_state.envs.f[i_b]) < sap_info.linesearch_ftol[None]:
+                sap_state.envs.is_linesearch_active[i_b] = False
                 continue
-            newton_is_slow = 2.0 * qd.abs(self.linesearch_state[i_b].f) > qd.abs(
-                self.linesearch_state[i_b].minus_dalpha_prev * self.linesearch_state[i_b].df
+
+            is_newton_slow = 2.0 * qd.abs(sap_state.envs.f[i_b]) > qd.abs(
+                sap_state.envs.minus_dalpha_prev[i_b] * sap_state.envs.df[i_b]
             )
-            self.linesearch_state[i_b].minus_dalpha_prev = self.linesearch_state[i_b].minus_dalpha
-            if newton_is_slow:
-                # bisect
-                self.linesearch_state[i_b].minus_dalpha = 0.5 * (
-                    self.linesearch_state[i_b].alpha_min - self.linesearch_state[i_b].alpha_max
+            sap_state.envs.minus_dalpha_prev[i_b] = sap_state.envs.minus_dalpha[i_b]
+            is_bisected = is_newton_slow
+            if not is_newton_slow:
+                # Newton
+                sap_state.envs.minus_dalpha[i_b] = sap_state.envs.f[i_b] / sap_state.envs.df[i_b]
+                sap_state.envs.step_size[i_b] = sap_state.envs.step_size[i_b] - sap_state.envs.minus_dalpha[i_b]
+                is_bisected = (
+                    sap_state.envs.step_size[i_b] <= sap_state.envs.alpha_min[i_b]
+                    or sap_state.envs.step_size[i_b] >= sap_state.envs.alpha_max[i_b]
                 )
-                self.linesearch_state[i_b].step_size = (
-                    self.linesearch_state[i_b].alpha_min - self.linesearch_state[i_b].minus_dalpha
-                )
-            else:
-                # newton
-                self.linesearch_state[i_b].minus_dalpha = self.linesearch_state[i_b].f / self.linesearch_state[i_b].df
-                self.linesearch_state[i_b].step_size = (
-                    self.linesearch_state[i_b].step_size - self.linesearch_state[i_b].minus_dalpha
-                )
-                if (
-                    self.linesearch_state[i_b].step_size <= self.linesearch_state[i_b].alpha_min
-                    or self.linesearch_state[i_b].step_size >= self.linesearch_state[i_b].alpha_max
-                ):
-                    # bisect
-                    self.linesearch_state[i_b].minus_dalpha = 0.5 * (
-                        self.linesearch_state[i_b].alpha_min - self.linesearch_state[i_b].alpha_max
-                    )
-                    self.linesearch_state[i_b].step_size = (
-                        self.linesearch_state[i_b].alpha_min - self.linesearch_state[i_b].minus_dalpha
-                    )
-            if qd.abs(self.linesearch_state[i_b].minus_dalpha) < self.linesearch_state[i_b].alpha_tol:
-                self.batch_linesearch_active[i_b] = False
-
-    # ------------------------------------------------------------------------------------
-    # ----------------------------------- Properties -------------------------------------
-    # ------------------------------------------------------------------------------------
-    @property
-    def active_solvers(self):
-        """All the active solvers managed by the scene's simulator."""
-        return self.sim.active_solvers
+            if is_bisected:
+                sap_state.envs.minus_dalpha[i_b] = 0.5 * (sap_state.envs.alpha_min[i_b] - sap_state.envs.alpha_max[i_b])
+                sap_state.envs.step_size[i_b] = sap_state.envs.alpha_min[i_b] - sap_state.envs.minus_dalpha[i_b]
+            if qd.abs(sap_state.envs.minus_dalpha[i_b]) < sap_state.envs.alpha_tol[i_b]:
+                sap_state.envs.is_linesearch_active[i_b] = False
+        if sap_state.envs.is_linesearch_active[i_b]:
+            if qd.static(sap_config.enable_completed_solver_health):
+                if sap_state.loops.n_linesearch_next[()] == 0:
+                    sap_state.envs.health_linesearch_exhausted[i_b] = True
+            linesearch_counter[()] = sap_state.loops.n_linesearch_next[()]
 
 
-@qd.data_oriented
-class BaseConstraintHandler(RBC):
+# ------------------------------------------------------------------------------------
+# ------------------------------------ Handlers --------------------------------------
+# ------------------------------------------------------------------------------------
+# Every constraint of the solve, a contact pair or an equality constraint, runs the operations of the solve through the
+# 'compute_solve_op' of its handler (see func_compute_constraints), the FEM vertices and the rigid links it acts on
+# gathering its impulse in their fixed order (see func_gather_fem_vertex and func_compute_link_wrench).
+
+
+class DelassusRegularizationMixin:
+    """The regularization of the constraints of a handler from their Delassus operator.
+
+    The handler computes the Delassus operator of a constraint with `compute_delassus`, the kinematic chains of its
+    rigid sides in the storage the configuration picks (see ChainStorage), and sets the regularization of the constraint
+    from it with `regularize`.
     """
-    Base class for constraint handling in SAPCoupler.
-    """
-
-    def __init__(
-        self,
-        simulator: "Simulator",
-        stiffness: float = 1e8,
-        beta: float = 0.1,
-    ) -> None:
-        self.sim = simulator
-        self.stiffness = stiffness
-        self.beta = beta
-        self._B = simulator._B
-        self.coupler = simulator.coupler
-        self.sap_constraint_info_type = qd.types.struct(
-            k=gs.qd_float,  # constraint stiffness
-            R=gs.qd_float,  # Regularization
-            R_inv=gs.qd_float,  # Inverse of R
-            v_hat=gs.qd_float,  # Stablization velocity
-            energy=gs.qd_float,  # energy
-            gamma=gs.qd_float,  # contact impulse
-            G=gs.qd_float,  # Hessian matrix
-            dvc=gs.qd_float,  # change in constraint velocity
-        )
-
-    @qd.func
-    def compute_constraint_regularization(self, sap_info, i_c, w_rms, time_step):
-        beta_factor = self.beta**2 / (4.0 * qd.math.pi**2)
-        dt2 = time_step**2
-        k = sap_info[i_c].k
-        R = max(beta_factor * w_rms, 1.0 / (dt2 * k))
-        sap_info[i_c].R = R
-        sap_info[i_c].R_inv = 1.0 / R
-
-    @qd.func
-    def compute_constraint_gamma_G(self, sap_info, i_c, vc):
-        y = (sap_info[i_c].v_hat - vc) * sap_info[i_c].R_inv
-        sap_info[i_c].gamma = y
-        sap_info[i_c].G = sap_info[i_c].R_inv
-
-    @qd.func
-    def compute_energy(self, energy: qd.template()):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            i_b = constraints[i_c].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                vc = self.compute_vc(i_c)
-                self.compute_constraint_energy(sap_info, i_c, vc)
-                energy[i_b] += sap_info[i_c].energy
-
-    @qd.func
-    def compute_constraint_energy(self, sap_info, i_c, vc):
-        y = (sap_info[i_c].v_hat - vc) * sap_info[i_c].R_inv
-        sap_info[i_c].energy = 0.5 * y**2 * sap_info[i_c].R
-
-
-@qd.data_oriented
-class RigidConstraintHandler(BaseConstraintHandler):
-    """
-    Rigid body constraints in SAPCoupler. Currently only support joint equality constraints.
-    """
-
-    def __init__(
-        self,
-        simulator: "Simulator",
-        stiffness: float = 1e8,
-        beta: float = 0.1,
-    ) -> None:
-        super().__init__(simulator, stiffness, beta)
-        self.rigid_solver = simulator.rigid_solver
-        self.constraint_solver = simulator.rigid_solver.constraint_solver
-        self.max_constraints = simulator.rigid_solver.n_equalities * self._B
-        self.n_constraints = qd.field(gs.qd_int, shape=())
-        self.constraint_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            i_dof1=gs.qd_int,  # index of the first DOF in the constraint
-            i_dof2=gs.qd_int,  # index of the second DOF in the constraint
-            sap_info=self.sap_constraint_info_type,  # SAP info for the constraint
-        )
-        self.constraints = self.constraint_type.field(shape=(self.max_constraints,))
-        self.Jt = qd.field(gs.qd_float, shape=(self.max_constraints, self.rigid_solver.n_dofs))
-        self.M_inv_Jt = qd.field(gs.qd_float, shape=(self.max_constraints, self.rigid_solver.n_dofs))
-        self.W = qd.field(gs.qd_float, shape=(self.max_constraints,))
-
-    @qd.kernel
-    def build_constraints(
-        self,
-        equalities_info: array_class.EqualitiesInfo,
-        joints_info: array_class.JointsInfo,
-        static_rigid_sim_config: qd.template(),
-    ):
-        self.n_constraints[None] = 0
-        self.Jt.fill(0.0)
-        # TODO: Maybe support different constraints for each batch in the future.
-        # For now all batches have the same constraints.
-        dt2 = self.sim._substep_dt**2
-        for i_b, i_e in qd.ndrange(self._B, self.rigid_solver.n_equalities):
-            if equalities_info.eq_type[i_e, i_b] == gs.EQUALITY_TYPE.JOINT:
-                i_c = qd.atomic_add(self.n_constraints[None], 1)
-                self.constraints[i_c].batch_idx = i_b
-                I_joint1 = (
-                    [equalities_info.eq_obj1id[i_e, i_b], i_b]
-                    if qd.static(static_rigid_sim_config.batch_joints_info)
-                    else equalities_info.eq_obj1id[i_e, i_b]
-                )
-                I_joint2 = (
-                    [equalities_info.eq_obj2id[i_e, i_b], i_b]
-                    if qd.static(static_rigid_sim_config.batch_joints_info)
-                    else equalities_info.eq_obj2id[i_e, i_b]
-                )
-                i_dof1 = joints_info.dof_start[I_joint1]
-                i_dof2 = joints_info.dof_start[I_joint2]
-                self.constraints[i_c].i_dof1 = i_dof1
-                self.constraints[i_c].i_dof2 = i_dof2
-                self.constraints[i_c].sap_info.k = self.stiffness
-                self.constraints[i_c].sap_info.R_inv = dt2 * self.stiffness
-                self.constraints[i_c].sap_info.R = 1.0 / self.constraints[i_c].sap_info.R_inv
-                self.constraints[i_c].sap_info.v_hat = 0.0
-                self.Jt[i_c, i_dof1] = 1.0
-                self.Jt[i_c, i_dof2] = -1.0
-
-    @qd.func
-    def compute_regularization(self, dofs_state: array_class.DofsState):
-        dt_inv = 1.0 / self.sim._substep_dt
-        q = qd.static(dofs_state.pos)
-        sap_info = qd.static(self.constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            i_b = self.constraints[i_c].batch_idx
-            g0 = q[self.constraints[i_c].i_dof1, i_b] - q[self.constraints[i_c].i_dof2, i_b]
-            self.constraints[i_c].sap_info.v_hat = -g0 * dt_inv
-            W = self.compute_delassus(i_c)
-            self.compute_constraint_regularization(sap_info, i_c, W, self.sim._substep_dt)
-
-    @qd.func
-    def compute_delassus_world_frame(
-        self,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        self.coupler.rigid_solve_jacobian(
-            self.Jt,
-            self.M_inv_Jt,
-            self.n_constraints[None],
-            self.constraints.batch_idx,
-            1,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
-        )
-        self.W.fill(0.0)
-        for i_c, i_d in qd.ndrange(self.n_constraints[None], self.rigid_solver.n_dofs):
-            self.W[i_c] += self.M_inv_Jt[i_c, i_d] * self.Jt[i_c, i_d]
-
-    @qd.func
-    def compute_delassus(self, i_c):
-        return self.W[i_c]
-
-    @qd.func
-    def compute_Jx(self, i_c, x):
-        i_b = self.constraints[i_c].batch_idx
-        i_dof1 = self.constraints[i_c].i_dof1
-        i_dof2 = self.constraints[i_c].i_dof2
-        return x[i_b, i_dof1] - x[i_b, i_dof2]
-
-    @qd.func
-    def add_Jt_x(self, y, i_c, x):
-        i_b = self.constraints[i_c].batch_idx
-        i_dof1 = self.constraints[i_c].i_dof1
-        i_dof2 = self.constraints[i_c].i_dof2
-        y[i_b, i_dof1] += x
-        y[i_b, i_dof2] -= x
-
-    @qd.func
-    def compute_vc(self, i_c):
-        return self.compute_Jx(i_c, self.coupler.rigid_state_dof.v)
-
-    @qd.func
-    def compute_gradient_hessian_diag(self):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            vc = self.compute_vc(i_c)
-            self.compute_constraint_gamma_G(sap_info, i_c, vc)
-            self.add_Jt_x(self.coupler.rigid_state_dof.gradient, i_c, -sap_info[i_c].gamma)
-            self.add_Jt_x(self.coupler.rigid_state_dof.impulse, i_c, sap_info[i_c].gamma)
-
-    @qd.func
-    def compute_Ap(self):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            # Jt @ G @ J @ p
-            x = self.compute_Jx(i_c, self.coupler.pcg_rigid_state_dof.p)
-            x = sap_info[i_c].G * x
-            self.add_Jt_x(self.coupler.pcg_rigid_state_dof.Ap, i_c, x)
-
-    @qd.func
-    def prepare_search_direction_data(self):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            i_b = constraints[i_c].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                sap_info[i_c].dvc = self.compute_Jx(i_c, self.coupler.pcg_rigid_state_dof.x)
-
-    @qd.func
-    def compute_energy_gamma_G(self):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            vc = self.compute_vc(i_c)
-            self.compute_constraint_energy_gamma_G(sap_info, i_c, vc)
-
-    @qd.func
-    def compute_constraint_energy_gamma_G(self, sap_info, i_c, vc):
-        self.compute_constraint_gamma_G(sap_info, i_c, vc)
-        sap_info[i_c].energy = 0.5 * sap_info[i_c].gamma ** 2 * sap_info[i_c].R
-
-    @qd.func
-    def update_gradient_hessian_alpha(self):
-        dvc = qd.static(self.constraints.sap_info.dvc)
-        gamma = qd.static(self.constraints.sap_info.gamma)
-        G = qd.static(self.constraints.sap_info.G)
-        for i_c in qd.ndrange(self.n_constraints[None]):
-            i_b = self.constraints[i_c].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                self.coupler.linesearch_state.dell_dalpha[i_b] -= dvc[i_c] * gamma[i_c]
-                self.coupler.linesearch_state.d2ell_dalpha2[i_b] += dvc[i_c] ** 2 * G[i_c]
-
-
-@qd.data_oriented
-class RigidJointLimitConstraintHandler(BaseConstraintHandler):
-    """One-dimensional unilateral joint limits in the coupled SAP solve."""
-
-    def __init__(
-        self,
-        simulator: "Simulator",
-    ) -> None:
-        super().__init__(simulator, stiffness=1.0e12, beta=0.1)
-        self.rigid_solver = self.sim.rigid_solver
-        self.max_constraints = 2 * self._B * self.rigid_solver.n_dofs
-        self.n_constraints = qd.field(gs.qd_int, shape=())
-        self.constraint_type = qd.types.struct(
-            batch_idx=gs.qd_int,
-            dof_idx=gs.qd_int,
-            jac=gs.qd_float,
-            gap=gs.qd_float,
-            sap_info=self.sap_constraint_info_type,
-        )
-        self.constraints = self.constraint_type.field(shape=(self.max_constraints,))
-        self.Jt = qd.field(gs.qd_float, shape=(self.max_constraints, self.rigid_solver.n_dofs))
-        self.M_inv_Jt = qd.field(gs.qd_float, shape=(self.max_constraints, self.rigid_solver.n_dofs))
-        self.W = qd.field(gs.qd_float, shape=(self.max_constraints,))
-
-    @qd.kernel
-    def refresh_constraints(
-        self,
-        links_info: array_class.LinksInfo,
-        joints_info: array_class.JointsInfo,
-        dofs_info: array_class.DofsInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-        static_rigid_sim_config: qd.template(),
-    ):
-        self.n_constraints[None] = 0
-        self.Jt.fill(0.0)
-        dt = self.sim._substep_dt
-        for i_b in range(self._B):
-            for i_l in range(links_info.root_idx.shape[0]):
-                I_l = [i_l, i_b] if qd.static(static_rigid_sim_config.batch_links_info) else i_l
-                for i_j in range(links_info.joint_start[I_l], links_info.joint_end[I_l]):
-                    I_j = [i_j, i_b] if qd.static(static_rigid_sim_config.batch_joints_info) else i_j
-                    joint_type = joints_info.type[I_j]
-                    if joint_type == gs.JOINT_TYPE.REVOLUTE or joint_type == gs.JOINT_TYPE.PRISMATIC:
-                        i_q = joints_info.q_start[I_j]
-                        i_d = joints_info.dof_start[I_j]
-                        I_d = [i_d, i_b] if qd.static(static_rigid_sim_config.batch_dofs_info) else i_d
-                        dof_limit = dofs_info.limit[I_d]
-                        q = rigid_global_info.qpos[i_q, i_b]
-
-                        if not qd.math.isinf(dof_limit[0]):
-                            i_c = qd.atomic_add(self.n_constraints[None], 1)
-                            gap = q - dof_limit[0]
-                            self.constraints[i_c].batch_idx = i_b
-                            self.constraints[i_c].dof_idx = i_d
-                            self.constraints[i_c].jac = 1.0
-                            self.constraints[i_c].gap = gap
-                            self.constraints[i_c].sap_info.k = self.stiffness
-                            self.constraints[i_c].sap_info.v_hat = -gap / (dt + dt)
-                            self.Jt[i_c, i_d] = 1.0
-
-                        if not qd.math.isinf(dof_limit[1]):
-                            i_c = qd.atomic_add(self.n_constraints[None], 1)
-                            gap = dof_limit[1] - q
-                            self.constraints[i_c].batch_idx = i_b
-                            self.constraints[i_c].dof_idx = i_d
-                            self.constraints[i_c].jac = -1.0
-                            self.constraints[i_c].gap = gap
-                            self.constraints[i_c].sap_info.k = self.stiffness
-                            self.constraints[i_c].sap_info.v_hat = -gap / (dt + dt)
-                            self.Jt[i_c, i_d] = -1.0
-
-    @qd.kernel
-    def compute_activity(self, dofs_state: array_class.DofsState) -> bool:
-        has_active = 0
-        for i_c in range(self.n_constraints[None]):
-            i_b = self.constraints[i_c].batch_idx
-            i_d = self.constraints[i_c].dof_idx
-            vc = self.constraints[i_c].jac * dofs_state.vel[i_d, i_b]
-            has_active = max(has_active, 1 if self.constraints[i_c].sap_info.v_hat - vc > 0.0 else 0)
-        return has_active > 0
 
     @qd.func
     def compute_regularization(
         self,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        sap_state: SAPState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        rigid_info: RigidInfo,
+        sap_info: SAPInfo,
+        sap_config: qd.template(),
     ):
-        self.compute_delassus_world_frame(entities_info=entities_info, rigid_global_info=rigid_global_info)
-        dt = self.sim._substep_dt
-        beta_factor = self.beta**2 / (4.0 * qd.math.pi**2)
-        sap_info = qd.static(self.constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            R = max(beta_factor * self.W[i_c], 1.0 / (dt * sap_info[i_c].k * (dt + dt)))
-            sap_info[i_c].R = R
-            sap_info[i_c].R_inv = 1.0 / R
+        """Compute the regularization of every constraint of the handler from its Delassus operator."""
+        # A handler without rigid side reads no chain, and keeps a chain of a single slot in registers
+        N_CHAIN = qd.static(sap_config.n_max_chain_dofs if self.n_rigid_sides > 0 else 1)
+        # The chains of a contact of a rigid handler in shared memory take a group of lanes, one block per contact (see
+        # func_link_point_delassus)
+        N_LANES = qd.static(32 if sap_config.chain_storage == ChainStorage.SHARED and self.n_rigid_sides > 0 else 1)
+        N_ROWS = qd.static(self.n_delassus_rows)
+        if qd.static(N_LANES > 1):
+            qd.loop_config(block_dim=N_LANES)
+        for i_c, i_lane in qd.ndrange(self.n_constraints(), N_LANES):
+            W = qd.Matrix.zero(gs.qd_float, N_ROWS, N_ROWS)
+            if qd.static(N_LANES > 1):
+                sh_chains_dof = qd.simt.block.SharedArray((2 * N_CHAIN,), gs.qd_int)
+                sh_chains_w = qd.simt.block.SharedArray((6 * N_CHAIN,), gs.qd_float)
+                W = self.compute_delassus(
+                    i_c,
+                    i_lane,
+                    i_slot0=0,
+                    chains_dof=sh_chains_dof,
+                    chains_w=sh_chains_w,
+                    fem_state=fem_state,
+                    dofs_state=dofs_state,
+                    links_state=links_state,
+                    fem_info=fem_info,
+                    vertex_constraints=vertex_constraints,
+                    links_info=links_info,
+                    rigid_info=rigid_info,
+                    sap_config=sap_config,
+                    n_chain=N_CHAIN,
+                )
+            elif qd.static(sap_config.chain_storage == ChainStorage.SCRATCH):
+                n_chain = sap_info.n_chain_dofs[None]
+                # FIXME: quadrants#1097 - the thread index is a raw expression until bound to a local, which costs
+                # nothing but this extra line.
+                i_thread = qd.global_thread_idx()
+                i_slot0 = i_thread * 2 * n_chain
+                W = self.compute_delassus(
+                    i_c,
+                    i_lane,
+                    i_slot0,
+                    sap_state.chains_dof,
+                    sap_state.chains_w,
+                    fem_state,
+                    dofs_state,
+                    links_state,
+                    fem_info,
+                    vertex_constraints,
+                    links_info,
+                    rigid_info,
+                    sap_config,
+                    n_chain,
+                )
+            else:
+                chains_dof = qd.Vector([0] * (2 * N_CHAIN), dt=gs.qd_int)
+                chains_w = qd.Vector.zero(gs.qd_float, 6 * N_CHAIN)
+                W = self.compute_delassus(
+                    i_c,
+                    i_lane,
+                    i_slot0=0,
+                    chains_dof=chains_dof,
+                    chains_w=chains_w,
+                    fem_state=fem_state,
+                    dofs_state=dofs_state,
+                    links_state=links_state,
+                    fem_info=fem_info,
+                    vertex_constraints=vertex_constraints,
+                    links_info=links_info,
+                    rigid_info=rigid_info,
+                    sap_config=sap_config,
+                    n_chain=N_CHAIN,
+                )
+            # The lanes of a block hold the same operator, which the first applies
+            if i_lane == 0:
+                self.regularize(
+                    i_c, W, fem_state, dofs_state, links_state, sap_state, fem_info, links_info, sap_info, sap_config
+                )
 
-    @qd.func
-    def compute_delassus_world_frame(
-        self,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        self.coupler.rigid_solve_scalar_jacobian(
-            self.Jt,
-            self.M_inv_Jt,
-            self.n_constraints[None],
-            self.constraints.batch_idx,
-            1,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
+
+@qd.data_oriented
+class JointLimitHandler(RBC):
+    """Solve the unilateral travel limits of revolute and prismatic joints with the SAP contacts."""
+
+    n_fem_corners = 0
+    n_rigid_sides = 0
+
+    def __init__(self, simulator: "Simulator") -> None:
+        rigid_solver = simulator.rigid_solver
+        n_dofs, n_envs = rigid_solver.n_dofs, rigid_solver.n_envs_
+        self.max_constraints = 2 * n_dofs * n_envs
+        self.key_bits = max(1, 2 * n_dofs - 1).bit_length()
+        self.limits = SAPJointLimits(
+            sizes=dict(envs=n_envs, dofs=n_dofs, joint_limit_rows=self.max_constraints),
+            values=dict(stiffness=1e12, beta=0.1),
         )
-        self.W.fill(0.0)
-        for i_c, i_d in qd.ndrange(self.n_constraints[None], self.rigid_solver.n_dofs):
-            self.W[i_c] += self.M_inv_Jt[i_c, i_d] * self.Jt[i_c, i_d]
 
     @qd.func
-    def compute_Jx(self, i_c, x):
-        i_b = self.constraints[i_c].batch_idx
-        i_d = self.constraints[i_c].dof_idx
-        return self.constraints[i_c].jac * x[i_b, i_d]
+    def n_constraints(self):
+        return self.limits.n_rows[None]
 
     @qd.func
-    def add_Jt_x(self, y, i_c, x):
-        i_b = self.constraints[i_c].batch_idx
-        i_d = self.constraints[i_c].dof_idx
-        y[i_b, i_d] += self.constraints[i_c].jac * x
+    def envs_n_constraints(self, i_b: int):
+        return self.limits.envs_n_rows[i_b]
 
     @qd.func
-    def compute_vc(self, i_c):
-        return self.compute_Jx(i_c, self.coupler.rigid_state_dof.v)
+    def constraint_env(self, i_c: int):
+        return self.limits.rows.batch_idx[i_c]
 
     @qd.func
-    def compute_constraint_gamma_G(self, sap_info, i_c, vc):
-        y = (sap_info[i_c].v_hat - vc) * sap_info[i_c].R_inv
-        sap_info[i_c].gamma = max(0.0, y)
-        sap_info[i_c].G = sap_info[i_c].R_inv if y > 0.0 else 0.0
+    def constraint_key(self, i_c: int):
+        return qd.u64(2 * self.limits.rows.dof_idx[i_c] + qd.cast(self.limits.rows.is_upper[i_c], gs.qd_int))
 
     @qd.func
-    def compute_constraint_energy(self, sap_info, i_c, vc):
-        self.compute_constraint_gamma_G(sap_info, i_c, vc)
-        sap_info[i_c].energy = 0.5 * sap_info[i_c].gamma**2 * sap_info[i_c].R
+    def compute_regularization(self, rigid_info: RigidInfo, sap_info: SAPInfo):
+        limits = self.limits
+        dt2 = sap_info.dt2[None]
+        beta_factor = limits.beta[None] ** 2 / (4.0 * qd.math.pi**2)
+        for i_c in range(limits.n_rows[None]):
+            i_b = limits.rows.batch_idx[i_c]
+            i_dof = limits.rows.dof_idx[i_c]
+            i_start = limits.rows.tree_dof_start[i_c]
+            W = gs.qd_float(0.0)
+            for i_k in range(i_dof - i_start + 1):
+                i_d = i_dof - i_k
+                w = gs.qd_float(i_k == 0)
+                for j_d in range(i_d + 1, i_dof + 1):
+                    w = w - rigid_info.mass_mat_L[j_d, i_d, i_b] * limits.inverse_factor_rows[i_c, j_d]
+                limits.inverse_factor_rows[i_c, i_d] = w
+                W = W + rigid_info.mass_mat_D_inv[i_d, i_b] * w**2
+            R = qd.max(beta_factor * W, 1.0 / (2.0 * dt2 * limits.stiffness[None]))
+            limits.rows.constraint_info.R[i_c] = R
+            limits.rows.constraint_info.R_inv[i_c] = 1.0 / R
 
     @qd.func
-    def compute_gradient_hessian_diag(self):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            vc = self.compute_vc(i_c)
-            self.compute_constraint_gamma_G(sap_info, i_c, vc)
-            self.add_Jt_x(self.coupler.rigid_state_dof.gradient, i_c, -sap_info[i_c].gamma)
-            self.add_Jt_x(self.coupler.rigid_state_dof.impulse, i_c, sap_info[i_c].gamma)
+    def gather_dof(self, i_d: int, i_b: int, op: qd.template()):
+        rows = self.limits.dof_rows[i_d, i_b]
+        impulse = gs.qd_float(0.0)
+        for i_side in qd.static(range(2)):
+            i_c = rows[i_side]
+            if i_c >= 0:
+                sign = 1.0 - 2.0 * i_side
+                value = self.limits.rows.constraint_info.gamma[i_c]
+                if qd.static(op != VertexDofOp.GRADIENT):
+                    value = self.limits.rows.constraint_info.GJp[i_c]
+                impulse = impulse + sign * value
+        return impulse
 
     @qd.func
-    def compute_Ap(self):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            x = self.compute_Jx(i_c, self.coupler.pcg_rigid_state_dof.p)
-            x = sap_info[i_c].G * x
-            self.add_Jt_x(self.coupler.pcg_rigid_state_dof.Ap, i_c, x)
+    def compute_solve_op(
+        self,
+        i_c: int,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        sap_state: SAPState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_info: SAPInfo,
+        sap_config: qd.template(),
+        op: qd.template(),
+    ):
+        row = self.limits.rows
+        info = row.constraint_info
+        i_d, i_b = row.dof_idx[i_c], row.batch_idx[i_c]
+        sign = -1.0 if row.is_upper[i_c] else 1.0
+        dell = gs.qd_float(0.0)
+        d2ell = gs.qd_float(0.0)
+        energy = gs.qd_float(0.0)
+        if qd.static(op == ConstraintOp.MATRIX_VECTOR_PRODUCT):
+            info.GJp[i_c] = info.G[i_c] * sign * sap_state.rigid_dofs.p[i_d, i_b]
+        elif qd.static(op == ConstraintOp.SEARCH_DIRECTION):
+            info.dvc[i_c] = sign * sap_state.rigid_dofs.x[i_d, i_b]
+        else:
+            vc = sign * sap_state.rigid_dofs.v[i_d, i_b]
+            error = info.v_hat[i_c] - vc
+            gamma = qd.max(error, 0.0) * info.R_inv[i_c]
+            G = info.R_inv[i_c] if error > 0.0 else 0.0
+            if qd.static(op == ConstraintOp.ENERGY):
+                energy = 0.5 * gamma**2 * info.R[i_c]
+            else:
+                info.gamma[i_c] = gamma
+                info.G[i_c] = G
+                if qd.static(op == ConstraintOp.LINE_DERIVATIVES):
+                    dvc = info.dvc[i_c]
+                    dell = -dvc * gamma
+                    d2ell = dvc**2 * G
+        return dell, d2ell, energy
+
+
+@qd.kernel(fastcache=True)
+def kernel_prepare_joint_limits(
+    limits: SAPJointLimits,
+    dyn_info: DynInfo,
+    rigid_info: RigidInfo,
+    sap_info: SAPInfo,
+    rigid_config: qd.template(),
+):
+    for _ in range(1):
+        limits.n_rows[None] = 0
+    for i_b in range(limits.envs_n_rows.shape[0]):
+        limits.envs_n_rows[i_b] = 0
+    for i_d, i_b in qd.ndrange(*limits.dof_rows.shape):
+        limits.dof_rows[i_d, i_b] = qd.Vector([-1, -1], dt=gs.qd_int)
+    for i_l, i_b in qd.ndrange(dyn_info.links.joint_start.shape[0], limits.envs_n_rows.shape[0]):
+        I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+        i_t = rigid_info.links_tree_idx[i_l]
+        if i_t >= 0:
+            for i_j in range(dyn_info.links.joint_start[I_l], dyn_info.links.joint_end[I_l]):
+                I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+                joint_type = dyn_info.joints.type[I_j]
+                if joint_type == gs.JOINT_TYPE.REVOLUTE or joint_type == gs.JOINT_TYPE.PRISMATIC:
+                    i_d = dyn_info.joints.dof_start[I_j]
+                    i_q = dyn_info.joints.q_start[I_j]
+                    I_d = [i_d, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d
+                    q = rigid_info.qpos[i_q, i_b]
+                    for i_side in qd.static(range(2)):
+                        limit = dyn_info.dofs.limit[I_d][i_side]
+                        if not qd.math.isinf(limit):
+                            i_c = qd.atomic_add(limits.n_rows[None], 1)
+                            qd.atomic_add(limits.envs_n_rows[i_b], 1)
+                            gap = (1.0 - 2.0 * i_side) * (q - limit)
+                            limits.rows.batch_idx[i_c] = i_b
+                            limits.rows.dof_idx[i_c] = i_d
+                            limits.rows.tree_dof_start[i_c] = rigid_info.trees_dof_start[i_t]
+                            limits.rows.is_upper[i_c] = i_side == 1
+                            limits.rows.constraint_info.v_hat[i_c] = -gap / (2.0 * sap_info.substep_dt[None])
+                            limits.dof_rows[i_d, i_b][i_side] = i_c
+
+
+@qd.data_oriented
+class JointEqualityHandler(RBC):
+    """
+    The joint equality constraints of the rigid bodies in the SAP coupler.
+
+    The joint equalities of every environment take the same slots, those of environment i_b starting at i_b times their
+    number, so that their order is the same on every run.
+    """
+
+    # The FEM vertices and the rigid links each constraint acts on, through the corners of its tets and its sides (see
+    # BaseContactHandler.fem_corner_vertex and rigid_side_link).
+    n_fem_corners = 0
+    n_rigid_sides = 0
+
+    def __init__(self, simulator: "Simulator") -> None:
+        rigid_solver = simulator.rigid_solver
+        # The joint equalities are the same in every environment
+        joint_equalities_idx = [
+            i_e for i_e, equality in enumerate(rigid_solver.equalities) if equality.type == gs.EQUALITY_TYPE.JOINT
+        ]
+        n_env_constraints = len(joint_equalities_idx)
+        self.max_constraints = n_env_constraints * rigid_solver.n_envs_
+        self.key_bits = max(1, (max(self.max_constraints, 1) - 1).bit_length())
+        self.joint_equalities = SAPJointEqualities(
+            sizes=dict(
+                env_joint_equalities=n_env_constraints, joint_equalities=self.max_constraints, dofs=rigid_solver.n_dofs
+            ),
+            values=dict(stiffness=EQUALITY_STIFFNESS, beta=EQUALITY_BETA),
+        )
+        self.joint_equalities.joint_equalities_idx.from_numpy(np.array(joint_equalities_idx, dtype=gs.np_int))
+        kernel_build_equality_constraints(
+            rigid_solver.dyn_info.equalities,
+            rigid_solver.dyn_info.joints,
+            self.joint_equalities,
+            rigid_solver.rigid_config,
+        )
 
     @qd.func
-    def prepare_search_direction_data(self):
-        for i_c in range(self.n_constraints[None]):
-            i_b = self.constraints[i_c].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                self.constraints[i_c].sap_info.dvc = self.compute_Jx(i_c, self.coupler.pcg_rigid_state_dof.x)
+    def n_constraints(self):
+        """Return the number of joint equality constraints over all environments."""
+        return self.joint_equalities.constraints.batch_idx.shape[0]
 
     @qd.func
-    def compute_energy_gamma_G(self):
-        constraints = qd.static(self.constraints)
-        sap_info = qd.static(constraints.sap_info)
-        for i_c in range(self.n_constraints[None]):
-            vc = self.compute_vc(i_c)
-            self.compute_constraint_energy(sap_info, i_c, vc)
+    def envs_n_constraints(self, i_b: int):
+        """Return the number of constraints of an environment."""
+        return self.joint_equalities.joint_equalities_idx.shape[0]
 
     @qd.func
-    def update_gradient_hessian_alpha(self):
-        sap_info = qd.static(self.constraints.sap_info)
-        for i_c in qd.ndrange(self.n_constraints[None]):
-            i_b = self.constraints[i_c].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                self.coupler.linesearch_state.dell_dalpha[i_b] -= sap_info.dvc[i_c] * sap_info.gamma[i_c]
-                self.coupler.linesearch_state.d2ell_dalpha2[i_b] += sap_info.dvc[i_c] ** 2 * sap_info.G[i_c]
+    def constraint_env(self, i_c: int):
+        """Return the environment of a constraint."""
+        return self.joint_equalities.constraints.batch_idx[i_c]
+
+    @qd.func
+    def constraint_key(self, i_c: int):
+        """Return the key of a constraint, unique among those of its environment (see kernel_order_constraints)."""
+        return qd.u64(i_c)
+
+    @qd.func
+    def compute_regularization(
+        self, entities_info: EntitiesInfo, equalities_info: EqualitiesInfo, rigid_info: RigidInfo, sap_info: SAPInfo
+    ):
+        # The constraint q1 - q1_0 = poly(q2 - q2_0) of the polynomial coefficients 'eq_data', linearized at the current
+        # joint positions as the rigid constraint solver does, so its Jacobian is [1, -poly'(q2 - q2_0)]. Without second
+        # joint, the constraint is q1 - q1_0 = poly(0).
+        dt_inv = 1.0 / sap_info.substep_dt[None]
+        for i_c in range(self.n_constraints()):
+            i_b = self.joint_equalities.constraints.batch_idx[i_c]
+            i_e = self.joint_equalities.constraints.i_eq[i_c]
+            i_qpos1 = self.joint_equalities.constraints.i_qpos1[i_c]
+            i_qpos2 = self.joint_equalities.constraints.i_qpos2[i_c]
+            pos = rigid_info.qpos[i_qpos1, i_b] - rigid_info.qpos0[i_qpos1, i_b]
+            diff = gs.qd_float(0.0)
+            if i_qpos2 >= 0:
+                diff = rigid_info.qpos[i_qpos2, i_b] - rigid_info.qpos0[i_qpos2, i_b]
+            g0, deriv = gu.joint_equality_residual(pos, diff, equalities_info.eq_data[i_e, i_b])
+            self.joint_equalities.constraints.jac_dof2[i_c] = -deriv
+            self.joint_equalities.constraints.constraint_info.v_hat[i_c] = -g0 * dt_inv
+
+        # The mass matrix solved against the transposed Jacobian of every constraint, through its factor L D L^T
+        for i_c, i_e in qd.ndrange(self.n_constraints(), entities_info.dof_start.shape[0]):
+            i_b = self.joint_equalities.constraints.batch_idx[i_c]
+            i_dof1 = self.joint_equalities.constraints.i_dof1[i_c]
+            i_dof2 = self.joint_equalities.constraints.i_dof2[i_c]
+            entity_dof_end = entities_info.dof_end[i_e]
+            for i_d_ in range(entities_info.n_dofs[i_e]):
+                i_d = entity_dof_end - i_d_ - 1
+                # The transposed Jacobian of the constraint, 1 at its first dof and jac_dof2 at its second
+                jt = gs.qd_float(0.0)
+                if i_d == i_dof1:
+                    jt = 1.0
+                if i_d == i_dof2:
+                    jt = self.joint_equalities.constraints.jac_dof2[i_c]
+                self.joint_equalities.M_inv_Jt[i_c, i_d] = jt
+                for j_d in range(i_d + 1, entity_dof_end):
+                    self.joint_equalities.M_inv_Jt[i_c, i_d] = (
+                        self.joint_equalities.M_inv_Jt[i_c, i_d]
+                        - rigid_info.mass_mat_L[j_d, i_d, i_b] * self.joint_equalities.M_inv_Jt[i_c, j_d]
+                    )
+        for i_c, i_d in qd.ndrange(self.n_constraints(), self.joint_equalities.M_inv_Jt.shape[1]):
+            i_b = self.joint_equalities.constraints.batch_idx[i_c]
+            self.joint_equalities.M_inv_Jt[i_c, i_d] = (
+                self.joint_equalities.M_inv_Jt[i_c, i_d] * rigid_info.mass_mat_D_inv[i_d, i_b]
+            )
+        for i_c, i_e in qd.ndrange(self.n_constraints(), entities_info.dof_start.shape[0]):
+            i_b = self.joint_equalities.constraints.batch_idx[i_c]
+            entity_dof_start = entities_info.dof_start[i_e]
+            entity_dof_end = entities_info.dof_end[i_e]
+            for i_d in range(entity_dof_start, entity_dof_end):
+                for j_d in range(entity_dof_start, i_d):
+                    self.joint_equalities.M_inv_Jt[i_c, i_d] = (
+                        self.joint_equalities.M_inv_Jt[i_c, i_d]
+                        - rigid_info.mass_mat_L[i_d, j_d, i_b] * self.joint_equalities.M_inv_Jt[i_c, j_d]
+                    )
+
+        beta_factor = self.joint_equalities.beta[None] ** 2 / (4.0 * qd.math.pi**2)
+        for i_c in range(self.n_constraints()):
+            # Delassus operator J @ M^-1 @ J^T
+            i_dof1 = self.joint_equalities.constraints.i_dof1[i_c]
+            i_dof2 = self.joint_equalities.constraints.i_dof2[i_c]
+            W = self.joint_equalities.M_inv_Jt[i_c, i_dof1]
+            if i_dof2 >= 0:
+                W = W + self.joint_equalities.constraints.jac_dof2[i_c] * self.joint_equalities.M_inv_Jt[i_c, i_dof2]
+            R = qd.max(beta_factor * W, 1.0 / (sap_info.dt2[None] * self.joint_equalities.stiffness[None]))
+            self.joint_equalities.constraints.constraint_info.R[i_c] = R
+            self.joint_equalities.constraints.constraint_info.R_inv[i_c] = 1.0 / R
+
+    @qd.func
+    def gather_dof(self, i_d: int, i_b: int, op: qd.template()):
+        """
+        Return the share of a rigid dof of the impulses of the constraints of an environment, J^T gamma.
+
+        Past the gradient, the impulses are the products of the Hessians of the constraints with the Jacobian of the
+        search direction (see VertexDofOp).
+        """
+        n_equalities = self.joint_equalities.joint_equalities_idx.shape[0]
+        Jt_x = gs.qd_float(0.0)
+        for i_k in range(n_equalities):
+            i_c = i_b * n_equalities + i_k
+            x = self.joint_equalities.constraints.constraint_info.gamma[i_c]
+            if qd.static(op != VertexDofOp.GRADIENT):
+                x = self.joint_equalities.constraints.constraint_info.GJp[i_c]
+            if self.joint_equalities.constraints.i_dof1[i_c] == i_d:
+                Jt_x = Jt_x + x
+            if self.joint_equalities.constraints.i_dof2[i_c] == i_d:
+                Jt_x = Jt_x + self.joint_equalities.constraints.jac_dof2[i_c] * x
+        return Jt_x
+
+    @qd.func
+    def compute_Jx(self, i_c: int, x: qd.Tensor):
+        i_b = self.joint_equalities.constraints.batch_idx[i_c]
+        i_dof1 = self.joint_equalities.constraints.i_dof1[i_c]
+        i_dof2 = self.joint_equalities.constraints.i_dof2[i_c]
+        Jx = x[i_dof1, i_b]
+        if i_dof2 >= 0:
+            Jx = Jx + self.joint_equalities.constraints.jac_dof2[i_c] * x[i_dof2, i_b]
+        return Jx
+
+    @qd.func
+    def compute_solve_op(
+        self,
+        i_c: int,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        sap_state: SAPState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_info: SAPInfo,
+        sap_config: qd.template(),
+        op: qd.template(),
+    ):
+        """Run an operation of the solve on a constraint, and return its share of the sums of the operation.
+
+        The shares are the cost and its first and second derivatives along the Newton step (see ConstraintOp).
+        """
+        dell = gs.qd_float(0.0)
+        d2ell = gs.qd_float(0.0)
+        energy = gs.qd_float(0.0)
+        if qd.static(op == ConstraintOp.MATRIX_VECTOR_PRODUCT):
+            self.joint_equalities.constraints.constraint_info.GJp[i_c] = (
+                self.joint_equalities.constraints.constraint_info.G[i_c] * self.compute_Jx(i_c, sap_state.rigid_dofs.p)
+            )
+        elif qd.static(op == ConstraintOp.SEARCH_DIRECTION):
+            self.joint_equalities.constraints.constraint_info.dvc[i_c] = self.compute_Jx(i_c, sap_state.rigid_dofs.x)
+        else:
+            y = (
+                self.joint_equalities.constraints.constraint_info.v_hat[i_c]
+                - self.compute_Jx(i_c, sap_state.rigid_dofs.v)
+            ) * self.joint_equalities.constraints.constraint_info.R_inv[i_c]
+            if qd.static(op == ConstraintOp.ENERGY):
+                energy = 0.5 * y**2 * self.joint_equalities.constraints.constraint_info.R[i_c]
+            else:
+                self.joint_equalities.constraints.constraint_info.gamma[i_c] = y
+                self.joint_equalities.constraints.constraint_info.G[i_c] = (
+                    self.joint_equalities.constraints.constraint_info.R_inv[i_c]
+                )
+                if qd.static(op == ConstraintOp.LINE_DERIVATIVES):
+                    dvc = self.joint_equalities.constraints.constraint_info.dvc[i_c]
+                    dell = -dvc * y
+                    d2ell = dvc**2 * self.joint_equalities.constraints.constraint_info.R_inv[i_c]
+        return dell, d2ell, energy
+
+
+@qd.data_oriented
+class LinkEqualityHandler(DelassusRegularizationMixin, RBC):
+    """
+    The equality constraints coupling two rigid links in the SAP coupler: the connects, the welds and the screws.
+
+    The constraints follow the equalities each environment holds at every substep, those added after the build
+    included, with the rows of the rigid constraint solver (see func_equality_link_rows). A constraint acts on the links
+    at its two sides through their wrenches, as a contact pair does. The slots of an environment are its slots of
+    equalities, so that no environment runs out of them.
+    """
+
+    # The FEM vertices and the rigid links each constraint acts on (see BaseContactHandler)
+    n_fem_corners = 0
+    n_rigid_sides = 2
+    # The rows of the Delassus operator of the links, the linear velocity of a point then the angular velocity (see
+    # compute_delassus)
+    n_delassus_rows = 6
+
+    def __init__(self, simulator: "Simulator") -> None:
+        rigid_solver = simulator.rigid_solver
+        n_env_constraints = rigid_solver.n_candidate_equalities_
+        self.max_constraints = n_env_constraints * rigid_solver.n_envs_
+        # The key of a constraint is its equality
+        self.key_bits = max(1, n_env_constraints - 1).bit_length()
+        self.link_equalities = SAPLinkEqualities(
+            sizes=dict(envs=rigid_solver.n_envs_, link_equalities=self.max_constraints),
+            values=dict(beta=EQUALITY_BETA),
+        )
+
+    @qd.func
+    def n_constraints(self):
+        """Return the number of constraints over all environments."""
+        return self.link_equalities.n_constraints[None]
+
+    @qd.func
+    def envs_n_constraints(self, i_b: int):
+        """Return the number of constraints of an environment."""
+        return self.link_equalities.envs_n_constraints[i_b]
+
+    @qd.func
+    def constraint_env(self, i_c: int):
+        """Return the environment of a constraint."""
+        return self.link_equalities.constraints.batch_idx[i_c]
+
+    @qd.func
+    def constraint_key(self, i_c: int):
+        """Return the key of a constraint, unique among those of its environment (see kernel_order_constraints)."""
+        return qd.u64(self.link_equalities.constraints.equality_idx[i_c])
+
+    @qd.func
+    def rigid_side_link(self, i_c: int, i_side: int):
+        """Return the link at a side of a constraint, -1 for the world."""
+        i_l = self.link_equalities.constraints.link_idx0[i_c]
+        if i_side == 1:
+            i_l = self.link_equalities.constraints.link_idx1[i_c]
+        return i_l
+
+    @qd.func
+    def update(
+        self,
+        dyn_state: DynState,
+        constraint_state: ConstraintState,
+        dyn_info: DynInfo,
+        rigid_info: RigidInfo,
+        sap_info: SAPInfo,
+        rigid_config: qd.template(),
+    ):
+        """Build the constraints of the equalities coupling two links that each environment holds."""
+        n_envs = self.link_equalities.envs_n_constraints.shape[0]
+        dt_inv = 1.0 / sap_info.substep_dt[None]
+        self.link_equalities.n_constraints[None] = 0
+        for i_b in range(n_envs):
+            self.link_equalities.envs_n_constraints[i_b] = 0
+        for i_b, i_e in qd.ndrange(n_envs, self.link_equalities.constraints.batch_idx.shape[0] // n_envs):
+            if (
+                i_e < constraint_state.qd_n_equalities[i_b]
+                and dyn_info.equalities.eq_type[i_e, i_b] != gs.EQUALITY_TYPE.JOINT
+            ):
+                qd.atomic_add(self.link_equalities.envs_n_constraints[i_b], 1)
+                i_c = qd.atomic_add(self.link_equalities.n_constraints[None], 1)
+                _n_rows, point0, point1, lin_dirs, ang_dirs, errors, _rows_invweight = func_equality_link_rows(
+                    i_b, i_e, dyn_state, dyn_info, rigid_info, rigid_config
+                )
+                self.link_equalities.constraints.batch_idx[i_c] = i_b
+                self.link_equalities.constraints.equality_idx[i_c] = i_e
+                self.link_equalities.constraints.link_idx0[i_c] = dyn_info.equalities.eq_obj1id[i_e, i_b]
+                self.link_equalities.constraints.link_idx1[i_c] = dyn_info.equalities.eq_obj2id[i_e, i_b]
+                self.link_equalities.constraints.point0[i_c] = point0
+                self.link_equalities.constraints.point1[i_c] = point1
+                self.link_equalities.constraints.lin_dirs[i_c] = lin_dirs
+                self.link_equalities.constraints.ang_dirs[i_c] = ang_dirs
+                # The stabilization velocity brings the error of each row to zero over a substep
+                self.link_equalities.constraints.v_hat[i_c] = -errors * dt_inv
+
+    @qd.func
+    def compute_delassus(
+        self,
+        i_c: int,
+        i_lane: int,
+        i_slot0: int,
+        chains_dof: qd.Tensor,
+        chains_w: qd.Tensor,
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        rigid_info: RigidInfo,
+        sap_config: qd.template(),
+        n_chain: int,
+    ):
+        """Return the Delassus operator of the links of a constraint, its linear velocity then its angular velocity.
+
+        The linear velocity is that of the middle of the two points of the constraint, which the stabilization keeps
+        together. The chains of the links take three rows, as those of a contact do: the linear and the angular blocks
+        come from a walk each, and the block coupling them from the diagonals of three more, each summing the linear
+        rows with the angular ones shifted by s rows, whose diagonal entry k is W_ll[k, k] + W_aa[j, j] + 2 W_la[k, j]
+        for j = (k + s) % 3.
+        """
+        pos = 0.5 * (self.link_equalities.constraints.point0[i_c] + self.link_equalities.constraints.point1[i_c])
+        W_lin = qd.Matrix.zero(gs.qd_float, 3, 3)
+        W_ang = qd.Matrix.zero(gs.qd_float, 3, 3)
+        W_mixed = qd.Matrix.zero(gs.qd_float, 3, 3)
+        for mode in range(5):
+            W_mode = func_link_point_delassus(
+                self.link_equalities.constraints.link_idx0[i_c],
+                self.link_equalities.constraints.link_idx1[i_c],
+                self.link_equalities.constraints.batch_idx[i_c],
+                i_lane,
+                i_slot0,
+                pos,
+                chains_dof,
+                chains_w,
+                dofs_state,
+                links_state,
+                links_info,
+                rigid_info,
+                sap_config,
+                n_chain,
+                mode,
+            )
+            if mode == 0:
+                W_lin = W_mode
+            elif mode == 1:
+                W_ang = W_mode
+            else:
+                # Row s of the mixed diagonals holds the diagonal of the walk shifted by s rows
+                for k in qd.static(range(3)):
+                    if mode == 2:
+                        W_mixed[0, k] = W_mode[k, k]
+                    elif mode == 3:
+                        W_mixed[1, k] = W_mode[k, k]
+                    else:
+                        W_mixed[2, k] = W_mode[k, k]
+        W = qd.Matrix.zero(gs.qd_float, 6, 6)
+        W[:3, :3] = W_lin
+        W[3:, 3:] = W_ang
+        for k, shift in qd.static(qd.ndrange(3, 3)):
+            j = (k + shift) % 3
+            W[k, 3 + j] = 0.5 * (W_mixed[shift, k] - W_lin[k, k] - W_ang[j, j])
+            W[3 + j, k] = W[k, 3 + j]
+        return W
+
+    @qd.func
+    def regularize(
+        self,
+        i_c: int,
+        W: qd.types.matrix(6, 6),
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        sap_state: SAPState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_info: SAPInfo,
+        sap_config: qd.template(),
+    ):
+        """Set the regularization of the rows of a constraint from their Delassus operator.
+
+        The regularization is the near-rigid share of the whole Delassus operator of the rows, so that the rows of a
+        weld held far from its links, which their Delassus operator couples, stay near-rigid in every direction. Its
+        inverse is taken on its range, which leaves out the unused rows.
+        """
+        beta_factor = self.link_equalities.beta[None] ** 2 / (4.0 * qd.math.pi**2)
+        # The products with the directions D of the rows take one entry per iteration, so that they compile once. G
+        # holds D W D^T until its inverse replaces it.
+        for i_r, j_r in qd.ndrange(6, 6):
+            d_i = qd.Vector.zero(gs.qd_float, 6)
+            d_j = qd.Vector.zero(gs.qd_float, 6)
+            for k in qd.static(range(3)):
+                d_i[k] = self.link_equalities.constraints.lin_dirs[i_c][i_r, k]
+                d_i[k + 3] = self.link_equalities.constraints.ang_dirs[i_c][i_r, k]
+                d_j[k] = self.link_equalities.constraints.lin_dirs[i_c][j_r, k]
+                d_j[k + 3] = self.link_equalities.constraints.ang_dirs[i_c][j_r, k]
+            self.link_equalities.constraints.G[i_c][i_r, j_r] = beta_factor * d_i.dot(W @ d_j)
+        # The regularization has no stiffness floor: the rows of a weld mix linear and angular units, so that one
+        # stiffness floors the direction that their coupling leaves soft, letting a weld held far from its links sag.
+        G = func_inverse_psd6(self.link_equalities.constraints.G[i_c], sap_info.coarse_pivot_rtol[None])
+        self.link_equalities.constraints.G[i_c] = G
+        # K = D^T G D, the columns of D being the linear directions then the angular ones
+        for i_v, j_v in qd.ndrange(6, 6):
+            i_3 = i_v % 3
+            j_3 = j_v % 3
+            d_i = qd.Vector.zero(gs.qd_float, 6)
+            d_j = qd.Vector.zero(gs.qd_float, 6)
+            for k in qd.static(range(6)):
+                d_i[k] = self.link_equalities.constraints.lin_dirs[i_c][k, i_3]
+                d_j[k] = self.link_equalities.constraints.lin_dirs[i_c][k, j_3]
+                if i_v >= 3:
+                    d_i[k] = self.link_equalities.constraints.ang_dirs[i_c][k, i_3]
+                if j_v >= 3:
+                    d_j[k] = self.link_equalities.constraints.ang_dirs[i_c][k, j_3]
+            self.link_equalities.constraints.K[i_c][i_v, j_v] = d_i.dot(G @ d_j)
+
+    @qd.func
+    def compute_Jx(
+        self,
+        i_c: int,
+        x: qd.Tensor,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        links_info: LinksInfo,
+        sap_config: qd.template(),
+    ):
+        """Return the velocities of the rows of a constraint for a vector of the rigid dofs."""
+        i_b = self.link_equalities.constraints.batch_idx[i_c]
+        dv = qd.Vector.zero(gs.qd_float, 3)
+        dw = qd.Vector.zero(gs.qd_float, 3)
+        for i_side in range(2):
+            i_l = self.link_equalities.constraints.link_idx0[i_c]
+            pos = self.link_equalities.constraints.point0[i_c]
+            sign = 1.0
+            if i_side == 1:
+                i_l = self.link_equalities.constraints.link_idx1[i_c]
+                pos = self.link_equalities.constraints.point1[i_c]
+                sign = -1.0
+            Jx_lin, Jx_ang = func_link_point_jacobian_product(
+                i_l, i_b, pos, x, dofs_state, links_state, links_info, sap_config
+            )
+            dv = dv + sign * Jx_lin
+            dw = dw + sign * Jx_ang
+        return self.link_equalities.constraints.lin_dirs[i_c] @ dv + self.link_equalities.constraints.ang_dirs[i_c] @ dw
+
+    @qd.func
+    def side_wrench(self, i_c: int, i_side: int, pos_ref: qd.types.vector(3), op: qd.template()):
+        """Return the force and the torque about a point that a constraint applies to the link at one of its sides.
+
+        The impulse of the rows is gamma, or past the gradient the product of their Hessian with the Jacobian of the
+        search direction (see VertexDofOp).
+        """
+        x = self.link_equalities.constraints.gamma[i_c]
+        if qd.static(op != VertexDofOp.GRADIENT):
+            x = self.link_equalities.constraints.GJp[i_c]
+        f = self.link_equalities.constraints.lin_dirs[i_c].transpose() @ x
+        torque = self.link_equalities.constraints.ang_dirs[i_c].transpose() @ x
+        pos = self.link_equalities.constraints.point0[i_c]
+        if i_side == 1:
+            pos = self.link_equalities.constraints.point1[i_c]
+            f = -f
+            torque = -torque
+        return f, (pos - pos_ref).cross(f) + torque
+
+    @qd.func
+    def side_hessian(self, i_c: int, pos_ref: qd.types.vector(3)):
+        """Return the Hessian of the cost of a constraint with respect to the spatial velocity of a link at a side.
+
+        The spatial velocity stacks the linear velocity of the link at the point pos_ref and its angular velocity. The
+        velocity of the point and the angular velocity are T times it, T = [[I, -[r]x], [0, I]], r the position of the
+        middle of the two points of the constraint relative to pos_ref, so that the Hessian is T^T K T, K the Hessian
+        with respect to them (see SAPLinkEqualityConstraints), taken by blocks. The sign of the side cancels out, and
+        the middle point serves both sides, whose points the stabilization keeps together, the Hessian preconditioning
+        the solve alone.
+        """
+        K = self.link_equalities.constraints.K[i_c]
+        r_x = gu.qd_vec_to_skew(
+            0.5 * (self.link_equalities.constraints.point0[i_c] + self.link_equalities.constraints.point1[i_c])
+            - pos_ref
+        )
+        K_ll = qd.Matrix([[K[i, j] for j in qd.static(range(3))] for i in qd.static(range(3))])
+        K_la = qd.Matrix([[K[i, j + 3] for j in qd.static(range(3))] for i in qd.static(range(3))])
+        K_aa = qd.Matrix([[K[i + 3, j + 3] for j in qd.static(range(3))] for i in qd.static(range(3))])
+        # K T = [[K_ll, K_la - K_ll [r]x], [K_al, K_aa - K_al [r]x]], then T^T adds [r]x times its first block row
+        H_la = K_la - K_ll @ r_x
+        H_aa = K_aa - K_la.transpose() @ r_x + r_x @ H_la
+        hessian = qd.Matrix.zero(gs.qd_float, 6, 6)
+        hessian[:3, :3] = K_ll
+        hessian[:3, 3:] = H_la
+        hessian[3:, :3] = H_la.transpose()
+        hessian[3:, 3:] = H_aa
+        return hessian
+
+    @qd.func
+    def compute_solve_op(
+        self,
+        i_c: int,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        sap_state: SAPState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_info: SAPInfo,
+        sap_config: qd.template(),
+        op: qd.template(),
+    ):
+        """Run an operation of the solve on a constraint, and return its share of the sums of the operation.
+
+        The shares are the cost and its first and second derivatives along the Newton step (see ConstraintOp).
+        """
+        dell = gs.qd_float(0.0)
+        d2ell = gs.qd_float(0.0)
+        energy = gs.qd_float(0.0)
+        # Each operation takes one product with the Hessian, the line search reading the one of the search direction
+        if qd.static(op == ConstraintOp.MATRIX_VECTOR_PRODUCT):
+            Jp = self.compute_Jx(i_c, sap_state.rigid_dofs.p, dofs_state, links_state, links_info, sap_config)
+            self.link_equalities.constraints.GJp[i_c] = self.link_equalities.constraints.G[i_c] @ Jp
+        elif qd.static(op == ConstraintOp.SEARCH_DIRECTION):
+            dvc = self.compute_Jx(i_c, sap_state.rigid_dofs.x, dofs_state, links_state, links_info, sap_config)
+            self.link_equalities.constraints.dvc[i_c] = dvc
+            self.link_equalities.constraints.G_dvc[i_c] = self.link_equalities.constraints.G[i_c] @ dvc
+        else:
+            vc = self.compute_Jx(i_c, sap_state.rigid_dofs.v, dofs_state, links_state, links_info, sap_config)
+            dv_hat = self.link_equalities.constraints.v_hat[i_c] - vc
+            y = self.link_equalities.constraints.G[i_c] @ dv_hat
+            if qd.static(op == ConstraintOp.ENERGY):
+                # 0.5 y^T R y with R y = dv_hat on the range of the regularization
+                energy = 0.5 * y.dot(dv_hat)
+            else:
+                self.link_equalities.constraints.gamma[i_c] = y
+                if qd.static(op == ConstraintOp.LINE_DERIVATIVES):
+                    dvc = self.link_equalities.constraints.dvc[i_c]
+                    dell = -dvc.dot(y)
+                    d2ell = dvc.dot(self.link_equalities.constraints.G_dvc[i_c])
+        return dell, d2ell, energy
 
 
 class ContactMode(IntEnum):
@@ -6805,7 +7118,7 @@ class ContactMode(IntEnum):
 
 
 @qd.data_oriented
-class BaseContactHandler(RBC):
+class BaseContactHandler(DelassusRegularizationMixin, RBC):
     """
     Base class for contact handling in SAPCoupler.
 
@@ -6813,800 +7126,770 @@ class BaseContactHandler(RBC):
     and handling contact-related computations.
     """
 
-    def __init__(
-        self,
-        simulator: "Simulator",
-    ) -> None:
-        self.sim = simulator
-        self.coupler = simulator.coupler
-        self.n_contact_pairs = qd.field(gs.qd_int, shape=())
-        self.sap_contact_info_type = qd.types.struct(
-            k=gs.qd_float,  # contact stiffness
-            phi0=gs.qd_float,  # initial signed distance
-            Rn=gs.qd_float,  # Regularization for normal
-            Rt=gs.qd_float,  # Regularization for tangential
-            Rn_inv=gs.qd_float,  # Inverse of Rn
-            Rt_inv=gs.qd_float,  # Inverse of Rt
-            vn_hat=gs.qd_float,  # Stablization for normal velocity
-            mu=gs.qd_float,  # friction coefficient
-            mu_hat=gs.qd_float,  # friction coefficient regularized
-            mu_factor=gs.qd_float,  # friction coefficient factor, 1/(1+mu_tilde**2)
-            energy=gs.qd_float,  # energy
-            gamma=gs.qd_vec3,  # contact impulse
-            G=gs.qd_mat3,  # Hessian matrix
-            dvc=gs.qd_vec3,  # velocity change at contact point, for exact line search
+    # A bilateral row has no contact patch or friction history.
+    is_bilateral = False
+    # Whether the handler collects contact candidates before its contact pairs
+    has_candidates = False
+    # Whether the handler queries a tree, its results cleared with its contacts
+    has_query = False
+    # The FEM vertices and the rigid links each contact pair acts on, see JointEqualityHandler, and the FEM entities
+    # whose rigid motions it acts on (see coarse_hessian).
+    n_fem_corners = 0
+    n_rigid_sides = 0
+    n_coarse_sides = 1
+    # The rows of the Delassus operator of a contact pair (see compute_delassus)
+    n_delassus_rows = 3
+
+    @qd.func
+    def n_constraints(self):
+        """Return the number of contact pairs, each one constraint of the solve."""
+        return self.contact_pairs.n_pairs[None]
+
+    @property
+    def max_constraints(self):
+        """The capacity of the contact pairs over all environments."""
+        return self.max_contact_pairs
+
+    @qd.func
+    def envs_n_constraints(self, i_b: int):
+        """Return the number of contact pairs of an environment, within its share of the capacity."""
+        return qd.min(
+            self.contact_pairs.envs_n_pairs[i_b],
+            self.contact_pairs.batch_idx.shape[0] // self.contact_pairs.envs_n_pairs.shape[0],
         )
 
     @qd.func
-    def compute_jacobian(
-        self, links_info: array_class.LinksInfo, dofs_state: array_class.DofsState, links_state: array_class.LinksState
-    ):
-        pass
+    def constraint_env(self, i_c: int):
+        """Return the environment of a contact pair."""
+        return self.contact_pairs.batch_idx[i_c]
 
     @qd.func
-    def update_gradient_hessian_alpha(self):
-        dvc = qd.static(self.contact_pairs.sap_info.dvc)
-        gamma = qd.static(self.contact_pairs.sap_info.gamma)
-        G = qd.static(self.contact_pairs.sap_info.G)
-        for i_p in qd.ndrange(self.n_contact_pairs[None]):
-            i_b = self.contact_pairs[i_p].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                self.coupler.linesearch_state.dell_dalpha[i_b] -= dvc[i_p].dot(gamma[i_p])
-                self.coupler.linesearch_state.d2ell_dalpha2[i_b] += dvc[i_p].dot(G[i_p] @ dvc[i_p])
+    def constraint_key(self, i_c: int):
+        """Return the key of a contact pair, unique among those of its environment (see kernel_order_constraints)."""
+        return self.contact_pairs.key[i_c]
 
     @qd.func
-    def compute_delassus_world_frame(
+    def patch_bodies(self, i_c: int, fem_info: FEMInfo, rigid_info: RigidInfo, sap_info: SAPInfo):
+        """Return the two bodies a contact pair acts on, the lower one first (see kernel_sum_contact_patches)."""
+        n_trees = sap_info.n_rigid_trees[None]
+        # The floor takes the last body, which follows every tree and FEM entity
+        i_floor = (1 << sap_info.patches_body_bits[None]) - 1
+        i_body0 = i_floor
+        i_body1 = i_floor
+        for i_side in qd.static(range(self.n_rigid_sides)):
+            i_l = self.rigid_side_link(i_c, i_side)
+            # A static link belongs to no tree, the floor standing for it
+            i_t = rigid_info.links_tree_idx[i_l]
+            i_body = i_t if i_t >= 0 else i_floor
+            if i_side == 0:
+                i_body0 = i_body
+            else:
+                i_body1 = i_body
+        # The first corner of each tet, the second tet of a pair of FEM tets taking the last 4 corners
+        for i_tet in qd.static(range((self.n_fem_corners + 3) // 4)):
+            i_v = self.fem_corner_vertex(i_c, 4 * i_tet, fem_info)
+            i_entity = sap_info.fem_vertices_entity_idx[i_v]
+            if qd.static(self.n_rigid_sides + i_tet == 0):
+                i_body0 = n_trees + i_entity
+            else:
+                i_body1 = n_trees + i_entity
+        return qd.min(i_body0, i_body1), qd.max(i_body0, i_body1)
+
+    @qd.func
+    def clear_contacts(self, i_b: int):
+        """Forget the contact pairs, the candidates and the results of the box query of an environment, before its
+        detection."""
+        self.contact_pairs.envs_n_pairs[i_b] = 0
+        if qd.static(self.has_candidates):
+            self.contact_candidates.envs_n_candidates[i_b] = 0
+        if qd.static(self.has_query):
+            self.query_results.trees_count[i_b] = 0
+
+    @qd.func
+    def contact_impulse(self, i_c: int, op: qd.template()):
+        """
+        Return the impulse of a contact pair in the world frame for an operation of the solve.
+
+        Past the gradient, the impulse is the product of the Hessian of the pair with the Jacobian of the search
+        direction (see VertexDofOp).
+        """
+        x = self.contact_pairs.contact_info.gamma[i_c]
+        if qd.static(op != VertexDofOp.GRADIENT):
+            x = self.contact_pairs.contact_info.GJp[i_c]
+        return self.contact_frame(i_c) @ x
+
+    @qd.func
+    def contact_hessian(self, i_c: int):
+        """Return the Hessian of the cost of a contact pair with respect to its velocity in the world frame."""
+        frame = self.contact_frame(i_c)
+        return frame @ self.contact_pairs.contact_info.G[i_c] @ frame.transpose()
+
+    @qd.func
+    def lag_normal_impulse(self, i_c: int, normal_impulse: float, stiction_tolerance: float, is_found: bool):
+        """
+        Lag the friction of a contact pair on the last solve, and set the stiction velocity of its regularization.
+
+        The friction scales with the normal impulse the last solve gave the pair of the same key when `is_found`, and
+        keeps the estimate of the handler otherwise. The stiction velocity is that friction times the tangential
+        regularization, bounded below by `stiction_tolerance`.
+        """
+        if is_found:
+            self.contact_pairs.contact_info.mu_n0[i_c] = self.contact_pairs.contact_info.mu[i_c] * normal_impulse
+        self.contact_pairs.contact_info.vs[i_c] = qd.max(
+            stiction_tolerance, self.contact_pairs.contact_info.Rt[i_c] * self.contact_pairs.contact_info.mu_n0[i_c]
+        )
+
+    @qd.func
+    def normal_impulse(self, i_c: int):
+        """Return the normal impulse of a contact pair."""
+        return self.contact_pairs.contact_info.gamma[i_c][2]
+
+    @qd.func
+    def contact_frame(self, i_c: int):
+        """Return the axes of the frame of a contact pair in its columns, the tangents then the normal."""
+        return qd.Matrix.cols(
+            [self.contact_pairs.tangent0[i_c], self.contact_pairs.tangent1[i_c], self.contact_pairs.normal[i_c]]
+        )
+
+    @qd.func
+    def compute_solve_op(
         self,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
+        i_c: int,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        sap_state: SAPState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_info: SAPInfo,
+        sap_config: qd.template(),
+        op: qd.template(),
     ):
-        pass
+        """Run an operation of the solve on a contact pair, and return its share of the sums of the operation.
+
+        The shares are the cost and its first and second derivatives along the Newton step (see ConstraintOp).
+        """
+        dell = gs.qd_float(0.0)
+        d2ell = gs.qd_float(0.0)
+        energy = gs.qd_float(0.0)
+        if qd.static(op == ConstraintOp.MATRIX_VECTOR_PRODUCT):
+            Jp = self.compute_Jx(
+                i_c,
+                sap_state.fem_vertices.p,
+                sap_state.rigid_dofs.p,
+                dofs_state,
+                links_state,
+                fem_info,
+                links_info,
+                sap_config,
+            )
+            self.contact_pairs.contact_info.GJp[i_c] = self.contact_pairs.contact_info.G[i_c] @ Jp
+        elif qd.static(op == ConstraintOp.SEARCH_DIRECTION):
+            self.contact_pairs.contact_info.dvc[i_c] = self.compute_Jx(
+                i_c,
+                sap_state.fem_vertices.x,
+                sap_state.rigid_dofs.x,
+                dofs_state,
+                links_state,
+                fem_info,
+                links_info,
+                sap_config,
+            )
+        else:
+            vc = self.compute_Jx(
+                i_c,
+                sap_state.fem_vertices.v,
+                sap_state.rigid_dofs.v,
+                dofs_state,
+                links_state,
+                fem_info,
+                links_info,
+                sap_config,
+            )
+            cost, gamma, G = self.compute_contact_cost_gamma_G(i_c, vc, sap_info, sap_config)
+            if qd.static(op == ConstraintOp.ENERGY):
+                energy = cost
+            else:
+                self.contact_pairs.contact_info.gamma[i_c] = gamma
+                self.contact_pairs.contact_info.G[i_c] = G
+                if qd.static(op == ConstraintOp.LINE_DERIVATIVES):
+                    dvc = self.contact_pairs.contact_info.dvc[i_c]
+                    dell = -dvc.dot(gamma)
+                    d2ell = dvc.dot(G @ dvc)
+        return dell, d2ell, energy
 
     @qd.func
-    def compute_regularization(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
+    def regularize(
+        self,
+        i_p: int,
+        W: qd.types.matrix(3, 3),
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        sap_state: SAPState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_info: SAPInfo,
+        sap_config: qd.template(),
     ):
-        self.compute_delassus_world_frame(entities_info=entities_info, rigid_global_info=rigid_global_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            W = self.compute_delassus(i_p)
-            w_rms = W.norm() / 3.0
-            self.compute_contact_regularization(self.contact_pairs.sap_info, i_p, w_rms, self.sim._substep_dt)
-
-    @qd.func
-    def compute_energy_gamma_G(self):
-        for i_p in range(self.n_contact_pairs[None]):
-            vc = self.compute_contact_velocity(i_p)
-            self.compute_contact_energy_gamma_G(self.contact_pairs.sap_info, i_p, vc)
-
-    @qd.func
-    def compute_energy(self, energy: qd.template()):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            i_b = self.contact_pairs[i_p].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                vc = self.compute_contact_velocity(i_p)
-                self.compute_contact_energy(sap_info, i_p, vc)
-                energy[i_b] += sap_info[i_p].energy
-
-    @qd.func
-    def compute_contact_gamma_G(self, sap_info, i_p, vc):
-        y = qd.Vector([0.0, 0.0, sap_info[i_p].vn_hat]) - vc
-        y[0] *= sap_info[i_p].Rt_inv
-        y[1] *= sap_info[i_p].Rt_inv
-        y[2] *= sap_info[i_p].Rn_inv
-        yr = y[:2].norm(gs.EPS)
-        yn = y[2]
-
-        t_hat = y[:2] / yr
-        contact_mode = self.compute_contact_mode(sap_info[i_p].mu, sap_info[i_p].mu_hat, yr, yn)
-        sap_info[i_p].gamma.fill(0.0)
-        sap_info[i_p].G.fill(0.0)
-        if contact_mode == ContactMode.STICK:
-            sap_info[i_p].gamma = y
-            sap_info[i_p].G[0, 0] = sap_info[i_p].Rt_inv
-            sap_info[i_p].G[1, 1] = sap_info[i_p].Rt_inv
-            sap_info[i_p].G[2, 2] = sap_info[i_p].Rn_inv
-        elif contact_mode == ContactMode.SLIDE:
-            gn = (yn + sap_info[i_p].mu_hat * yr) * sap_info[i_p].mu_factor
-            gt = sap_info[i_p].mu * gn * t_hat
-            sap_info[i_p].gamma = qd.Vector([gt[0], gt[1], gn])
-            P = t_hat.outer_product(t_hat)
-            Pperp = qd.Matrix.identity(gs.qd_float, 2) - P
-            dgt_dyt = sap_info[i_p].mu * (gn / yr * Pperp + sap_info[i_p].mu_hat * sap_info[i_p].mu_factor * P)
-            dgt_dyn = sap_info[i_p].mu * sap_info[i_p].mu_factor * t_hat
-            dgn_dyt = sap_info[i_p].mu_hat * sap_info[i_p].mu_factor * t_hat
-            dgn_dyn = sap_info[i_p].mu_factor
-
-            sap_info[i_p].G[:2, :2] = dgt_dyt * sap_info[i_p].Rt_inv
-            sap_info[i_p].G[:2, 2] = dgt_dyn * sap_info[i_p].Rn_inv
-            sap_info[i_p].G[2, :2] = dgn_dyt * sap_info[i_p].Rt_inv
-            sap_info[i_p].G[2, 2] = dgn_dyn * sap_info[i_p].Rn_inv
-        else:  # No contact
-            pass
-
-    @qd.func
-    def compute_contact_energy_gamma_G(self, sap_info, i_p, vc):
-        self.compute_contact_gamma_G(sap_info, i_p, vc)
-        R_gamma = sap_info[i_p].gamma
-        R_gamma[0] *= sap_info[i_p].Rt
-        R_gamma[1] *= sap_info[i_p].Rt
-        R_gamma[2] *= sap_info[i_p].Rn
-        sap_info[i_p].energy = 0.5 * sap_info[i_p].gamma.dot(R_gamma)
-
-    @qd.func
-    def compute_contact_energy(self, sap_info, i_p, vc):
-        y = qd.Vector([0.0, 0.0, sap_info[i_p].vn_hat]) - vc
-        y[0] *= sap_info[i_p].Rt_inv
-        y[1] *= sap_info[i_p].Rt_inv
-        y[2] *= sap_info[i_p].Rn_inv
-        yr = y[:2].norm(gs.EPS)
-        yn = y[2]
-
-        t_hat = y[:2] / yr
-        contact_mode = self.compute_contact_mode(sap_info[i_p].mu, sap_info[i_p].mu_hat, yr, yn)
-        sap_info[i_p].gamma.fill(0.0)
-        if contact_mode == ContactMode.STICK:
-            sap_info[i_p].gamma = y
-        elif contact_mode == ContactMode.SLIDE:
-            gn = (yn + sap_info[i_p].mu_hat * yr) * sap_info[i_p].mu_factor
-            gt = sap_info[i_p].mu * gn * t_hat
-            sap_info[i_p].gamma = qd.Vector([gt[0], gt[1], gn])
-        else:  # No contact
-            pass
-
-        R_gamma = sap_info[i_p].gamma
-        R_gamma[0] *= sap_info[i_p].Rt
-        R_gamma[1] *= sap_info[i_p].Rt
-        R_gamma[2] *= sap_info[i_p].Rn
-        sap_info[i_p].energy = 0.5 * sap_info[i_p].gamma.dot(R_gamma)
-
-    @qd.func
-    def compute_contact_mode(self, mu, mu_hat, yr, yn):
         """
-        Compute the contact mode based on the friction coefficients and the relative velocities.
+        Set the regularization of a contact pair from its Delassus operator, and with lagged friction the normal impulse
+        its friction scales with.
         """
-        result = ContactMode.NO_CONTACT
-        if yr <= mu * yn:
-            result = ContactMode.STICK
-        elif -mu_hat * yr < yn and yn < yr / mu:
-            result = ContactMode.SLIDE
-        return result
+        dt = sap_info.substep_dt[None]
+        taud = sap_info.taud[None]
+        # A near-rigid patch is as stiff as one contact, whatever the number of its pairs: each pair takes the
+        # regularization of the patch over its share of the stiffness of the patch.
+        k = self.contact_pairs.contact_info.k[i_p]
+        w_rms = W.norm() / 3.0 * self.contact_pairs.contact_info.k_patch[i_p] / k
+        Rn = qd.max(sap_info.beta_factor[None] * w_rms, 1.0 / (dt * k * (dt + taud)))
+        Rt = sap_info.sigma[None] * w_rms
+        self.contact_pairs.contact_info.Rn[i_p] = Rn
+        self.contact_pairs.contact_info.Rt[i_p] = Rt
+        self.contact_pairs.contact_info.Rn_inv[i_p] = 1.0 / Rn
+        self.contact_pairs.contact_info.Rt_inv[i_p] = 1.0 / Rt
+        self.contact_pairs.contact_info.vn_hat[i_p] = -self.contact_pairs.contact_info.phi0[i_p] / (dt + taud)
+        self.contact_pairs.contact_info.mu_hat[i_p] = self.contact_pairs.contact_info.mu[i_p] * Rt / Rn
+        self.contact_pairs.contact_info.mu_factor[i_p] = 1.0 / (
+            1.0 + self.contact_pairs.contact_info.mu[i_p] * self.contact_pairs.contact_info.mu_hat[i_p]
+        )
+        if qd.static(sap_config.enable_lagged_friction):
+            # The normal impulse at the velocities the solve starts from, the start-of-step ones for the entities in
+            # contact (see kernel_init_sap_solve), which a pair the last solve also held replaces with the impulse
+            # it gave (see kernel_compute_regularization).
+            vc = self.compute_Jx(
+                i_p,
+                sap_state.fem_vertices.v,
+                sap_state.rigid_dofs.v,
+                dofs_state,
+                links_state,
+                fem_info,
+                links_info,
+                sap_config,
+            )
+            self.contact_pairs.contact_info.mu_n0[i_p] = (
+                self.contact_pairs.contact_info.mu[i_p]
+                * qd.max(self.contact_pairs.contact_info.vn_hat[i_p] - vc[2], 0.0)
+                / Rn
+            )
 
     @qd.func
-    def compute_contact_regularization(self, sap_info, i_p, w_rms, time_step):
-        beta_factor = self.coupler._sap_beta**2 / (4.0 * qd.math.pi**2)
-        k = sap_info[i_p].k
-        Rn = max(beta_factor * w_rms, 1.0 / (time_step * k * (time_step + self.coupler._sap_taud)))
-        Rt = self.coupler._sap_sigma * w_rms
-        vn_hat = -sap_info[i_p].phi0 / (time_step + self.coupler._sap_taud)
-        sap_info[i_p].Rn = Rn
-        sap_info[i_p].Rt = Rt
-        sap_info[i_p].Rn_inv = 1.0 / Rn
-        sap_info[i_p].Rt_inv = 1.0 / Rt
-        sap_info[i_p].vn_hat = vn_hat
-        sap_info[i_p].mu_hat = sap_info[i_p].mu * Rt * sap_info[i_p].Rn_inv
-        sap_info[i_p].mu_factor = 1.0 / (1.0 + sap_info[i_p].mu * sap_info[i_p].mu_hat)
+    def compute_contact_cost_gamma_G(
+        self, i_p: int, vc: qd.types.vector(3), sap_info: SAPInfo, sap_config: qd.template()
+    ):
+        """
+        Return the cost of a contact pair at a contact velocity, its impulse and its Hessian.
+
+        The pair is i_p and the velocity `vc`, which holds the tangential velocities then the normal one, positive when
+        the sides move apart. The normal impulse is the projection of the regularized normal velocity error on the
+        positive half-line. With lagged friction, the friction impulse is mu * n0 times the tangential velocity over its
+        soft norm sqrt(|vt|^2 + vs^2), n0 being the normal impulse of the previous substep (see
+        kernel_compute_regularization). Otherwise, the impulse is the projection of the regularized velocity error on
+        the friction cone, as in SAP.
+        """
+        cost = gs.qd_float(0.0)
+        gamma = qd.Vector.zero(gs.qd_float, 3)
+        G = qd.Matrix.zero(gs.qd_float, 3, 3)
+        normal = qd.Vector([0.0, 0.0, 1.0], dt=gs.qd_float)
+        Pn = normal.outer_product(normal)
+        if qd.static(sap_config.enable_lagged_friction):
+            gn = (
+                qd.max(self.contact_pairs.contact_info.vn_hat[i_p] - vc[2], 0.0)
+                * self.contact_pairs.contact_info.Rn_inv[i_p]
+            )
+            if gn > 0.0:
+                G = self.contact_pairs.contact_info.Rn_inv[i_p] * Pn
+            vt = vc - vc[2] * normal
+            vs = self.contact_pairs.contact_info.vs[i_p]
+            vt_soft = qd.sqrt(vt.norm_sqr() + vs**2)
+            t_hat = vt / vt_soft
+            mu_n0 = self.contact_pairs.contact_info.mu_n0[i_p]
+            cost = mu_n0 * (vt_soft - vs) + 0.5 * self.contact_pairs.contact_info.Rn[i_p] * gn**2
+            gamma = gn * normal - mu_n0 * t_hat
+            G = G + mu_n0 / vt_soft * (qd.Matrix.identity(gs.qd_float, 3) - t_hat.outer_product(t_hat) - Pn)
+        else:
+            R = qd.Vector(
+                [
+                    self.contact_pairs.contact_info.Rt[i_p],
+                    self.contact_pairs.contact_info.Rt[i_p],
+                    self.contact_pairs.contact_info.Rn[i_p],
+                ]
+            )
+            R_inv = qd.Vector(
+                [
+                    self.contact_pairs.contact_info.Rt_inv[i_p],
+                    self.contact_pairs.contact_info.Rt_inv[i_p],
+                    self.contact_pairs.contact_info.Rn_inv[i_p],
+                ]
+            )
+            y = (qd.Vector([0.0, 0.0, self.contact_pairs.contact_info.vn_hat[i_p]]) - vc) * R_inv
+            yr = y[:2].norm(sap_info.precision[None])
+            yn = y[2]
+            t_hat = y[:2] / yr
+            mu = self.contact_pairs.contact_info.mu[i_p]
+            mu_hat = self.contact_pairs.contact_info.mu_hat[i_p]
+            mu_factor = self.contact_pairs.contact_info.mu_factor[i_p]
+            # Stiction, inside the friction cone
+            if yr <= mu * yn:
+                gamma = y
+                G = R_inv[0] * qd.Matrix.identity(gs.qd_float, 3) + (R_inv[2] - R_inv[0]) * Pn
+            # Sliding, on the boundary of the friction cone, the other cases being out of contact
+            elif -mu_hat * yr < yn and yn < yr / mu:
+                gn = (yn + mu_hat * yr) * mu_factor
+                gt = mu * gn * t_hat
+                gamma = qd.Vector([gt[0], gt[1], gn])
+                P = t_hat.outer_product(t_hat)
+                Pperp = qd.Matrix.identity(gs.qd_float, 2) - P
+                G[:2, :2] = mu * (gn / yr * Pperp + mu_hat * mu_factor * P) * R_inv[0]
+                G[:2, 2] = mu * mu_factor * t_hat * R_inv[2]
+                G[2, :2] = mu_hat * mu_factor * t_hat * R_inv[0]
+                G[2, 2] = mu_factor * R_inv[2]
+            cost = 0.5 * gamma.dot(R * gamma)
+        return cost, gamma, G
+
+
+class FloorContactMixin:
+    """A contact handler whose pairs touch the floor, whose world axes frame the velocity of its contacts."""
+
+    @qd.func
+    def contact_frame(self, i_c: int):
+        """Return the identity, the normal of the floor being the last world axis."""
+        return qd.Matrix.identity(gs.qd_float, 3)
+
+
+class GeomsTreeMixin:
+    """The tree of the rigid geoms of each environment of a contact handler querying the meshes of the geoms.
+
+    The handler holds the tree (`geoms_tree`, `geoms_tree_config`), the geom it leaves out, -1 for none
+    (`excluded_geom_idx`), and its query, an instance query over the geoms (`query`).
+    """
+
+    def update_geoms_tree(self, geoms_state: GeomsState) -> None:
+        """Build the tree of the geoms of each environment from their boxes."""
+        # The forward kinematics of the rigid solver refits the box of each geom with its pose (see
+        # func_update_geom_aabb), before the coupler reads it.
+        kernel_build_instances_tree(
+            self.excluded_geom_idx,
+            geoms_state.aabb_min,
+            geoms_state.aabb_max,
+            self.geoms_tree,
+            self.query.instances,
+            self.geoms_tree_config,
+            eps=gs.EPS,
+        )
 
 
 @qd.data_oriented
 class RigidContactHandler(BaseContactHandler):
-    def __init__(
-        self,
-        simulator: "Simulator",
-    ) -> None:
-        super().__init__(simulator)
-        self.rigid_solver = self.sim.rigid_solver
+    n_rigid_sides = 1
+    # The sign of the velocity of the link at each side in the velocity of the contact pairs
+    rigid_sides_sign = (1.0,)
 
-    # FIXME This function is similar to the one in constraint_solver.py:add_collision_constraints.
-    # Consider refactoring, using better naming, and removing while.
+    # The shared kernels call it to find the link of each side (contact ordering, link incidence lists, patch keys)
     @qd.func
-    def compute_jacobian(
-        self, links_info: array_class.LinksInfo, dofs_state: array_class.DofsState, links_state: array_class.LinksState
-    ):
-        self.Jt.fill(0.0)
-        for i_p in range(self.n_contact_pairs[None]):
-            link = self.contact_pairs[i_p].link_idx
-            i_b = self.contact_pairs[i_p].batch_idx
-            while link > -1:
-                link_maybe_batch = [link, i_b] if qd.static(self.rigid_solver._options.batch_links_info) else link
-                # reverse order to make sure dofs in each row of self.jac_dofs_idx is strictly descending
-                for i_d_ in range(links_info.n_dofs[link_maybe_batch]):
-                    i_d = links_info.dof_end[link_maybe_batch] - 1 - i_d_
-
-                    cdof_ang = dofs_state.cdof_ang[i_d, i_b]
-                    cdof_vel = dofs_state.cdof_vel[i_d, i_b]
-
-                    t_quat = gu.qd_identity_quat()
-                    t_pos = self.contact_pairs[i_p].contact_pos - links_state.root_COM[link, i_b]
-                    _, vel = gu.qd_transform_motion_by_trans_quat(cdof_ang, cdof_vel, t_pos, t_quat)
-
-                    diff = vel
-                    jac = diff
-                    self.Jt[i_p, i_d] = self.Jt[i_p, i_d] + jac
-                link = links_info.parent_idx[link_maybe_batch]
+    def rigid_side_link(self, i_c: int, i_side: int):
+        """Return the link at a side of a contact pair."""
+        return self.contact_pairs.link_idx[i_c]
 
     @qd.func
-    def compute_gradient_hessian_diag(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            vc = self.compute_contact_velocity(i_p)
-            self.compute_contact_gamma_G(sap_info, i_p, vc)
-            self.add_Jt_x(self.coupler.rigid_state_dof.gradient, i_p, -sap_info[i_p].gamma)
-            self.add_Jt_x(self.coupler.rigid_state_dof.impulse, i_p, sap_info[i_p].gamma)
+    def side_wrench(self, i_c: int, i_side: int, pos_ref: qd.types.vector(3), op: qd.template()):
+        """Return the force and the torque about a point that a contact pair applies to the link at one of its sides.
 
-    @qd.func
-    def compute_pcg_matrix_vector_product(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            # Jt @ G @ J @ p
-            Jp = self.compute_Jx(i_p, self.coupler.pcg_rigid_state_dof.p)
-            GJp = sap_info[i_p].G @ Jp
-            self.add_Jt_x(self.coupler.pcg_rigid_state_dof.Ap, i_p, GJp)
-
-    @qd.func
-    def compute_contact_velocity(self, i_p):
+        The force is the impulse of the pair, or past the gradient the product of its Hessian with the Jacobian of the
+        search direction (see contact_impulse).
         """
-        Compute the contact velocity in the contact frame.
+        sign = 0.0
+        for i in qd.static(range(self.n_rigid_sides)):
+            if i_side == i:
+                sign = self.rigid_sides_sign[i]
+        f = sign * self.contact_impulse(i_c, op=op)
+        return f, (self.contact_pairs.contact_pos[i_c] - pos_ref).cross(f)
+
+    @qd.func
+    def side_hessian(self, i_c: int, pos_ref: qd.types.vector(3)):
+        """Return the Hessian of the cost of a contact pair with respect to the spatial velocity of a link at a side.
+
+        The spatial velocity stacks the linear velocity of the link at the point pos_ref and its angular velocity. The
+        velocity of the contact point is W^T times it, W = [I; [r]x] mapping a force to the wrench about pos_ref, r the
+        position of the contact relative to it, so that the Hessian is W G W^T, G the Hessian of the pair. The sign of
+        the side cancels out.
         """
-        return self.compute_Jx(i_p, self.coupler.rigid_state_dof.v)
+        G = self.contact_hessian(i_c)
+        R = gu.qd_vec_to_skew(self.contact_pairs.contact_pos[i_c] - pos_ref)
+        R_G = R @ G
+        hessian = qd.Matrix.zero(gs.qd_float, 6, 6)
+        hessian[:3, :3] = G
+        hessian[:3, 3:] = R_G.transpose()
+        hessian[3:, :3] = R_G
+        hessian[3:, 3:] = R_G @ R.transpose()
+        return hessian
 
     @qd.func
-    def prepare_search_direction_data(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in qd.ndrange(self.n_contact_pairs[None]):
-            i_b = self.contact_pairs[i_p].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                sap_info[i_p].dvc = self.compute_Jx(i_p, self.coupler.pcg_rigid_state_dof.x)
-
-    @qd.func
-    def compute_delassus_world_frame(
+    def compute_delassus(
         self,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
+        i_p: int,
+        i_lane: int,
+        i_slot0: int,
+        chains_dof: qd.Tensor,
+        chains_w: qd.Tensor,
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        rigid_info: RigidInfo,
+        sap_config: qd.template(),
+        n_chain: int,
     ):
-        self.coupler.rigid_solve_jacobian(
-            self.Jt,
-            self.M_inv_Jt,
-            self.n_contact_pairs[None],
-            self.contact_pairs.batch_idx,
-            3,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
+        return func_link_point_delassus(
+            self.contact_pairs.link_idx[i_p],
+            -1,
+            self.contact_pairs.batch_idx[i_p],
+            i_lane,
+            i_slot0,
+            self.contact_pairs.contact_pos[i_p],
+            chains_dof,
+            chains_w,
+            dofs_state,
+            links_state,
+            links_info,
+            rigid_info,
+            sap_config,
+            n_chain,
+            mode=0,
         )
-        self.W.fill(0.0)
-        for i_p, i_d, i, j in qd.ndrange(self.n_contact_pairs[None], self.rigid_solver.n_dofs, 3, 3):
-            self.W[i_p][i, j] += self.M_inv_Jt[i_p, i_d][i] * self.Jt[i_p, i_d][j]
 
     @qd.func
-    def compute_delassus(self, i_p):
-        return self.W[i_p]
-
-    @qd.func
-    def compute_Jx(self, i_p, x):
-        pairs = qd.static(self.contact_pairs)
-        i_b = pairs[i_p].batch_idx
-        Jx = qd.Vector.zero(gs.qd_float, 3)
-        for i in range(self.rigid_solver.n_dofs):
-            Jx = Jx + self.Jt[i_p, i] * x[i_b, i]
-        return Jx
-
-    @qd.func
-    def add_Jt_x(self, y, i_p, x):
-        pairs = qd.static(self.contact_pairs)
-        i_b = pairs[i_p].batch_idx
-        for i in range(self.rigid_solver.n_dofs):
-            y[i_b, i] += self.Jt[i_p, i].dot(x)
-
-
-@qd.data_oriented
-class RigidRigidContactHandler(RigidContactHandler):
-    def __init__(
+    def compute_Jx(
         self,
-        simulator: "Simulator",
-    ) -> None:
-        super().__init__(simulator)
-
-    @qd.func
-    def compute_jacobian(
-        self, links_info: array_class.LinksInfo, dofs_state: array_class.DofsState, links_state: array_class.LinksState
+        i_p: int,
+        x_fem: qd.Tensor,
+        x_rigid: qd.Tensor,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_config: qd.template(),
     ):
-        self.Jt.fill(0.0)
-        pairs = qd.static(self.contact_pairs)
-        for i_p in range(self.n_contact_pairs[None]):
-            i_b = pairs[i_p].batch_idx
-            link = pairs[i_p].link_idx0
-            while link > -1:
-                link_maybe_batch = [link, i_b] if qd.static(self.rigid_solver._options.batch_links_info) else link
-                # reverse order to make sure dofs in each row of self.jac_dofs_idx is strictly descending
-                for i_d_ in range(links_info.n_dofs[link_maybe_batch]):
-                    i_d = links_info.dof_end[link_maybe_batch] - 1 - i_d_
-
-                    cdof_ang = dofs_state.cdof_ang[i_d, i_b]
-                    cdof_vel = dofs_state.cdof_vel[i_d, i_b]
-
-                    t_quat = gu.qd_identity_quat()
-                    t_pos = pairs[i_p].contact_pos - links_state.root_COM[link, i_b]
-                    _, vel = gu.qd_transform_motion_by_trans_quat(cdof_ang, cdof_vel, t_pos, t_quat)
-
-                    self.Jt[i_p, i_d] = self.Jt[i_p, i_d] + vel
-                link = links_info.parent_idx[link_maybe_batch]
-            link = pairs[i_p].link_idx1
-            while link > -1:
-                link_maybe_batch = [link, i_b] if qd.static(self.rigid_solver._options.batch_links_info) else link
-                # reverse order to make sure dofs in each row of self.jac_dofs_idx is strictly descending
-                for i_d_ in range(links_info.n_dofs[link_maybe_batch]):
-                    i_d = links_info.dof_end[link_maybe_batch] - 1 - i_d_
-
-                    cdof_ang = dofs_state.cdof_ang[i_d, i_b]
-                    cdof_vel = dofs_state.cdof_vel[i_d, i_b]
-
-                    t_quat = gu.qd_identity_quat()
-                    t_pos = pairs[i_p].contact_pos - links_state.root_COM[link, i_b]
-                    _, vel = gu.qd_transform_motion_by_trans_quat(cdof_ang, cdof_vel, t_pos, t_quat)
-
-                    self.Jt[i_p, i_d] = self.Jt[i_p, i_d] - vel
-                link = links_info.parent_idx[link_maybe_batch]
-
-    @qd.func
-    def compute_delassus(self, i_p):
-        pairs = qd.static(self.contact_pairs)
-        world = qd.Matrix.cols([pairs[i_p].tangent0, pairs[i_p].tangent1, pairs[i_p].normal])
-        return world.transpose() @ self.W[i_p] @ world
-
-    @qd.func
-    def compute_Jx(self, i_p, x):
-        pairs = qd.static(self.contact_pairs)
-        i_b = pairs[i_p].batch_idx
-        Jx = qd.Vector.zero(gs.qd_float, 3)
-        for i in range(self.rigid_solver.n_dofs):
-            Jx = Jx + self.Jt[i_p, i] * x[i_b, i]
-        Jx = qd.Vector([Jx.dot(pairs[i_p].tangent0), Jx.dot(pairs[i_p].tangent1), Jx.dot(pairs[i_p].normal)])
+        Jx, _ = func_link_point_jacobian_product(
+            self.contact_pairs.link_idx[i_p],
+            self.contact_pairs.batch_idx[i_p],
+            self.contact_pairs.contact_pos[i_p],
+            x_rigid,
+            dofs_state,
+            links_state,
+            links_info,
+            sap_config,
+        )
         return Jx
 
-    @qd.func
-    def add_Jt_x(self, y, i_p, x):
-        pairs = qd.static(self.contact_pairs)
-        i_b = pairs[i_p].batch_idx
-        world = qd.Matrix.cols([pairs[i_p].tangent0, pairs[i_p].tangent1, pairs[i_p].normal])
-        x_ = world @ x
-        for i in range(self.rigid_solver.n_dofs):
-            y[i_b, i] += self.Jt[i_p, i].dot(x_)
-
 
 @qd.data_oriented
-class FEMContactHandler(BaseContactHandler):
-    def __init__(
-        self,
-        simulator: "Simulator",
-    ) -> None:
-        super().__init__(simulator)
-        self.fem_solver = simulator.fem_solver
+class RigidFEMSnapHandler(RigidContactHandler):
+    """Couple a FEM vertex and a point fixed in a rigid link by a damped spring."""
 
-    @qd.func
-    def compute_gradient_hessian_diag(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            vc = self.compute_Jx(i_p, self.coupler.fem_state_v.v)
-            self.compute_contact_gamma_G(sap_info, i_p, vc)
-            self.add_Jt_x(self.coupler.fem_state_v.gradient, i_p, -sap_info[i_p].gamma)
-            self.add_Jt_x(self.coupler.fem_state_v.impulse, i_p, sap_info[i_p].gamma)
-            self.add_Jt_A_J_diag3x3(self.coupler.pcg_fem_state_v.diag3x3, i_p, sap_info[i_p].G)
+    is_bilateral = True
+    n_fem_corners = 1
+    rigid_sides_sign = (-1.0,)
 
-    @qd.func
-    def prepare_search_direction_data(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in qd.ndrange(self.n_contact_pairs[None]):
-            i_b = self.contact_pairs[i_p].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                sap_info[i_p].dvc = self.compute_Jx(i_p, self.coupler.pcg_fem_state_v.x)
-
-    @qd.func
-    def compute_pcg_matrix_vector_product(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            # Jt @ G @ J @ p
-            x = self.compute_Jx(i_p, self.coupler.pcg_fem_state_v.p)
-            x = sap_info[i_p].G @ x
-            self.add_Jt_x(self.coupler.pcg_fem_state_v.Ap, i_p, x)
-
-    @qd.func
-    def compute_contact_velocity(self, i_p):
-        """
-        Compute the contact velocity in the contact frame.
-        """
-        return self.compute_Jx(i_p, self.coupler.fem_state_v.v)
-
-
-@qd.data_oriented
-class RigidFEMContactHandler(RigidContactHandler):
-    def __init__(
-        self,
-        simulator: "Simulator",
-    ) -> None:
-        super().__init__(simulator)
-        self.fem_solver = simulator.fem_solver
-
-    @qd.func
-    def compute_gradient_hessian_diag(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            vc = self.compute_Jx(i_p, self.coupler.fem_state_v.v, self.coupler.rigid_state_dof.v)
-            self.compute_contact_gamma_G(sap_info, i_p, vc)
-            self.add_Jt_x(
-                self.coupler.fem_state_v.gradient, self.coupler.rigid_state_dof.gradient, i_p, -sap_info[i_p].gamma
-            )
-            self.add_Jt_x(
-                self.coupler.fem_state_v.impulse, self.coupler.rigid_state_dof.impulse, i_p, sap_info[i_p].gamma
-            )
-            self.add_Jt_A_J_diag3x3(self.coupler.pcg_fem_state_v.diag3x3, i_p, sap_info[i_p].G)
-
-    @qd.func
-    def prepare_search_direction_data(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in qd.ndrange(self.n_contact_pairs[None]):
-            i_b = self.contact_pairs[i_p].batch_idx
-            if self.coupler.batch_linesearch_active[i_b]:
-                sap_info[i_p].dvc = self.compute_Jx(
-                    i_p, self.coupler.pcg_fem_state_v.x, self.coupler.pcg_rigid_state_dof.x
-                )
-
-    @qd.func
-    def compute_pcg_matrix_vector_product(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            # Jt @ G @ J @ p
-            x = self.compute_Jx(i_p, self.coupler.pcg_fem_state_v.p, self.coupler.pcg_rigid_state_dof.p)
-            x = sap_info[i_p].G @ x
-            self.add_Jt_x(self.coupler.pcg_fem_state_v.Ap, self.coupler.pcg_rigid_state_dof.Ap, i_p, x)
-
-    @qd.func
-    def compute_contact_velocity(self, i_p):
-        """
-        Compute the contact velocity in the contact frame.
-        """
-        return self.compute_Jx(i_p, self.coupler.fem_state_v.v, self.coupler.rigid_state_dof.v)
-
-
-@qd.data_oriented
-class RigidFEMSnapCoarsePreconditioner:
-    """Add six material-region FEM motion columns to the ordinary coupled PCG preconditioner."""
-
-    def __init__(self, coupler):
-        self.coupler = coupler
-        self.fem = coupler.fem_solver
-        self.snap = coupler.rigid_fem_snap
-        self.native = coupler.rigid_fem_contact if coupler._enable_rigid_fem_contact else None
-        self.self_tet = coupler.fem_self_tet_contact if coupler._enable_fem_self_tet_contact else None
-        self.floor = (coupler.fem_floor_tet_contact
-                      if coupler._fem_floor_contact_type == FEMFloorContactType.TET else None)
-        self._has_native = self.native is not None
-        self._has_self_tet = self.self_tet is not None
-        self._has_floor = self.floor is not None
-        self._activate_all_materials = coupler._enable_rigid_fem_snap_coarse_all_materials
-        self._B = coupler._B
-        self.n_vertices = self.fem.n_vertices
-        mu, lam = self.fem.elements_i.mu.to_numpy(), self.fem.elements_i.lam.to_numpy()
-        tetrahedra = self.fem.elements_i.el2v.to_numpy()
-        supports, self.groups = [], []
-        preferred = np.full(self.n_vertices, -1, dtype=gs.np_int)
-        preferred_E = np.full(self.n_vertices, -np.inf)
-        for entity in self.fem.entities:
-            elements = slice(entity.el_start, entity.el_start + entity.n_elements)
-            materials, inverse = np.unique(np.column_stack((mu[elements], lam[elements])), axis=0,
-                                           return_inverse=True)
-            for material_idx, (group_mu, group_lam) in enumerate(materials):
-                vertices = np.unique(tetrahedra[elements][inverse == material_idx])
-                young = group_mu * (3 * group_lam + 2 * group_mu) / (group_lam + group_mu)
-                group = len(supports)
-                support = np.zeros(self.n_vertices, dtype=np.bool_)
-                support[vertices] = True
-                supports.append(support)
-                selected = vertices[young > preferred_E[vertices]]
-                preferred[selected], preferred_E[selected] = group, young
-                self.groups.append({"fem_entity_idx": int(entity.idx), "mu": float(group_mu),
-                                    "lambda": float(group_lam), "youngs_modulus_pa": float(young),
-                                    "vertex_count": int(len(vertices))})
-        self.n_groups = len(supports)
-        self.support = qd.field(gs.qd_bool, shape=(self.n_groups, self.n_vertices))
-        self.support.from_numpy(np.asarray(supports))
-        self.preferred_group = qd.field(gs.qd_int, shape=(self.n_vertices,))
-        self.preferred_group.from_numpy(preferred)
-        self.count = qd.field(gs.qd_int, shape=(self.n_groups,))
-        self.count.from_numpy(np.asarray([s.sum() for s in supports], dtype=gs.np_int))
-        self.active = qd.field(gs.qd_bool, shape=(self._B, self.n_groups))
-        self.centroid = qd.field(gs.qd_vec3, shape=(self._B, self.n_groups))
-        self.basis = qd.field(gs.qd_vec3, shape=(self._B, self.n_groups, self.n_vertices, 6))
-        vec6, mat6 = qd.types.vector(6, gs.qd_float), qd.types.matrix(6, 6, gs.qd_float)
-        self.norm_squared = qd.field(vec6, shape=(self._B, self.n_groups))
-        self.matrix = qd.field(mat6, shape=(self._B, self.n_groups))
-        self.inverse = qd.field(mat6, shape=(self._B, self.n_groups))
-        self.rhs = qd.field(vec6, shape=(self._B, self.n_groups))
-        self.coeff = qd.field(vec6, shape=(self._B, self.n_groups))
-
-    def refresh(self, i_step):
-        self.refresh_basis(i_step)
-
-    @qd.kernel
-    def refresh_basis(self, i_step: qd.i32):
-        self.active.fill(False)
-        self.centroid.fill(0.0)
-        self.norm_squared.fill(0.0)
-        self.basis.fill(0.0)
-        if qd.static(self._activate_all_materials):
-            for batch, group in qd.ndrange(self._B, self.n_groups):
-                self.active[batch, group] = self.coupler.batch_active[batch]
-        else:
-            for row in range(self.snap.n_contact_pairs[None]):
-                pair = self.snap.contact_pairs[row]
-                self.active[pair.batch_idx, self.preferred_group[pair.vertex_idx]] = True
-            if qd.static(self._has_native):
-                for row in range(self.native.n_contact_pairs[None]):
-                    pair = self.native.contact_pairs[row]
-                    vertices = self.fem.elements_i[pair.geom_idx0].el2v
-                    for corner in qd.static(range(4)):
-                        self.active[pair.batch_idx, self.preferred_group[vertices[corner]]] = True
-            if qd.static(self._has_self_tet):
-                for row in range(self.self_tet.n_contact_pairs[None]):
-                    pair = self.self_tet.contact_pairs[row]
-                    vertices0 = self.fem.elements_i[pair.geom_idx0].el2v
-                    vertices1 = self.fem.elements_i[pair.geom_idx1].el2v
-                    for corner in qd.static(range(4)):
-                        self.active[pair.batch_idx, self.preferred_group[vertices0[corner]]] = True
-                        self.active[pair.batch_idx, self.preferred_group[vertices1[corner]]] = True
-            if qd.static(self._has_floor):
-                for row in range(self.floor.n_contact_pairs[None]):
-                    pair = self.floor.contact_pairs[row]
-                    vertices = self.fem.elements_i[pair.geom_idx].el2v
-                    for corner in qd.static(range(4)):
-                        self.active[pair.batch_idx, self.preferred_group[vertices[corner]]] = True
-        for batch, group, vertex in qd.ndrange(self._B, self.n_groups, self.n_vertices):
-            if self.active[batch, group] and self.support[group, vertex]:
-                self.centroid[batch, group] += self.fem.elements_v[i_step, vertex, batch].pos / self.count[group]
-        for batch, group, vertex, mode in qd.ndrange(self._B, self.n_groups, self.n_vertices, 6):
-            if self.active[batch, group] and self.support[group, vertex]:
-                axis = qd.Vector.zero(gs.qd_float, 3)
-                value = qd.Vector.zero(gs.qd_float, 3)
-                if mode < 3:
-                    axis[mode] = 1.0
-                    value = axis
-                else:
-                    axis[mode - 3] = 1.0
-                    value = axis.cross(self.fem.elements_v[i_step, vertex, batch].pos - self.centroid[batch, group])
-                self.basis[batch, group, vertex, mode] = value
-                self.norm_squared[batch, group][mode] += value.norm_sqr()
-        for batch, group, vertex, mode in qd.ndrange(self._B, self.n_groups, self.n_vertices, 6):
-            if self.active[batch, group] and self.support[group, vertex]:
-                self.basis[batch, group, vertex, mode] /= qd.sqrt(self.norm_squared[batch, group][mode])
-
-    @qd.kernel
-    def load_column(self, group: qd.i32, mode: qd.i32):
-        for batch in range(self._B):
-            self.coupler.batch_pcg_active[batch] = self.coupler.batch_active[batch] and self.active[batch, group]
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            self.coupler.pcg_fem_state_v[batch, vertex].p = self.basis[batch, group, vertex, mode]
-        self.coupler.pcg_rigid_state_dof.p.fill(0.0)
-
-    @qd.kernel
-    def product_and_reduce(self, group: qd.i32, column: qd.i32,
-                           rigid_global_info: array_class.RigidGlobalInfo):
-        self.coupler.compute_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-        for batch, vertex, row in qd.ndrange(self._B, self.n_vertices, 6):
-            if self.coupler.batch_pcg_active[batch]:
-                self.matrix[batch, group][row, column] += self.basis[batch, group, vertex, row].dot(
-                    self.coupler.pcg_fem_state_v[batch, vertex].Ap)
-
-    @qd.kernel
-    def invert(self):
-        for batch, group in qd.ndrange(self._B, self.n_groups):
-            if self.coupler.batch_active[batch] and self.active[batch, group]:
-                self.inverse[batch, group] = self.matrix[batch, group].inverse()
-
-    def prepare(self):
-        self.matrix.fill(0.0)
-        for group in range(self.n_groups):
-            for mode in range(6):
-                self.load_column(group, mode)
-                self.product_and_reduce(group, mode, self.coupler.rigid_solver._rigid_global_info)
-        self.invert()
-
-    @qd.kernel
-    def apply(self):
-        self.rhs.fill(0.0)
-        for batch, group, vertex, mode in qd.ndrange(self._B, self.n_groups, self.n_vertices, 6):
-            if self.coupler.batch_pcg_active[batch] and self.active[batch, group]:
-                self.rhs[batch, group][mode] += self.basis[batch, group, vertex, mode].dot(
-                    self.coupler.pcg_fem_state_v[batch, vertex].r)
-        for batch, group in qd.ndrange(self._B, self.n_groups):
-            if self.coupler.batch_pcg_active[batch] and self.active[batch, group]:
-                self.coeff[batch, group] = self.inverse[batch, group] @ self.rhs[batch, group]
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            if self.coupler.batch_pcg_active[batch]:
-                correction = qd.Vector.zero(gs.qd_float, 3)
-                for group, mode in qd.ndrange(self.n_groups, 6):
-                    if self.active[batch, group]:
-                        correction += self.basis[batch, group, vertex, mode] * self.coeff[batch, group][mode]
-                self.coupler.pcg_fem_state_v[batch, vertex].z += correction
-
-
-@qd.data_oriented
-class RigidFEMVertexSnapHandler(RigidFEMContactHandler):
-    """Persistent finite Kelvin--Voigt vertex/link rows in world coordinates."""
-
-    def __init__(self, simulator, capacity):
-        super().__init__(simulator)
-        self.name = "RigidFEMVertexSnapHandler"
+    def __init__(self, simulator: "Simulator", capacity: int) -> None:
+        self.fem_solver, self.rigid_solver = simulator.fem_solver, simulator.rigid_solver
         self.max_contact_pairs = capacity
-        self.contact_pairs = qd.types.struct(
-            batch_idx=gs.qd_int, vertex_idx=gs.qd_int, link_idx=gs.qd_int,
-            local_anchor=gs.qd_vec3, contact_pos=gs.qd_vec3, link_origin=gs.qd_vec3,
-            vertex_pos=gs.qd_vec3, gap=gs.qd_vec3, vhat=gs.qd_vec3,
-            stiffness=gs.qd_float, damping_time=gs.qd_float, weight=gs.qd_float,
-            public_gamma=gs.qd_vec3, sap_info=self.sap_contact_info_type,
-        ).field(shape=(capacity,))
-        self.Jt = qd.field(gs.qd_vec3, shape=(capacity, self.rigid_solver.n_dofs))
-        self.bindings = []
+        self.key_bits = max(1, capacity - 1).bit_length()
+        self.snap = RigidFEMSnapData(sizes=dict(envs=simulator.n_envs_, contact_pairs=capacity))
+        self.contact_pairs = self.snap.pairs
         self.completed_substep = None
-        self.n_contact_pairs[None] = 0
+        self._entities_by_idx = {entity.idx: entity for entity in self.fem_solver.entities}
 
     def add(self, fem_entity, verts_idx_local, rigid_links, stiffness_npm, damping_time_s, env_idx):
-        indices = np.asarray(verts_idx_local, dtype=np.int64)
-        stiffness = np.asarray(stiffness_npm, dtype=np.float64)
+        vertices_idx = np.asarray(verts_idx_local)
+        stiffness = np.asarray(stiffness_npm, dtype=gs.np_float)
         links = tuple(rigid_links)
-        count = len(indices)
-        if indices.shape != (count,) or stiffness.shape != (count,) or len(links) != count or count == 0:
-            gs.raise_exception("Snap requires one vertex, rigid link and stiffness per row")
+        count = len(links)
+        if vertices_idx.shape != (count,) or stiffness.shape != (count,) or count == 0:
+            gs.raise_exception("Snap requires one vertex, rigid link, and stiffness per row.")
+        if not np.issubdtype(vertices_idx.dtype, np.integer):
+            gs.raise_exception("Snap vertices must be given as integer indices.")
         if not any(fem_entity is entity for entity in self.fem_solver.entities):
-            gs.raise_exception("Snap FEM entity belongs to another scene")
-        if np.any(indices < 0) or np.any(indices >= fem_entity.n_vertices) or not 0 <= env_idx < self.sim._B:
-            gs.raise_exception("Snap vertex or environment index is out of range")
-        if not np.all(np.isfinite(stiffness)) or np.any(stiffness <= 0):
-            gs.raise_exception("Snap stiffness must be finite and positive")
-        if not np.isfinite(damping_time_s) or damping_time_s < 0:
-            gs.raise_exception("Snap damping time must be finite and nonnegative")
-        if any(not any(link is candidate for candidate in self.rigid_solver.links) for link in links):
-            gs.raise_exception("Snap rigid link belongs to another scene")
-        start = len(self.bindings)
+            gs.raise_exception("Snap FEM entity belongs to another scene.")
+        if (
+            np.any(vertices_idx < 0)
+            or np.any(vertices_idx >= fem_entity.n_vertices)
+            or not 0 <= env_idx < self.fem_solver.n_envs_
+        ):
+            gs.raise_exception("Snap vertex or environment index is out of range.")
+        if not np.isfinite(stiffness).all() or np.any(stiffness <= 0.0):
+            gs.raise_exception("Snap stiffness must be finite and positive.")
+        damping_time = float(damping_time_s)
+        if not math.isfinite(damping_time) or damping_time < 0.0:
+            gs.raise_exception("Snap damping time must be finite and nonnegative.")
+        links_by_idx = self.rigid_solver.links
+        if any(not 0 <= link.idx < len(links_by_idx) or links_by_idx[link.idx] is not link for link in links):
+            gs.raise_exception("Snap rigid link belongs to another scene.")
+        bindings = self.snap.bindings
+        start = qd_to_numpy(bindings.n_rows).item()
         if start + count > self.max_contact_pairs:
-            gs.raise_exception("Snap row capacity exceeded")
-        positions = fem_entity.get_state(track_grad=False).pos.detach().cpu().numpy().reshape(self.sim._B, -1, 3)
-        new_bindings = []
-        for local_vertex, link, k in zip(indices, links, stiffness):
-            p = link.get_pos(relative=False).detach().cpu().numpy().reshape(self.sim._B, 3)[env_idx]
-            q = link.get_quat(relative=False).detach().cpu().numpy().reshape(self.sim._B, 4)[env_idx]
-            x = positions[env_idx, local_vertex]
-            local_anchor = gu.quat_to_R(q).T @ (x - p)
-            new_bindings.append({
-                "row_id": start + len(new_bindings), "env_idx": int(env_idx),
-                "fem_entity_idx": int(fem_entity.idx), "fem_entity_name": str(fem_entity.name),
-                "vertex_idx_local": int(local_vertex), "vertex_idx_global": int(fem_entity.v_start + local_vertex),
-                "rigid_entity_idx": int(link.entity.idx), "rigid_entity_name": str(link.entity.name),
-                "rigid_link_idx": int(link.idx), "rigid_link_name": str(link.name),
-                "local_anchor_m": local_anchor.tolist(), "stiffness_npm": float(k),
-                "damping_time_s": float(damping_time_s), "capture_vertex_position_m": x.tolist(),
-            })
-        # Publish the active prefix only after the complete batch was captured and written.
-        pairs = self.contact_pairs
-        for row in new_bindings:
-            i = row["row_id"]
-            pairs.batch_idx[i] = row["env_idx"]
-            pairs.vertex_idx[i] = row["vertex_idx_global"]
-            pairs.link_idx[i] = row["rigid_link_idx"]
-            pairs.local_anchor[i] = row["local_anchor_m"]
-            pairs.stiffness[i] = row["stiffness_npm"]
-            pairs.damping_time[i] = row["damping_time_s"]
-            pairs.public_gamma[i] = (0.0, 0.0, 0.0)
-        self.bindings.extend(new_bindings)
-        self.n_contact_pairs[None] = len(self.bindings)
-        return np.arange(start, len(self.bindings), dtype=np.int64)
+            gs.raise_exception("Snap row capacity exceeded.")
+        envs_idx = (int(env_idx),) if self.fem_solver.n_envs else None
+        links_idx = [link.idx for link in links]
+        vertex_pos = fem_entity.get_verts_pos(vertices_idx.tolist(), envs_idx)
+        link_pos = self.rigid_solver.get_links_pos(links_idx, envs_idx, relative=False)
+        link_quat = self.rigid_solver.get_links_quat(links_idx, envs_idx, relative=False)
+        if envs_idx is not None:
+            vertex_pos, link_pos, link_quat = vertex_pos[0], link_pos[0], link_quat[0]
+        local_anchor = gu.inv_transform_by_trans_quat(vertex_pos, link_pos, link_quat)
+        kernel_add_rigid_fem_snap_bindings(
+            int(env_idx),
+            fem_entity.idx,
+            fem_entity.v_start,
+            damping_time,
+            torch.as_tensor(vertices_idx, dtype=gs.tc_int, device=gs.device),
+            torch.as_tensor(links_idx, dtype=gs.tc_int, device=gs.device),
+            torch.as_tensor(stiffness, device=gs.device),
+            local_anchor.contiguous(),
+            vertex_pos.contiguous(),
+            bindings,
+            self.contact_pairs,
+        )
+        return np.arange(start, start + count, dtype=np.int64)
 
     def clear(self, fem_entity=None):
-        if fem_entity is None:
-            self.bindings.clear()
-        else:
-            if not any(fem_entity is entity for entity in self.fem_solver.entities):
-                gs.raise_exception("Snap FEM entity belongs to another scene")
-            retained = [row for row in self.bindings if row["fem_entity_idx"] != fem_entity.idx]
-            # Increasing source indices permit in-place forward compaction without recapture.
-            for destination, row in enumerate(retained):
-                self._copy_binding_row(destination, row["row_id"])
-            self.bindings = [dict(row, row_id=i) for i, row in enumerate(retained)]
-        self.n_contact_pairs[None] = len(self.bindings)
+        if fem_entity is not None and not any(fem_entity is entity for entity in self.fem_solver.entities):
+            gs.raise_exception("Snap FEM entity belongs to another scene.")
+        kernel_clear_rigid_fem_snap_bindings(
+            fem_entity.idx if fem_entity is not None else -1, self.snap.bindings, self.contact_pairs
+        )
         self.completed_substep = None
-        if self.coupler.rigid_fem_snap_coarse is not None:
-            self.coupler.rigid_fem_snap_coarse.active.fill(False)
 
-    @qd.kernel
-    def _copy_binding_row(self, destination: qd.i32, source: qd.i32):
-        self.contact_pairs[destination] = self.contact_pairs[source]
-
-    def readback(self):
-        count = len(self.bindings)
-        gamma = self.contact_pairs.public_gamma.to_numpy()[:count]
-        origins = self.contact_pairs.link_origin.to_numpy()[:count]
-        anchors = self.contact_pairs.contact_pos.to_numpy()[:count]
-        rows = [dict(row, impulse_world_ns=gamma[i].tolist(),
-                     substep_link_origin_m=origins[i].tolist(), substep_anchor_world_m=anchors[i].tolist())
-                for i, row in enumerate(self.bindings)]
-        return {"rows": rows,
-                "completed_physical_substep_index": None if self.completed_substep is None else self.completed_substep[0],
-                "substep_dt_s": None if self.completed_substep is None else self.completed_substep[1]}
-
-    @qd.func
-    def detection(self, f: qd.i32, links_info: array_class.LinksInfo, verts_info: array_class.VertsInfo,
-                  faces_info: array_class.FacesInfo, free_verts_state: array_class.VertsState,
-                  fixed_verts_state: array_class.VertsState, geoms_info: array_class.GeomsInfo):
-        for i in range(self.n_contact_pairs[None]):
-            self.contact_pairs[i].vertex_pos = self.fem_solver.elements_v[
-                f, self.contact_pairs[i].vertex_idx, self.contact_pairs[i].batch_idx].pos
-        return False
-
-    @qd.func
-    def compute_jacobian(self, links_info: array_class.LinksInfo, dofs_state: array_class.DofsState,
-                         links_state: array_class.LinksState):
-        for i in range(self.n_contact_pairs[None]):
-            link = self.contact_pairs[i].link_idx
-            batch = self.contact_pairs[i].batch_idx
-            origin = links_state.pos[link, batch]
-            anchor = origin + gu.qd_transform_by_quat(self.contact_pairs[i].local_anchor, links_state.quat[link, batch])
-            self.contact_pairs[i].link_origin = origin
-            self.contact_pairs[i].contact_pos = anchor
-            self.contact_pairs[i].gap = self.contact_pairs[i].vertex_pos - anchor
-        RigidContactHandler.compute_jacobian(self, links_info, dofs_state, links_state)
-
-    @qd.func
-    def compute_regularization(self, entities_info: array_class.EntitiesInfo,
-                               rigid_global_info: array_class.RigidGlobalInfo):
-        h = self.sim._substep_dt
-        for i in range(self.n_contact_pairs[None]):
-            tau = self.contact_pairs[i].damping_time
-            self.contact_pairs[i].weight = h * self.contact_pairs[i].stiffness * (h + tau)
-            self.contact_pairs[i].vhat = -self.contact_pairs[i].gap / (h + tau)
-
-    @qd.func
-    def compute_contact_gamma_G(self, sap_info, i_p, vc):
-        weight = self.contact_pairs[i_p].weight
-        sap_info[i_p].gamma = weight * (self.contact_pairs[i_p].vhat - vc)
-        sap_info[i_p].G = weight * qd.Matrix.identity(gs.qd_float, 3)
+    def readback(self, substep_dt):
+        bindings, pairs = self.snap.bindings, self.contact_pairs
+        count = qd_to_numpy(bindings.n_rows).item()
+        rows = []
+        if count:
+            active = slice(0, count)
+            batch_indices = qd_to_numpy(bindings.batch_idx, active, transpose=True)
+            fem_indices = qd_to_numpy(bindings.fem_entity_idx, active, transpose=True)
+            vertex_indices = qd_to_numpy(bindings.vertex_idx, active, transpose=True)
+            link_indices = qd_to_numpy(bindings.link_idx, active, transpose=True)
+            anchors = qd_to_numpy(bindings.local_anchor, active, transpose=True)
+            stiffness = qd_to_numpy(bindings.stiffness, active, transpose=True)
+            damping_times = qd_to_numpy(bindings.damping_time, active, transpose=True)
+            capture_pos = qd_to_numpy(bindings.capture_pos, active, transpose=True)
+            impulses = qd_to_numpy(pairs.contact_info.gamma, active, transpose=True)
+            link_origins = qd_to_numpy(pairs.link_origin, active, transpose=True)
+            world_anchors = qd_to_numpy(pairs.contact_pos, active, transpose=True)
+            rigid_links = self.rigid_solver.links
+            for row_id, (fem_idx, vertex_idx, link_idx) in enumerate(zip(fem_indices, vertex_indices, link_indices)):
+                fem_entity = self._entities_by_idx[fem_idx]
+                rigid_link = rigid_links[int(link_idx)]
+                rows.append(
+                    {
+                        "row_id": row_id,
+                        "env_idx": int(batch_indices[row_id]),
+                        "fem_entity_idx": int(fem_idx),
+                        "fem_entity_name": str(fem_entity.name),
+                        "vertex_idx_local": int(vertex_idx) - fem_entity.v_start,
+                        "vertex_idx_global": int(vertex_idx),
+                        "rigid_entity_idx": rigid_link.entity.idx,
+                        "rigid_entity_name": str(rigid_link.entity.name),
+                        "rigid_link_idx": int(link_idx),
+                        "rigid_link_name": str(rigid_link.name),
+                        "local_anchor_m": anchors[row_id].tolist(),
+                        "stiffness_npm": float(stiffness[row_id]),
+                        "damping_time_s": float(damping_times[row_id]),
+                        "capture_vertex_position_m": capture_pos[row_id].tolist(),
+                        "impulse_world_ns": impulses[row_id].tolist(),
+                        "substep_link_origin_m": link_origins[row_id].tolist(),
+                        "substep_anchor_world_m": world_anchors[row_id].tolist(),
+                    }
+                )
+        return {
+            "rows": rows,
+            "completed_physical_substep_index": self.completed_substep,
+            "substep_dt_s": substep_dt if self.completed_substep is not None else None,
+            "coarse_preconditioner_enabled": True,
+        }
 
     @qd.func
-    def compute_contact_energy_gamma_G(self, sap_info, i_p, vc):
-        self.compute_contact_gamma_G(sap_info, i_p, vc)
-        difference = vc - self.contact_pairs[i_p].vhat
-        sap_info[i_p].energy = 0.5 * self.contact_pairs[i_p].weight * difference.norm_sqr()
+    def envs_n_constraints(self, i_b: int):
+        return self.contact_pairs.envs_n_pairs[i_b]
 
     @qd.func
-    def compute_contact_energy(self, sap_info, i_p, vc):
-        self.compute_contact_energy_gamma_G(sap_info, i_p, vc)
+    def contact_frame(self, i_c: int):
+        return qd.Matrix.identity(gs.qd_float, 3)
 
     @qd.func
-    def compute_Jx(self, i_p, fem_x, rigid_x):
-        batch = self.contact_pairs[i_p].batch_idx
-        result = fem_x[batch, self.contact_pairs[i_p].vertex_idx]
-        for dof in range(self.rigid_solver.n_dofs):
-            result -= self.Jt[i_p, dof] * rigid_x[batch, dof]
-        return result
+    def fem_corner_vertex(self, i_c: int, i_corner: int, fem_info: FEMInfo):
+        return self.snap.bindings.vertex_idx[i_c]
 
     @qd.func
-    def add_Jt_x(self, fem_y, rigid_y, i_p, value):
-        batch = self.contact_pairs[i_p].batch_idx
-        fem_y[batch, self.contact_pairs[i_p].vertex_idx] += value
-        for dof in range(self.rigid_solver.n_dofs):
-            rigid_y[batch, dof] -= self.Jt[i_p, dof].dot(value)
+    def fem_corner_weight(self, i_c: int, i_corner: int):
+        return gs.qd_float(1.0)
 
     @qd.func
-    def add_Jt_A_J_diag3x3(self, target, i_p, matrix):
-        target[self.contact_pairs[i_p].batch_idx, self.contact_pairs[i_p].vertex_idx] += matrix
+    def compute_Jx(
+        self,
+        i_c: int,
+        x_fem: qd.Tensor,
+        x_rigid: qd.Tensor,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_config: qd.template(),
+    ):
+        i_b = self.contact_pairs.batch_idx[i_c]
+        i_v = self.snap.bindings.vertex_idx[i_c]
+        Jx_rigid, _ = func_link_point_jacobian_product(
+            self.contact_pairs.link_idx[i_c],
+            i_b,
+            self.contact_pairs.contact_pos[i_c],
+            x_rigid,
+            dofs_state,
+            links_state,
+            links_info,
+            sap_config,
+        )
+        return x_fem[i_v, i_b] - Jx_rigid
 
-    @qd.kernel
-    def finalize_public_state(self):
-        for i in range(self.n_contact_pairs[None]):
-            self.compute_contact_gamma_G(self.contact_pairs.sap_info, i, self.compute_contact_velocity(i))
-            self.contact_pairs[i].public_gamma = self.contact_pairs[i].sap_info.gamma
+    @qd.func
+    def compute_contact_cost_gamma_G(
+        self, i_c: int, vc: qd.types.vector(3), sap_info: SAPInfo, sap_config: qd.template()
+    ):
+        error = self.contact_pairs.target_velocity[i_c] - vc
+        weight = self.contact_pairs.weight[i_c]
+        return 0.5 * weight * error.norm_sqr(), weight * error, weight * qd.Matrix.identity(gs.qd_float, 3)
+
+    @qd.func
+    def coarse_hessian(self, i_c: int, i_side: int, sap_state: SAPState, fem_info: FEMInfo, sap_info: SAPInfo):
+        return func_fem_coarse_contact_hessian(
+            self.snap.bindings.vertex_idx[i_c],
+            self.contact_pairs.batch_idx[i_c],
+            self.contact_pairs.vertex_pos[i_c],
+            self.contact_frame(i_c),
+            self.contact_pairs.contact_info.G[i_c],
+            sap_state,
+            sap_info,
+        )
+
+
+@qd.kernel(fastcache=True)
+def kernel_add_rigid_fem_snap_bindings(
+    env_idx: int,
+    fem_entity_idx: int,
+    vertex_start: int,
+    damping_time: float,
+    vertices_idx: qd.types.ndarray(ndim=1),
+    links_idx: qd.types.ndarray(ndim=1),
+    stiffness: qd.types.ndarray(ndim=1),
+    local_anchors: qd.types.ndarray(ndim=2),
+    vertex_pos: qd.types.ndarray(ndim=2),
+    bindings: RigidFEMSnapBindings,
+    pairs: RigidFEMSnapPairs,
+):
+    for i in range(vertices_idx.shape[0]):
+        i_c = bindings.n_rows[None] + i
+        bindings.batch_idx[i_c] = env_idx
+        bindings.fem_entity_idx[i_c] = fem_entity_idx
+        bindings.vertex_idx[i_c] = vertex_start + vertices_idx[i]
+        bindings.link_idx[i_c] = links_idx[i]
+        bindings.local_anchor[i_c] = qd.Vector([local_anchors[i, d] for d in qd.static(range(3))])
+        bindings.stiffness[i_c] = stiffness[i]
+        bindings.damping_time[i_c] = damping_time
+        bindings.capture_pos[i_c] = qd.Vector([vertex_pos[i, d] for d in qd.static(range(3))])
+        pairs.link_origin[i_c] = qd.Vector.zero(gs.qd_float, 3)
+        pairs.contact_pos[i_c] = qd.Vector.zero(gs.qd_float, 3)
+        pairs.contact_info.gamma[i_c] = qd.Vector.zero(gs.qd_float, 3)
+    for _ in range(1):
+        bindings.n_rows[None] = bindings.n_rows[None] + vertices_idx.shape[0]
+
+
+@qd.kernel(fastcache=True)
+def kernel_clear_rigid_fem_snap_bindings(
+    fem_entity_idx: int, bindings: RigidFEMSnapBindings, pairs: RigidFEMSnapPairs
+):
+    for _ in range(1):
+        n_retained = 0
+        if fem_entity_idx >= 0:
+            for i_c in range(bindings.n_rows[None]):
+                if bindings.fem_entity_idx[i_c] != fem_entity_idx:
+                    if n_retained < i_c:
+                        bindings.batch_idx[n_retained] = bindings.batch_idx[i_c]
+                        bindings.fem_entity_idx[n_retained] = bindings.fem_entity_idx[i_c]
+                        bindings.vertex_idx[n_retained] = bindings.vertex_idx[i_c]
+                        bindings.link_idx[n_retained] = bindings.link_idx[i_c]
+                        bindings.local_anchor[n_retained] = bindings.local_anchor[i_c]
+                        bindings.stiffness[n_retained] = bindings.stiffness[i_c]
+                        bindings.damping_time[n_retained] = bindings.damping_time[i_c]
+                        bindings.capture_pos[n_retained] = bindings.capture_pos[i_c]
+                        pairs.link_origin[n_retained] = pairs.link_origin[i_c]
+                        pairs.contact_pos[n_retained] = pairs.contact_pos[i_c]
+                        pairs.contact_info.gamma[n_retained] = pairs.contact_info.gamma[i_c]
+                    n_retained = n_retained + 1
+        bindings.n_rows[None] = n_retained
+
+
+@qd.kernel(fastcache=True)
+def kernel_prepare_rigid_fem_snap(
+    fem_state: FEMState,
+    links_state: LinksState,
+    bindings: RigidFEMSnapBindings,
+    pairs: RigidFEMSnapPairs,
+    sap_info: SAPInfo,
+):
+    for i_b in range(pairs.envs_n_pairs.shape[0]):
+        pairs.envs_n_pairs[i_b] = 0
+    for _ in range(1):
+        pairs.n_pairs[None] = bindings.n_rows[None]
+    for i_c in range(bindings.n_rows[None]):
+        i_b = bindings.batch_idx[i_c]
+        i_v = bindings.vertex_idx[i_c]
+        i_l = bindings.link_idx[i_c]
+        origin = links_state.pos[i_l, i_b]
+        anchor = origin + gu.qd_transform_by_quat(bindings.local_anchor[i_c], links_state.quat[i_l, i_b])
+        vertex = fem_state.vertices.pos[i_v, i_b]
+        dt = sap_info.substep_dt[None]
+        time = dt + bindings.damping_time[i_c]
+        qd.atomic_add(pairs.envs_n_pairs[i_b], 1)
+        pairs.batch_idx[i_c] = i_b
+        pairs.key[i_c] = qd.cast(i_c, qd.u64)
+        pairs.link_idx[i_c] = i_l
+        pairs.link_origin[i_c] = origin
+        pairs.contact_pos[i_c] = anchor
+        pairs.vertex_pos[i_c] = vertex
+        pairs.target_velocity[i_c] = (anchor - vertex) / time
+        pairs.weight[i_c] = dt * bindings.stiffness[i_c] * time
+
+
+@qd.kernel(fastcache=True)
+def kernel_finalize_rigid_fem_snap(
+    dofs_state: DofsState,
+    links_state: LinksState,
+    sap_state: SAPState,
+    fem_info: FEMInfo,
+    links_info: LinksInfo,
+    sap_info: SAPInfo,
+    sap_config: qd.template(),
+    snap_handler: qd.template(),
+):
+    for i_c in range(snap_handler.n_constraints()):
+        velocity = snap_handler.compute_Jx(
+            i_c,
+            sap_state.fem_vertices.v,
+            sap_state.rigid_dofs.v,
+            dofs_state,
+            links_state,
+            fem_info,
+            links_info,
+            sap_config,
+        )
+        _, impulse, _ = snap_handler.compute_contact_cost_gamma_G(i_c, velocity, sap_info, sap_config)
+        snap_handler.contact_pairs.contact_info.gamma[i_c] = impulse
 
 
 @qd.func
 def accumulate_area_centroid(
-    polygon_vertices, i, total_area: qd.template(), total_area_weighted_centroid: qd.template()
+    polygon_vertices, i: int, total_area: qd.template(), total_area_weighted_centroid: qd.template()
 ):
     e1 = polygon_vertices[:, i - 1] - polygon_vertices[:, 0]
     e2 = polygon_vertices[:, i] - polygon_vertices[:, 0]
@@ -7617,199 +7900,93 @@ def accumulate_area_centroid(
     )
 
 
-@qd.data_oriented
-class FEMFloorTetContactHandler(FEMContactHandler):
+@qd.func
+def func_equal_pressure_plane(
+    x0: qd.types.vector(3),
+    x1: qd.types.vector(3),
+    g0: qd.types.vector(3),
+    g1: qd.types.vector(3),
+    p0: float,
+    p1: float,
+    rtol: float,
+):
+    """Return whether two tets have a contact plane, its unit normal and its point closest to the origin.
+
+    The pressure field of each tet is linear, p0 + g0 . (x - x0) for the first one, `x0` being one of its vertices, `p0`
+    the pressure there and `g0` its gradient. The contact plane is where both pressures are equal, its normal pointing
+    into the first tet. The tets have a contact only if the pressure of each increases into its own body along the
+    normal by more than `rtol` times the norm of its gradient: a contact stiffness is this increase, harmonically
+    averaged over both tets, so that a smaller one transmits no force.
     """
-    Class for handling contact between a tetrahedral mesh and a floor in a simulation using hydroelastic model.
+    g0_norm = g0.norm()
+    g1_norm = g1.norm()
+    normal = g0 - g1
+    magnitude = normal.norm()
+    # Gradients equal up to round-off leave the plane undefined
+    is_valid = magnitude > rtol * (g0_norm + g1_norm)
+    x = qd.Vector.zero(gs.qd_float, 3)
+    if is_valid:
+        normal = normal / magnitude
+        x = (p1 - p0 - g1.dot(x1) + g0.dot(x0)) / magnitude * normal
+        is_valid = normal.dot(g0) > rtol * g0_norm and -normal.dot(g1) > rtol * g1_norm
+    return is_valid, normal, x
 
-    This class extends the BaseContact class and provides methods for detecting contact
-    between the tetrahedral elements and the floor, computing contact pairs, and managing
-    contact-related computations.
+
+@qd.func
+def func_tet_clip_face_normal(tet_vertices: qd.types.matrix(3, 4), face: int, x: qd.types.vector(3)):
+    """Outward unit normal of the chosen face of a positively oriented tetrahedron."""
+    normal_signs = qd.Vector([1.0, -1.0, 1.0, -1.0], dt=gs.qd_float)
+    normal = (tet_vertices[:, (face + 2) % 4] - x).cross(tet_vertices[:, (face + 3) % 4] - x) * normal_signs[face]
+    return normal / normal.norm()
+
+
+@qd.func
+def func_clip_polygon_by_tet(
+    polygon_vertices: qd.template(),
+    polygon_n_vertices: qd.template(),
+    tet_vertices: qd.types.matrix(3, 4),
+    face_normals: qd.template(),
+):
     """
+    Clip a convex polygon by the four halfspaces of the faces of a tet, in place, and return whether at least three
+    vertices are left.
 
-    def __init__(
-        self,
-        simulator: "Simulator",
-        eps: float = 1e-10,
-    ) -> None:
-        super().__init__(simulator)
-        self.name = "FEMFloorTetContactHandler"
-        self.fem_solver = self.sim.fem_solver
-        self.eps = eps
-        self.eps = eps
-        self.contact_candidate_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            geom_idx=gs.qd_int,  # index of the FEM element
-            intersection_code=gs.qd_int,  # intersection code for the element
-            distance=gs.qd_vec4,  # distance vector for the element
-        )
-        self.n_contact_candidates = qd.field(gs.qd_int, shape=())
-        self.max_contact_candidates = self.fem_solver.n_surface_elements * self.fem_solver._B
-        self.contact_candidates = self.contact_candidate_type.field(shape=(self.max_contact_candidates,))
-
-        self.contact_pair_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            geom_idx=gs.qd_int,  # index of the FEM element
-            barycentric=gs.qd_vec4,  # barycentric coordinates of the contact point
-            contact_pos=gs.qd_vec3,  # contact position
-            sap_info=self.sap_contact_info_type,  # contact info
-        )
-        self.max_contact_pairs = self.fem_solver.n_surface_elements * self.fem_solver._B
-        self.contact_pairs = self.contact_pair_type.field(shape=(self.max_contact_pairs,))
-
-    @qd.func
-    def detection(
-        self,
-        f: qd.i32,
-        links_info: array_class.LinksInfo,
-        verts_info: array_class.VertsInfo,
-        faces_info: array_class.FacesInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
-    ):
-        overflow = False
-        # Compute contact pairs
-        self.n_contact_candidates[None] = 0
-        # TODO Check surface element only instead of all elements
-        for i_b, i_e in qd.ndrange(self.fem_solver._B, self.fem_solver.n_elements):
-            intersection_code = qd.int32(0)
-            distance = qd.Vector.zero(gs.qd_float, 4)
-            for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_e].el2v[i]
-                pos_v = self.fem_solver.elements_v[f, i_v, i_b].pos
-                distance[i] = pos_v.z - self.fem_solver.floor_height
-                if distance[i] > 0.0:
-                    intersection_code |= 1 << i
-
-            # check if the element intersect with the floor
-            if intersection_code != 0 and intersection_code != 15:
-                i_c = qd.atomic_add(self.n_contact_candidates[None], 1)
-                if i_c < self.max_contact_candidates:
-                    self.contact_candidates[i_c].batch_idx = i_b
-                    self.contact_candidates[i_c].geom_idx = i_e
-                    self.contact_candidates[i_c].intersection_code = intersection_code
-                    self.contact_candidates[i_c].distance = distance
-                else:
-                    overflow = True
-
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        self.n_contact_pairs[None] = 0
-        # Compute pair from candidates
-        result_count = qd.min(self.n_contact_candidates[None], self.max_contact_candidates)
-        for i_c in range(result_count):
-            candidate = self.contact_candidates[i_c]
-            i_b = candidate.batch_idx
-            i_e = candidate.geom_idx
-            intersection_code = candidate.intersection_code
-            intersected_edges = self.coupler.MarchingTetsEdgeTable[intersection_code]
-
-            tet_vertices = qd.Matrix.zero(gs.qd_float, 3, 4)  # 4 vertices
-            tet_pressures = qd.Vector.zero(gs.qd_float, 4)  # pressures at the vertices
-            for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_e].el2v[i]
-                tet_vertices[:, i] = self.fem_solver.elements_v[f, i_v, i_b].pos
-                tet_pressures[i] = self.coupler.fem_pressure[i_v]
-
-            polygon_vertices = qd.Matrix.zero(gs.qd_float, 3, 4)  # 3 or 4 vertices
-            total_area = gs.EPS  # avoid division by zero
-            total_area_weighted_centroid = qd.Vector.zero(gs.qd_float, 3)
-            for i in qd.static(range(4)):
-                if intersected_edges[i] >= 0:
-                    edge = self.coupler.TetEdges[intersected_edges[i]]
-                    pos_v0 = tet_vertices[:, edge[0]]
-                    pos_v1 = tet_vertices[:, edge[1]]
-                    d_v0 = candidate.distance[edge[0]]
-                    d_v1 = candidate.distance[edge[1]]
-                    t = d_v0 / (d_v0 - d_v1)
-                    polygon_vertices[:, i] = pos_v0 + t * (pos_v1 - pos_v0)
-
-                    # Compute triangle area and centroid
-                    if qd.static(i >= 2):
-                        accumulate_area_centroid(polygon_vertices, i, total_area, total_area_weighted_centroid)
-
-            centroid = total_area_weighted_centroid / total_area
-
-            # Compute barycentric coordinates
-            barycentric = tet_barycentric(centroid, tet_vertices)
-            pressure = barycentric.dot(tet_pressures)
-
-            deformable_g = self.coupler._hydroelastic_stiffness
-            rigid_g = self.coupler.fem_pressure_gradient[i_b, i_e].z
-            # TODO A better way to handle corner cases where pressure and pressure gradient are ill defined
-            if total_area < self.eps or rigid_g < self.eps:
-                continue
-            g = 1.0 / (1.0 / deformable_g + 1.0 / rigid_g)  # harmonic average
-            rigid_k = total_area * g
-            rigid_phi0 = -pressure / g
-            if rigid_k < self.eps or rigid_phi0 > self.eps:
-                continue
-            i_p = qd.atomic_add(self.n_contact_pairs[None], 1)
-            if i_p < self.max_contact_pairs:
-                self.contact_pairs[i_p].batch_idx = i_b
-                self.contact_pairs[i_p].geom_idx = i_e
-                self.contact_pairs[i_p].barycentric = barycentric
-                sap_info[i_p].k = rigid_k
-                sap_info[i_p].phi0 = rigid_phi0
-                sap_info[i_p].mu = self.fem_solver.elements_i[i_e].friction_mu
+    The faces take the outward normals of a tet of positive orientation, precomputed when `face_normals` is given.
+    The polygon holds at most as many vertices as the columns of `polygon_vertices`.
+    """
+    clipped_vertices = polygon_vertices * 0.0
+    clipped_n_vertices = gs.qd_int(0)
+    distances = qd.Vector.zero(gs.qd_float, polygon_vertices.m)
+    is_valid = True
+    for face in range(4):
+        if is_valid:
+            clipped_n_vertices = 0
+            x = tet_vertices[:, (face + 1) % 4]
+            if qd.static(face_normals is None):
+                normal = func_tet_clip_face_normal(tet_vertices, face, x)
             else:
-                overflow = True
-
-        return overflow
-
-    @qd.func
-    def compute_Jx(self, i_p, x):
-        """
-        Compute the contact Jacobian J times a vector x.
-        """
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        Jx = qd.Vector.zero(gs.qd_float, 3)
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g].el2v[i]
-            Jx += self.contact_pairs[i_p].barycentric[i] * x[i_b, i_v]
-        return Jx
-
-    @qd.func
-    def add_Jt_x(self, y, i_p, x):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g].el2v[i]
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                if not self.fem_solver.vertex_constraints.is_constrained[i_v, i_b]:
-                    y[i_b, i_v] += self.contact_pairs[i_p].barycentric[i] * x
-            else:
-                y[i_b, i_v] += self.contact_pairs[i_p].barycentric[i] * x
-
-    @qd.func
-    def add_Jt_A_J_diag3x3(self, y, i_p, A):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g].el2v[i]
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                if not self.fem_solver.vertex_constraints.is_constrained[i_v, i_b]:
-                    y[i_b, i_v] += self.contact_pairs[i_p].barycentric[i] ** 2 * A
-            else:
-                y[i_b, i_v] += self.contact_pairs[i_p].barycentric[i] ** 2 * A
-
-    @qd.func
-    def compute_delassus(self, i_p):
-        dt2_inv = 1.0 / self.sim._substep_dt**2
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        W = qd.Matrix.zero(gs.qd_float, 3, 3)
-        # W = sum (JA^-1J^T)
-        # With floor, J is Identity times the barycentric coordinates
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g].el2v[i]
-            W += self.contact_pairs[i_p].barycentric[i] ** 2 * dt2_inv * self.fem_solver.pcg_state_v[i_b, i_v].prec
-        return W
+                normal = face_normals[:, face]
+            for i in range(polygon_n_vertices):
+                distances[i] = (polygon_vertices[:, i] - x).dot(normal)
+            for i in range(polygon_n_vertices):
+                j = (i + 1) % polygon_n_vertices
+                if distances[i] <= 0.0:
+                    clipped_vertices[:, clipped_n_vertices] = polygon_vertices[:, i]
+                    clipped_n_vertices = clipped_n_vertices + 1
+                if distances[i] * distances[j] < 0.0:
+                    wa = distances[j] / (distances[j] - distances[i])
+                    clipped_vertices[:, clipped_n_vertices] = (
+                        wa * polygon_vertices[:, i] + (1.0 - wa) * polygon_vertices[:, j]
+                    )
+                    clipped_n_vertices = clipped_n_vertices + 1
+            polygon_n_vertices = clipped_n_vertices
+            polygon_vertices = clipped_vertices
+            is_valid = polygon_n_vertices >= 3
+    return is_valid
 
 
 @qd.data_oriented
-class FEMSelfTetContactHandler(FEMContactHandler):
+class FEMSelfContactHandler(BaseContactHandler):
     """
     Class for handling self-contact between tetrahedral elements in a simulation using hydroelastic model.
 
@@ -7817,140 +7994,120 @@ class FEMSelfTetContactHandler(FEMContactHandler):
     between tetrahedral elements, computing contact pairs, and managing contact-related computations.
     """
 
-    def __init__(
-        self,
-        simulator: "Simulator",
-        eps: float = 1e-10,
-    ) -> None:
-        super().__init__(simulator)
-        self.name = "FEMSelfTetContactHandler"
-        self.eps = eps
-        self.contact_candidate_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            geom_idx0=gs.qd_int,  # index of the FEM element0
-            intersection_code0=gs.qd_int,  # intersection code for element0
-            geom_idx1=gs.qd_int,  # index of the FEM element1
-            normal=gs.qd_vec3,  # contact plane normal
-            x=gs.qd_vec3,  # a point on the contact plane
-            distance0=gs.qd_vec4,  # distance vector for element0
+    has_candidates = True
+    has_query = True
+    n_fem_corners = 8
+    n_coarse_sides = 2
+
+    def __init__(self, simulator: "Simulator", options: SAPCouplerOptions) -> None:
+        fem_solver = simulator.fem_solver
+        # The key of a pair is its two tets
+        self.key_bits = 2 * max(1, fem_solver.n_elements - 1).bit_length()
+        # Each pair of surface tets gives one candidate and one contact at most
+        n_pairs_max = fem_solver.n_surface_elements * (fem_solver.n_surface_elements - 1) // 2
+        n_contacts, n_candidates = get_contact_capacities(options, n_pairs_max, n_pairs_max)
+        self.max_contact_candidates = n_candidates * fem_solver.n_envs_
+        self.contact_candidates = FEMSelfCandidates(
+            sizes=dict(envs=fem_solver.n_envs_, contact_candidates=self.max_contact_candidates)
         )
-        self.n_contact_candidates = qd.field(gs.qd_int, shape=())
-        self.max_contact_candidates = self.fem_solver.n_surface_elements * self.fem_solver._B * 32
-        self.contact_candidates = self.contact_candidate_type.field(shape=(self.max_contact_candidates,))
 
-        self.contact_pair_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            normal=gs.qd_vec3,  # contact plane normal
-            tangent0=gs.qd_vec3,  # contact plane tangent0
-            tangent1=gs.qd_vec3,  # contact plane tangent1
-            geom_idx0=gs.qd_int,  # index of the FEM element0
-            geom_idx1=gs.qd_int,  # index of the FEM element1
-            barycentric0=gs.qd_vec4,  # barycentric coordinates of the contact point in tet 0
-            barycentric1=gs.qd_vec4,  # barycentric coordinates of the contact point in tet 1
-            contact_pos=gs.qd_vec3,  # contact position
-            public_gamma=gs.qd_vec3,
-            sap_info=self.sap_contact_info_type,  # contact info
+        self.max_contact_pairs = n_contacts * fem_solver.n_envs_
+        self.contact_pairs = FEMSelfPairs(sizes=dict(envs=fem_solver.n_envs_, contact_pairs=self.max_contact_pairs))
+
+        # The entity and the rest box of each surface tet, from the rest positions of the vertices of each entity
+        entities = fem_solver.entities
+        surface_elements = qd_to_numpy(fem_solver.fem_info.surface_elements, transpose=True)
+        elements_entity_idx = np.repeat(
+            np.arange(len(entities), dtype=gs.np_int), [entity.n_elements for entity in entities]
         )
-        # Development control episodes can fold the soft body deeply enough
-        # to produce more than one self-contact pair per surface element.
-        # Match the broad candidate budget more closely instead of aborting a
-        # physically finite episode at the old one-pair-per-element cap.
-        self.max_contact_pairs = self.fem_solver.n_surface_elements * self.fem_solver._B * 8
-        self.contact_pairs = self.contact_pair_type.field(shape=(self.max_contact_pairs,))
-        self.completed_substep = None
+        el2v = qd_to_numpy(fem_solver.fem_info.elements.el2v, transpose=True)
+        rest_pos = np.concatenate([tensor_to_array(entity.init_positions) for entity in entities])
+        surface_tets_rest_pos = rest_pos[el2v[surface_elements]]
+        self.surface_tets = FEMSurfaceTets(
+            sizes=dict(surface_elements=len(surface_elements)),
+            values=dict(
+                has_self_collision=options.enable_fem_self_collision,
+                has_neutral_collision=options.enable_fem_self_collision and options.enable_fem_neutral_collision,
+            ),
+        )
+        self.surface_tets.entity_idx.from_numpy(elements_entity_idx[surface_elements])
+        self.surface_tets.rest_aabb_min.from_numpy(surface_tets_rest_pos.min(axis=1))
+        self.surface_tets.rest_aabb_max.from_numpy(surface_tets_rest_pos.max(axis=1))
 
-    @qd.kernel
-    def finalize_public_state(self):
-        for i in range(self.n_contact_pairs[None]):
-            self.compute_contact_gamma_G(self.contact_pairs.sap_info, i, self.compute_contact_velocity(i))
-            self.contact_pairs[i].public_gamma = self.contact_pairs[i].sap_info.gamma
-
-    def readback(self):
-        if self.completed_substep is None:
-            raise gs.RigidFEMContactUnavailableError("No completed FEM--FEM contact substep")
-        count = int(self.n_contact_pairs[None])
-        fields = {name: getattr(self.contact_pairs, name).to_numpy()[:count].copy()
-                  for name in ("batch_idx", "geom_idx0", "geom_idx1", "contact_pos", "normal",
-                               "tangent0", "tangent1", "public_gamma")}
-        gaps = self.contact_pairs.sap_info.phi0.to_numpy()[:count].copy()
-        rows = []
-        for i in range(count):
-            row = {"env_idx": int(fields["batch_idx"][i])}
-            for side in (0, 1):
-                element = int(fields[f"geom_idx{side}"][i])
-                entity = next(e for e in self.fem_solver.entities
-                              if e.el_start <= element < e.el_start + e.n_elements)
-                row.update({f"fem_entity_idx{side}": int(entity.idx),
-                            f"fem_entity_name{side}": str(entity.name),
-                            f"element_idx_global{side}": element,
-                            f"element_idx_local{side}": element - entity.el_start})
-            gamma = fields["public_gamma"][i]
-            row.update(contact_point_m=fields["contact_pos"][i].tolist(),
-                       normal_world=fields["normal"][i].tolist(), signed_gap_m=float(gaps[i]),
-                       gap_definition="hydroelastic_effective_phi0",
-                       normal_impulse_ns=float(gamma[2]),
-                       tangential_impulse_world_ns=(gamma[0] * fields["tangent0"][i]
-                                                   + gamma[1] * fields["tangent1"][i]).tolist())
-            rows.append(row)
-        rows.sort(key=lambda row: (row["env_idx"], row["fem_entity_idx0"], row["fem_entity_idx1"],
-                                   row["element_idx_local0"], row["element_idx_local1"],
-                                   *row["contact_point_m"]))
-        scene_step, substep, dt = self.completed_substep
-        return {"rows": rows, "completed_scene_step_index": scene_step,
-                "completed_physical_substep_index": substep, "dt_s": dt}
+        # The pairs of surface tets that the tets of each environment find in their own tree
+        self.query_results = BVHQueryResults(
+            sizes=dict(query_results=self.max_contact_candidates, bvh_trees=fem_solver.n_envs_)
+        )
+        # The nodes of one environment are neighbours in memory, as the threads fitting and walking a tree take them
+        surface_tet_nodes = FEMSurfaceTetNodes(
+            sizes=dict(bvh_nodes=2 * len(surface_elements) - 1, envs=fem_solver.n_envs_), env_first=True
+        )
+        self.query = FEMSurfaceTetsQuery(
+            self.query_results,
+            self.surface_tets,
+            surface_tet_nodes,
+        )
 
     @qd.func
-    def compute_candidates(self, f: qd.i32):
-        overflow = False
-        self.n_contact_candidates[None] = 0
-        result_count = qd.min(
-            self.coupler.fem_surface_tet_bvh.query_result_count[None],
-            self.coupler.fem_surface_tet_bvh.max_query_results,
-        )
-        for i_r in range(result_count):
-            i_b, i_sa, i_sq = self.coupler.fem_surface_tet_bvh.query_result[i_r]
-            i_a = self.fem_solver.surface_elements[i_sa]
-            i_q = self.fem_solver.surface_elements[i_sq]
-            i_v0 = self.fem_solver.elements_i[i_a].el2v[0]
-            i_v1 = self.fem_solver.elements_i[i_q].el2v[0]
-            x0 = self.fem_solver.elements_v[f, i_v0, i_b].pos
-            x1 = self.fem_solver.elements_v[f, i_v1, i_b].pos
-            p0 = self.coupler.fem_pressure[i_v0]
-            p1 = self.coupler.fem_pressure[i_v1]
-            g0 = self.coupler.fem_pressure_gradient[i_b, i_a]
-            g1 = self.coupler.fem_pressure_gradient[i_b, i_q]
-            g0_norm = g0.norm()
-            g1_norm = g1.norm()
-            if g0_norm < gs.EPS or g1_norm < gs.EPS:
+    def detection(
+        self,
+        fem_state: FEMState,
+        free_verts_state: VertsState,
+        fixed_verts_state: VertsState,
+        geoms_state: GeomsState,
+        sap_state: SAPState,
+        fem_tets_state: BVHState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        verts_info: VertsInfo,
+        faces_info: FacesInfo,
+        geoms_info: GeomsInfo,
+        sap_info: SAPInfo,
+        rigid_config: qd.template(),
+        sap_config: qd.template(),
+        errno: qd.Tensor,
+    ):
+        n_envs = self.contact_candidates.envs_n_candidates.shape[0]
+        self.query_results.count[0] = 0
+        func_bvh_query_leaves(fem_tets_state.leaves, fem_tets_state.tree, self.query)
+        func_flag_query_overflow(self.query_results, errno)
+
+        # The candidates, the pairs of tets crossing their equal-pressure plane
+        self.contact_candidates.n_candidates[None] = 0
+        for i_r in range(self.query_results.count[0]):
+            i_b, i_sa, i_sq = self.query_results.triplets[i_r]
+            i_a = fem_info.surface_elements[i_sa]
+            i_q = fem_info.surface_elements[i_sq]
+            if not (
+                func_is_fem_element_free(i_a, i_b, fem_info, vertex_constraints)
+                or func_is_fem_element_free(i_q, i_b, fem_info, vertex_constraints)
+            ):
                 continue
-            # Calculate the isosurface, i.e. equal pressure plane defined by x and normal
-            # Solve for p0 + g0.dot(x - x0) = p1 + g1.dot(x - x1)
-            normal = g0 - g1
-            magnitude = normal.norm()
-            if magnitude < gs.EPS:
-                continue
-            normal /= magnitude
-            b = p1 - p0 - g1.dot(x1) + g0.dot(x0)
-            x = b / magnitude * normal
-            # Check that the normal is pointing along g0 and against g1, some allowance as used in Drake
-            threshold = qd.static(np.cos(np.pi * 5.0 / 8.0))
-            if normal.dot(g0) < threshold * g0_norm or normal.dot(g1) > -threshold * g1_norm:
+            i_v0 = fem_info.elements.el2v[i_a][0]
+            i_v1 = fem_info.elements.el2v[i_q][0]
+            is_valid, normal, x = func_equal_pressure_plane(
+                fem_state.vertices.pos[i_v0, i_b],
+                fem_state.vertices.pos[i_v1, i_b],
+                sap_state.fem_pressure_gradient[i_a, i_b],
+                sap_state.fem_pressure_gradient[i_q, i_b],
+                sap_info.fem_pressure[i_v0],
+                sap_info.fem_pressure[i_v1],
+                sap_info.contact_gradient_rtol[None],
+            )
+            if not is_valid:
                 continue
             intersection_code0 = qd.int32(0)
             distance0 = qd.Vector.zero(gs.qd_float, 4)
             intersection_code1 = qd.int32(0)
-            distance1 = qd.Vector.zero(gs.qd_float, 4)
             for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_a].el2v[i]
-                pos_v = self.fem_solver.elements_v[f, i_v, i_b].pos
-                distance0[i] = (pos_v - x).dot(normal)  # signed distance
+                i_v = fem_info.elements.el2v[i_a][i]
+                distance0[i] = (fem_state.vertices.pos[i_v, i_b] - x).dot(normal)  # signed distance
                 if distance0[i] > 0.0:
                     intersection_code0 |= 1 << i
             for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_q].el2v[i]
-                pos_v = self.fem_solver.elements_v[f, i_v, i_b].pos
-                distance1[i] = (pos_v - x).dot(normal)
-                if distance1[i] > 0.0:
+                i_v = fem_info.elements.el2v[i_q][i]
+                if (fem_state.vertices.pos[i_v, i_b] - x).dot(normal) > 0.0:
                     intersection_code1 |= 1 << i
             # Fast check for whether both tets intersect with the plane
             if (
@@ -7960,267 +8117,222 @@ class FEMSelfTetContactHandler(FEMContactHandler):
                 or intersection_code1 == 15
             ):
                 continue
-            i_c = qd.atomic_add(self.n_contact_candidates[None], 1)
-            if i_c < self.max_contact_candidates:
-                self.contact_candidates[i_c].batch_idx = i_b
-                self.contact_candidates[i_c].normal = normal
-                self.contact_candidates[i_c].x = x
-                self.contact_candidates[i_c].geom_idx0 = i_a
-                self.contact_candidates[i_c].intersection_code0 = intersection_code0
-                self.contact_candidates[i_c].distance0 = distance0
-                self.contact_candidates[i_c].geom_idx1 = i_q
-            else:
-                overflow = True
-        return overflow
+            i_c = func_add_slot(
+                i_b,
+                self.contact_candidates.envs_n_candidates,
+                self.contact_candidates.n_candidates,
+                n_max_per_env=self.contact_candidates.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CANDIDATE_CONTACTS,
+                errno=errno,
+            )
+            if i_c >= 0:
+                self.contact_candidates.batch_idx[i_c] = i_b
+                self.contact_candidates.normal[i_c] = normal
+                self.contact_candidates.x[i_c] = x
+                self.contact_candidates.geom_idx0[i_c] = i_a
+                self.contact_candidates.intersection_code0[i_c] = intersection_code0
+                self.contact_candidates.distance0[i_c] = distance0
+                self.contact_candidates.geom_idx1[i_c] = i_q
 
-    @qd.func
-    def compute_pairs(self, i_step: qd.i32):
-        """
-        Computes the FEM self contact pairs and their properties.
-
-        Intersection code reference:
-        https://github.com/RobotLocomotion/drake/blob/8c3a249184ed09f0faab3c678536d66d732809ce/geometry/proximity/field_intersection.cc#L87
-        """
-        overflow = False
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        normal_signs = qd.Vector([1.0, -1.0, 1.0, -1.0], dt=gs.qd_float)  # make normal point outward
-        self.n_contact_pairs[None] = 0
-        result_count = qd.min(self.n_contact_candidates[None], self.max_contact_candidates)
-        for i_c in range(result_count):
-            i_b = self.contact_candidates[i_c].batch_idx
-            i_e0 = self.contact_candidates[i_c].geom_idx0
-            i_e1 = self.contact_candidates[i_c].geom_idx1
-            intersection_code0 = self.contact_candidates[i_c].intersection_code0
-            distance0 = self.contact_candidates[i_c].distance0
-            intersected_edges0 = self.coupler.MarchingTetsEdgeTable[intersection_code0]
+        # The pairs, the polygon of the plane in tet 0 clipped by tet 1. Intersection code reference:
+        # https://github.com/RobotLocomotion/drake/blob/8c3a249184ed09f0faab3c678536d66d732809ce/geometry/proximity/field_intersection.cc#L87
+        self.contact_pairs.n_pairs[None] = 0
+        for i_c in range(self.contact_candidates.n_candidates[None]):
+            i_b = self.contact_candidates.batch_idx[i_c]
+            i_e0 = self.contact_candidates.geom_idx0[i_c]
+            i_e1 = self.contact_candidates.geom_idx1[i_c]
+            distance0 = self.contact_candidates.distance0[i_c]
+            intersection_code0 = self.contact_candidates.intersection_code0[i_c]
+            intersected_edges0 = sap_info.marching_tets_edge_table[intersection_code0]
 
             tet_vertices0 = qd.Matrix.zero(gs.qd_float, 3, 4)  # 4 vertices of tet 0
             tet_pressures0 = qd.Vector.zero(gs.qd_float, 4)  # pressures at the vertices of tet 0
             tet_vertices1 = qd.Matrix.zero(gs.qd_float, 3, 4)  # 4 vertices of tet 1
             for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_e0].el2v[i]
-                tet_vertices0[:, i] = self.fem_solver.elements_v[i_step, i_v, i_b].pos
-                tet_pressures0[i] = self.coupler.fem_pressure[i_v]
+                i_v = fem_info.elements.el2v[i_e0][i]
+                tet_vertices0[:, i] = fem_state.vertices.pos[i_v, i_b]
+                tet_pressures0[i] = sap_info.fem_pressure[i_v]
             for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_e1].el2v[i]
-                tet_vertices1[:, i] = self.fem_solver.elements_v[i_step, i_v, i_b].pos
+                i_v = fem_info.elements.el2v[i_e1][i]
+                tet_vertices1[:, i] = fem_state.vertices.pos[i_v, i_b]
 
             polygon_vertices = qd.Matrix.zero(gs.qd_float, 3, 8)  # maximum 8 vertices
             polygon_n_vertices = gs.qd_int(0)
-            clipped_vertices = qd.Matrix.zero(gs.qd_float, 3, 8)  # maximum 8 vertices
-            clipped_n_vertices = gs.qd_int(0)
             for i in range(4):
                 if intersected_edges0[i] >= 0:
-                    edge = self.coupler.TetEdges[intersected_edges0[i]]
+                    edge = sap_info.tet_edges[intersected_edges0[i]]
                     pos_v0 = tet_vertices0[:, edge[0]]
                     pos_v1 = tet_vertices0[:, edge[1]]
-                    d_v0 = distance0[edge[0]]
-                    d_v1 = distance0[edge[1]]
-                    t = d_v0 / (d_v0 - d_v1)
+                    t = distance0[edge[0]] / (distance0[edge[0]] - distance0[edge[1]])
                     polygon_vertices[:, polygon_n_vertices] = pos_v0 + t * (pos_v1 - pos_v0)
-                    polygon_n_vertices += 1
-            # Intersects the polygon with the four halfspaces of the four triangles
-            # of the tetrahedral element1.
-            for face in range(4):
-                clipped_n_vertices = 0
-                x = tet_vertices1[:, (face + 1) % 4]
-                normal = (tet_vertices1[:, (face + 2) % 4] - x).cross(
-                    tet_vertices1[:, (face + 3) % 4] - x
-                ) * normal_signs[face]
-                normal /= normal.norm()
-
-                distances = qd.Vector.zero(gs.qd_float, 8)
-                for i in range(polygon_n_vertices):
-                    distances[i] = (polygon_vertices[:, i] - x).dot(normal)
-
-                for i in range(polygon_n_vertices):
-                    j = (i + 1) % polygon_n_vertices
-                    if distances[i] <= 0.0:
-                        clipped_vertices[:, clipped_n_vertices] = polygon_vertices[:, i]
-                        clipped_n_vertices += 1
-                        if distances[j] > 0.0:
-                            wa = distances[j] / (distances[j] - distances[i])
-                            wb = 1.0 - wa
-                            clipped_vertices[:, clipped_n_vertices] = (
-                                wa * polygon_vertices[:, i] + wb * polygon_vertices[:, j]
-                            )
-                            clipped_n_vertices += 1
-                    elif distances[j] <= 0.0:
-                        wa = distances[j] / (distances[j] - distances[i])
-                        wb = 1.0 - wa
-                        clipped_vertices[:, clipped_n_vertices] = (
-                            wa * polygon_vertices[:, i] + wb * polygon_vertices[:, j]
-                        )
-                        clipped_n_vertices += 1
-                polygon_n_vertices = clipped_n_vertices
-                polygon_vertices = clipped_vertices
-
-                if polygon_n_vertices < 3:
-                    # If the polygon has less than 3 vertices, it is not a valid contact
-                    break
-
-            if polygon_n_vertices < 3:
+                    polygon_n_vertices = polygon_n_vertices + 1
+            if not func_clip_polygon_by_tet(polygon_vertices, polygon_n_vertices, tet_vertices1, None):
                 continue
 
             # compute centroid and area of the polygon
-            total_area = 0.0
+            total_area = gs.qd_float(0.0)
             total_area_weighted_centroid = qd.Vector.zero(gs.qd_float, 3)
             for i in range(2, polygon_n_vertices):
                 accumulate_area_centroid(polygon_vertices, i, total_area, total_area_weighted_centroid)
-
-            if total_area < self.eps:
+            if total_area < sap_info.contact_area_min[None]:
                 continue
             centroid = total_area_weighted_centroid / total_area
             barycentric0 = tet_barycentric(centroid, tet_vertices0)
             barycentric1 = tet_barycentric(centroid, tet_vertices1)
+            normal = self.contact_candidates.normal[i_c]
             tangent0 = polygon_vertices[:, 0] - centroid
-            tangent0 /= tangent0.norm()
-            tangent1 = self.contact_candidates[i_c].normal.cross(tangent0)
+            tangent0 = tangent0 / tangent0.norm()
+            tangent1 = normal.cross(tangent0)
 
             pressure = barycentric0.dot(tet_pressures0)
-            g0 = self.coupler.fem_pressure_gradient[i_b, i_e0].dot(self.contact_candidates[i_c].normal)
-            g1 = -self.coupler.fem_pressure_gradient[i_b, i_e1].dot(self.contact_candidates[i_c].normal)
+            grad0 = sap_state.fem_pressure_gradient[i_e0, i_b]
+            grad1 = sap_state.fem_pressure_gradient[i_e1, i_b]
+            g0 = grad0.dot(normal)
+            g1 = -grad1.dot(normal)
+            g_rtol = sap_info.contact_gradient_rtol[None]
+            # The stiffness of a contact is its area times the pressure gradients of both sides along its normal,
+            # harmonically averaged, as for the other hydroelastic contacts. A side whose pressure does not increase
+            # into its body along the normal has no stiffness to give.
+            if g0 <= g_rtol * grad0.norm() or g1 <= g_rtol * grad1.norm():
+                continue
+            g = 1.0 / (1.0 / g0 + 1.0 / g1)  # harmonic average
             # FIXME This is an approximated value, different from Drake, which actually calculates the distance
-            deformable_phi0 = -pressure / g0 - pressure / g1
-
-            if deformable_phi0 > gs.EPS:
+            deformable_phi0 = -pressure / g
+            if deformable_phi0 > sap_info.contact_separation_max[None]:
                 continue
 
-            i_p = qd.atomic_add(self.n_contact_pairs[None], 1)
-            if i_p < self.max_contact_pairs:
-                self.contact_pairs[i_p].batch_idx = i_b
-                self.contact_pairs[i_p].normal = self.contact_candidates[i_c].normal
-                self.contact_pairs[i_p].tangent0 = tangent0
-                self.contact_pairs[i_p].tangent1 = tangent1
-                self.contact_pairs[i_p].geom_idx0 = i_e0
-                self.contact_pairs[i_p].geom_idx1 = i_e1
-                self.contact_pairs[i_p].barycentric0 = barycentric0
-                self.contact_pairs[i_p].barycentric1 = barycentric1
-                self.contact_pairs[i_p].contact_pos = centroid
-
-                deformable_g = self.coupler._hydroelastic_stiffness
-                deformable_k = total_area * deformable_g
-                sap_info[i_p].k = deformable_k
-                sap_info[i_p].phi0 = deformable_phi0
-                sap_info[i_p].mu = qd.sqrt(
-                    self.fem_solver.elements_i[i_e0].friction_mu * self.fem_solver.elements_i[i_e1].friction_mu
+            i_p = func_add_slot(
+                i_b,
+                self.contact_pairs.envs_n_pairs,
+                self.contact_pairs.n_pairs,
+                n_max_per_env=self.contact_pairs.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CONTACTS,
+                errno=errno,
+            )
+            if i_p >= 0:
+                self.contact_pairs.batch_idx[i_p] = i_b
+                self.contact_pairs.normal[i_p] = normal
+                self.contact_pairs.tangent0[i_p] = tangent0
+                self.contact_pairs.tangent1[i_p] = tangent1
+                n_elements = fem_info.elements.V.shape[0]
+                self.contact_pairs.key[i_p] = qd.u64(i_e0) * qd.u64(n_elements) + qd.u64(i_e1)
+                self.contact_pairs.geom_idx0[i_p] = i_e0
+                self.contact_pairs.geom_idx1[i_p] = i_e1
+                self.contact_pairs.barycentric0[i_p] = barycentric0
+                self.contact_pairs.barycentric1[i_p] = barycentric1
+                self.contact_pairs.contact_pos[i_p] = centroid
+                self.contact_pairs.contact_info.k[i_p] = total_area * g
+                self.contact_pairs.contact_info.phi0[i_p] = deformable_phi0
+                self.contact_pairs.contact_info.mu[i_p] = qd.sqrt(
+                    fem_info.elements.friction_mu[i_e0] * fem_info.elements.friction_mu[i_e1]
                 )
-            else:
-                overflow = True
-        return overflow
 
     @qd.func
-    def detection(
+    def fem_corner_vertex(self, i_c: int, i_corner: int, fem_info: FEMInfo):
+        """Return the FEM vertex at a corner of a contact pair, the corners of its second tet last."""
+        i_e = self.contact_pairs.geom_idx0[i_c]
+        if i_corner >= 4:
+            i_e = self.contact_pairs.geom_idx1[i_c]
+        return fem_info.elements.el2v[i_e][i_corner % 4]
+
+    @qd.func
+    def fem_corner_weight(self, i_c: int, i_corner: int):
+        """Return the weight of the velocity of a corner in the velocity of its contact pair."""
+        w = gs.qd_float(0.0)
+        if i_corner < 4:
+            w = self.contact_pairs.barycentric0[i_c][i_corner]
+        else:
+            w = -self.contact_pairs.barycentric1[i_c][i_corner - 4]
+        return w
+
+    @qd.func
+    def compute_Jx(
         self,
-        f: qd.i32,
-        links_info: array_class.LinksInfo,
-        verts_info: array_class.VertsInfo,
-        faces_info: array_class.FacesInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
+        i_p: int,
+        x_fem: qd.Tensor,
+        x_rigid: qd.Tensor,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_config: qd.template(),
     ):
-        overflow = False
-        overflow |= self.coupler.fem_surface_tet_bvh.query(self.coupler.fem_surface_tet_aabb.aabbs)
-        overflow |= self.compute_candidates(f)
-        overflow |= self.compute_pairs(f)
-        return overflow
-
-    @qd.func
-    def compute_Jx(self, i_p, x):
-        """
-        Compute the contact Jacobian J times a vector x.
-        """
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g0 = self.contact_pairs[i_p].geom_idx0
-        i_g1 = self.contact_pairs[i_p].geom_idx1
+        i_b = self.contact_pairs.batch_idx[i_p]
+        i_e0 = self.contact_pairs.geom_idx0[i_p]
+        i_e1 = self.contact_pairs.geom_idx1[i_p]
         Jx = qd.Vector.zero(gs.qd_float, 3)
         for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-            Jx += self.contact_pairs[i_p].barycentric0[i] * x[i_b, i_v]
+            i_v = fem_info.elements.el2v[i_e0][i]
+            Jx = Jx + self.contact_pairs.barycentric0[i_p][i] * x_fem[i_v, i_b]
         for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g1].el2v[i]
-            Jx -= self.contact_pairs[i_p].barycentric1[i] * x[i_b, i_v]
-        return qd.Vector(
-            [
-                Jx.dot(self.contact_pairs[i_p].tangent0),
-                Jx.dot(self.contact_pairs[i_p].tangent1),
-                Jx.dot(self.contact_pairs[i_p].normal),
-            ]
-        )
+            i_v = fem_info.elements.el2v[i_e1][i]
+            Jx = Jx - self.contact_pairs.barycentric1[i_p][i] * x_fem[i_v, i_b]
+        return self.contact_frame(i_p).transpose() @ Jx
 
     @qd.func
-    def add_Jt_x(self, y, i_p, x):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g0 = self.contact_pairs[i_p].geom_idx0
-        i_g1 = self.contact_pairs[i_p].geom_idx1
-        world = qd.Matrix.cols(
-            [self.contact_pairs[i_p].tangent0, self.contact_pairs[i_p].tangent1, self.contact_pairs[i_p].normal]
+    def coarse_hessian(self, i_p: int, i_side: int, sap_state: SAPState, fem_info: FEMInfo, sap_info: SAPInfo):
+        """
+        Return the FEM entity of a side of a contact pair and the Hessian of the pair restricted to its rigid motions.
+
+        A contact of an entity with itself leaves its rigid motions free, both sides moving with them, which the entity
+        -1 stands for.
+        """
+        i_e0 = self.contact_pairs.geom_idx0[i_p]
+        i_e1 = self.contact_pairs.geom_idx1[i_p]
+        i_v0 = fem_info.elements.el2v[i_e0][0]
+        i_v1 = fem_info.elements.el2v[i_e1][0]
+        i_v = qd.select(i_side == 0, i_v0, i_v1)
+        i_e, H = func_fem_coarse_contact_hessian(
+            i_v,
+            self.contact_pairs.batch_idx[i_p],
+            self.contact_pairs.contact_pos[i_p],
+            self.contact_frame(i_p),
+            self.contact_pairs.contact_info.G[i_p],
+            sap_state,
+            sap_info,
         )
-        x_ = world @ x
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                if not self.fem_solver.vertex_constraints.is_constrained[i_v, i_b]:
-                    y[i_b, i_v] += self.contact_pairs[i_p].barycentric0[i] * x_
-            else:
-                y[i_b, i_v] += self.contact_pairs[i_p].barycentric0[i] * x_
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g1].el2v[i]
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                if not self.fem_solver.vertex_constraints.is_constrained[i_v, i_b]:
-                    y[i_b, i_v] -= self.contact_pairs[i_p].barycentric1[i] * x_
-            else:
-                y[i_b, i_v] -= self.contact_pairs[i_p].barycentric1[i] * x_
+        i_entity0 = sap_info.fem_vertices_entity_idx[i_v0]
+        i_entity1 = sap_info.fem_vertices_entity_idx[i_v1]
+        if i_entity0 == i_entity1:
+            i_e = -1
+        return i_e, H
 
     @qd.func
-    def add_Jt_A_J_diag3x3(self, y, i_p, A):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g0 = self.contact_pairs[i_p].geom_idx0
-        i_g1 = self.contact_pairs[i_p].geom_idx1
-        world = qd.Matrix.cols(
-            [self.contact_pairs[i_p].tangent0, self.contact_pairs[i_p].tangent1, self.contact_pairs[i_p].normal]
-        )
-        B_ = world @ A @ world.transpose()
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                if not self.fem_solver.vertex_constraints.is_constrained[i_v, i_b]:
-                    y[i_b, i_v] += self.contact_pairs[i_p].barycentric0[i] ** 2 * B_
-            else:
-                y[i_b, i_v] += self.contact_pairs[i_p].barycentric0[i] ** 2 * B_
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g1].el2v[i]
-            if qd.static(self.fem_solver._enable_vertex_constraints):
-                if not self.fem_solver.vertex_constraints.is_constrained[i_v, i_b]:
-                    y[i_b, i_v] += self.contact_pairs[i_p].barycentric1[i] ** 2 * B_
-            else:
-                y[i_b, i_v] += self.contact_pairs[i_p].barycentric1[i] ** 2 * B_
-
-    @qd.func
-    def compute_delassus(self, i_p):
-        dt2_inv = 1.0 / self.sim._substep_dt**2
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g0 = self.contact_pairs[i_p].geom_idx0
-        i_g1 = self.contact_pairs[i_p].geom_idx1
-        world = qd.Matrix.cols(
-            [self.contact_pairs[i_p].tangent0, self.contact_pairs[i_p].tangent1, self.contact_pairs[i_p].normal]
-        )
+    def compute_delassus(
+        self,
+        i_p: int,
+        i_lane: int,
+        i_slot0: int,
+        chains_dof: qd.Tensor,
+        chains_w: qd.Tensor,
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        rigid_info: RigidInfo,
+        sap_config: qd.template(),
+        n_chain: int,
+    ):
+        i_b = self.contact_pairs.batch_idx[i_p]
+        i_e0 = self.contact_pairs.geom_idx0[i_p]
+        i_e1 = self.contact_pairs.geom_idx1[i_p]
         W = qd.Matrix.zero(gs.qd_float, 3, 3)
-        # W = sum (JA^-1J^T)
-        # With floor, J is Identity times the barycentric coordinates
         for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-            W += self.contact_pairs[i_p].barycentric0[i] ** 2 * dt2_inv * self.fem_solver.pcg_state_v[i_b, i_v].prec
+            i_v = fem_info.elements.el2v[i_e0][i]
+            w = self.contact_pairs.barycentric0[i_p][i]
+            W = W + func_fem_delassus_vertex(i_v, i_b, w, fem_state, fem_info, vertex_constraints)
         for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g1].el2v[i]
-            W += self.contact_pairs[i_p].barycentric1[i] ** 2 * dt2_inv * self.fem_solver.pcg_state_v[i_b, i_v].prec
-        W = world.transpose() @ W @ world
-        return W
+            i_v = fem_info.elements.el2v[i_e1][i]
+            w = self.contact_pairs.barycentric1[i_p][i]
+            W = W + func_fem_delassus_vertex(i_v, i_b, w, fem_state, fem_info, vertex_constraints)
+        world = self.contact_frame(i_p)
+        return world.transpose() @ W @ world
 
 
 @qd.data_oriented
-class FEMFloorVertContactHandler(FEMContactHandler):
+class FEMFloorContactHandler(FloorContactMixin, BaseContactHandler):
     """
     Class for handling contact between tetrahedral elements and a floor in a simulation using point contact model.
 
@@ -8229,485 +8341,315 @@ class FEMFloorVertContactHandler(FEMContactHandler):
     contact-related computations.
     """
 
-    def __init__(
-        self,
-        simulator: "Simulator",
-    ) -> None:
-        super().__init__(simulator)
-        self.name = "FEMFloorVertContactHandler"
-        self.fem_solver = self.sim.fem_solver
+    n_fem_corners = 1
 
-        self.contact_pair_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            geom_idx=gs.qd_int,  # index of the vertex
-            contact_pos=gs.qd_vec3,  # contact position
-            sap_info=self.sap_contact_info_type,  # contact info
-        )
-        self.max_contact_pairs = self.fem_solver.n_surface_elements * self.fem_solver._B
-        self.contact_pairs = self.contact_pair_type.field(shape=(self.max_contact_pairs,))
+    def __init__(self, simulator: "Simulator", options: SAPCouplerOptions, entities_stiffness: list[float]) -> None:
+        fem_solver = simulator.fem_solver
+        self.entities = FEMFloorEntities(sizes=dict(fem_entities=len(entities_stiffness)))
+        self.entities.stiffness.from_numpy(np.array(entities_stiffness, dtype=gs.np_float))
+        # The key of a pair is its vertex
+        self.key_bits = max(1, fem_solver.n_vertices - 1).bit_length()
+        # Every surface vertex of an entity lying flat may touch the floor
+        n_contacts, _ = get_contact_capacities(options, fem_solver.n_surface_elements, 0)
+        self.max_contact_pairs = n_contacts * fem_solver.n_envs_
+        self.contact_pairs = FEMFloorPairs(sizes=dict(envs=fem_solver.n_envs_, contact_pairs=self.max_contact_pairs))
 
     @qd.func
     def detection(
         self,
-        f: qd.i32,
-        links_info: array_class.LinksInfo,
-        verts_info: array_class.VertsInfo,
-        faces_info: array_class.FacesInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
+        fem_state: FEMState,
+        free_verts_state: VertsState,
+        fixed_verts_state: VertsState,
+        geoms_state: GeomsState,
+        sap_state: SAPState,
+        fem_tets_state: BVHState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        verts_info: VertsInfo,
+        faces_info: FacesInfo,
+        geoms_info: GeomsInfo,
+        sap_info: SAPInfo,
+        rigid_config: qd.template(),
+        sap_config: qd.template(),
+        errno: qd.Tensor,
     ):
-        overflow = False
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        # Compute contact pairs
-        self.n_contact_pairs[None] = 0
-        for i_b, i_sv in qd.ndrange(self.fem_solver._B, self.fem_solver.n_surface_vertices):
-            i_v = self.fem_solver.surface_vertices[i_sv]
-            pos_v = self.fem_solver.elements_v[f, i_v, i_b].pos
-            distance = pos_v.z - self.fem_solver.floor_height
-            if distance > 0.0:
+        n_envs = self.contact_pairs.envs_n_pairs.shape[0]
+        self.contact_pairs.n_pairs[None] = 0
+        for i_sv, i_b in qd.ndrange(fem_info.surface_vertices.shape[0], n_envs, axes=qd.static(eoa(geoms_state.pos))):
+            i_v = fem_info.surface_vertices[i_sv]
+            pos_v = fem_state.vertices.pos[i_v, i_b]
+            i_g = sap_info.ground_geom_idx[None]
+            distance = pos_v.z - geoms_state.pos[i_g, i_b].z
+            has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
+            if distance > 0.0 or not func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints):
                 continue
-            i_p = qd.atomic_add(self.n_contact_pairs[None], 1)
-            if i_p < self.max_contact_pairs:
-                self.contact_pairs[i_p].batch_idx = i_b
-                self.contact_pairs[i_p].geom_idx = i_v
-                sap_info[i_p].k = self.coupler._point_contact_stiffness * self.fem_solver.surface_vert_mass[i_v]
-                sap_info[i_p].phi0 = distance
-                sap_info[i_p].mu = self.fem_solver.elements_v_info[i_v].friction_mu
-            else:
-                overflow = True
-        return overflow
+            i_p = func_add_slot(
+                i_b,
+                self.contact_pairs.envs_n_pairs,
+                self.contact_pairs.n_pairs,
+                n_max_per_env=self.contact_pairs.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CONTACTS,
+                errno=errno,
+            )
+            if i_p >= 0:
+                i_e = sap_info.fem_vertices_entity_idx[i_v]
+                self.contact_pairs.batch_idx[i_p] = i_b
+                self.contact_pairs.key[i_p] = qd.u64(i_v)
+                self.contact_pairs.geom_idx[i_p] = i_v
+                self.contact_pairs.contact_pos[i_p] = pos_v
+                self.contact_pairs.contact_info.k[i_p] = self.entities.stiffness[i_e] * fem_info.surface_vert_mass[i_sv]
+                self.contact_pairs.contact_info.phi0[i_p] = distance
+                self.contact_pairs.contact_info.mu[i_p] = fem_info.vertices.friction_mu[i_v]
 
     @qd.func
-    def compute_Jx(self, i_p, x):
-        """
-        Compute the contact Jacobian J times a vector x.
-        """
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        Jx = x[i_b, i_g]
-        return Jx
+    def fem_corner_vertex(self, i_c: int, i_corner: int, fem_info: FEMInfo):
+        """Return the FEM vertex of a contact pair."""
+        return self.contact_pairs.geom_idx[i_c]
 
     @qd.func
-    def add_Jt_x(self, y, i_p, x):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        if qd.static(self.fem_solver._enable_vertex_constraints):
-            if not self.fem_solver.vertex_constraints.is_constrained[i_g, i_b]:
-                y[i_b, i_g] += x
-        else:
-            y[i_b, i_g] += x
+    def fem_corner_weight(self, i_c: int, i_corner: int):
+        """Return the weight of the velocity of the vertex in the velocity of its contact pair."""
+        return gs.qd_float(1.0)
 
     @qd.func
-    def add_Jt_A_J_diag3x3(self, y, i_p, A):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        if qd.static(self.fem_solver._enable_vertex_constraints):
-            if not self.fem_solver.vertex_constraints.is_constrained[i_g, i_b]:
-                y[i_b, i_g] += A
-        else:
-            y[i_b, i_g] += A
+    def compute_Jx(
+        self,
+        i_p: int,
+        x_fem: qd.Tensor,
+        x_rigid: qd.Tensor,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_config: qd.template(),
+    ):
+        i_v = self.contact_pairs.geom_idx[i_p]
+        i_b = self.contact_pairs.batch_idx[i_p]
+        return x_fem[i_v, i_b]
 
     @qd.func
-    def compute_delassus(self, i_p):
-        dt2_inv = 1.0 / self.sim._substep_dt**2
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g = self.contact_pairs[i_p].geom_idx
-        # W = sum (JA^-1J^T)
+    def coarse_hessian(self, i_p: int, i_side: int, sap_state: SAPState, fem_info: FEMInfo, sap_info: SAPInfo):
+        """Return the FEM entity and the Hessian restricted to its rigid motions of a contact pair."""
+        return func_fem_coarse_contact_hessian(
+            self.contact_pairs.geom_idx[i_p],
+            self.contact_pairs.batch_idx[i_p],
+            self.contact_pairs.contact_pos[i_p],
+            qd.Matrix.identity(gs.qd_float, 3),
+            self.contact_pairs.contact_info.G[i_p],
+            sap_state,
+            sap_info,
+        )
+
+    @qd.func
+    def compute_delassus(
+        self,
+        i_p: int,
+        i_lane: int,
+        i_slot0: int,
+        chains_dof: qd.Tensor,
+        chains_w: qd.Tensor,
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        rigid_info: RigidInfo,
+        sap_config: qd.template(),
+        n_chain: int,
+    ):
         # With floor, J is Identity
-        W = self.fem_solver.pcg_state_v[i_b, i_g].prec * dt2_inv
-        return W
+        i_v = self.contact_pairs.geom_idx[i_p]
+        i_b = self.contact_pairs.batch_idx[i_p]
+        return func_fem_delassus_vertex(i_v, i_b, 1.0, fem_state, fem_info, vertex_constraints)
 
 
 @qd.data_oriented
-class RigidFloorVertContactHandler(RigidContactHandler):
-    def __init__(
-        self,
-        simulator: "Simulator",
-    ) -> None:
-        super().__init__(simulator)
-        self.name = "RigidFloorVertContactHandler"
-        self.rigid_solver = self.sim.rigid_solver
-        self.floor_height = self.sim.fem_solver.floor_height
-        self.contact_pair_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            link_idx=gs.qd_int,  # index of the link
-            contact_pos=gs.qd_vec3,  # contact position
-            sap_info=self.sap_contact_info_type,  # contact info
+class RigidFloorContactHandler(FloorContactMixin, RigidContactHandler):
+    def __init__(self, simulator: "Simulator", options: SAPCouplerOptions) -> None:
+        rigid_solver = simulator.rigid_solver
+        # The equalities of the environments, whose dynamic welds and screws to the ground drop the floor contacts of
+        # their links, as the collider does (see func_is_link_pair_bound)
+        self.constraint_state = rigid_solver.constraint_solver.constraint_state
+        self.equalities_info = rigid_solver.dyn_info.equalities
+        self.rigid_info = rigid_solver.rigid_info
+        # The key of a pair is its vertex
+        self.key_bits = max(1, rigid_solver.n_verts - 1).bit_length()
+        # Every vertex of a geom lying flat may touch the floor
+        n_contacts, _ = get_contact_capacities(options, rigid_solver.n_free_verts, 0)
+        self.max_contact_pairs = n_contacts * rigid_solver.n_envs_
+        self.contact_pairs = RigidFloorPairs(
+            sizes=dict(envs=rigid_solver.n_envs_, contact_pairs=self.max_contact_pairs)
         )
-        self.max_contact_pairs = self.rigid_solver.n_free_verts * self.sim._B
-        self.contact_pairs = self.contact_pair_type.field(shape=(self.max_contact_pairs,))
-        self.Jt = qd.field(gs.qd_vec3, shape=(self.max_contact_pairs, self.rigid_solver.n_dofs))
-        self.M_inv_Jt = qd.field(gs.qd_vec3, shape=(self.max_contact_pairs, self.rigid_solver.n_dofs))
-        self.W = qd.field(gs.qd_mat3, shape=(self.max_contact_pairs,))
 
     @qd.func
     def detection(
         self,
-        f: qd.i32,
-        links_info: array_class.LinksInfo,
-        verts_info: array_class.VertsInfo,
-        faces_info: array_class.FacesInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
+        fem_state: FEMState,
+        free_verts_state: VertsState,
+        fixed_verts_state: VertsState,
+        geoms_state: GeomsState,
+        sap_state: SAPState,
+        fem_tets_state: BVHState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        verts_info: VertsInfo,
+        faces_info: FacesInfo,
+        geoms_info: GeomsInfo,
+        sap_info: SAPInfo,
+        rigid_config: qd.template(),
+        sap_config: qd.template(),
+        errno: qd.Tensor,
     ):
-        overflow = False
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        C = qd.static(1.0e6)
-        # Compute contact pairs
-        self.n_contact_pairs[None] = 0
-        for i_b, i_v in qd.ndrange(self.rigid_solver._B, self.rigid_solver.n_verts):
+        n_envs = self.contact_pairs.envs_n_pairs.shape[0]
+        self.contact_pairs.n_pairs[None] = 0
+        for i_v, i_b in qd.ndrange(verts_info.is_fixed.shape[0], n_envs, axes=qd.static(eoa(free_verts_state.pos))):
             if verts_info.is_fixed[i_v]:
-                continue
-            i_fv = verts_info.verts_state_idx[i_v]
-            pos_v = free_verts_state.pos[i_fv, i_b]
-            distance = pos_v.z - self.floor_height
-            if distance > 0.0:
                 continue
             i_g = verts_info.geom_idx[i_v]
             i_l = geoms_info.link_idx[i_g]
-            i_p = qd.atomic_add(self.n_contact_pairs[None], 1)
-            if i_p < self.max_contact_pairs:
-                self.contact_pairs[i_p].batch_idx = i_b
-                self.contact_pairs[i_p].link_idx = i_l
-                self.contact_pairs[i_p].contact_pos = pos_v
-                sap_info[i_p].k = C
-                sap_info[i_p].phi0 = distance
-                sap_info[i_p].mu = geoms_info.coup_friction[i_g]
-            else:
-                overflow = True
-        return overflow
+            I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+            # Leave out the geoms of the variants the environment does not carry (see func_update_geoms)
+            if not (links_info.geom_start[I_l] <= i_g < links_info.geom_end[I_l]):
+                continue
+            # Leave out the geoms whose collision mask rules out the ground, as the rigid collider does
+            i_g_ground = sap_info.ground_geom_idx[None]
+            if (geoms_info.contype[i_g] & geoms_info.conaffinity[i_g_ground]) == 0 and (
+                geoms_info.contype[i_g_ground] & geoms_info.conaffinity[i_g]
+            ) == 0:
+                continue
+            i_l_ground = geoms_info.link_idx[i_g_ground]
+            if func_is_link_pair_bound(
+                i_l, i_l_ground, i_b, self.constraint_state, self.equalities_info, self.rigid_info
+            ):
+                continue
+            i_fv = verts_info.verts_state_idx[i_v]
+            pos_v = free_verts_state.pos[i_fv, i_b]
+            distance = pos_v.z - geoms_state.pos[i_g_ground, i_b].z
+            if distance > 0.0:
+                continue
+            i_p = func_add_slot(
+                i_b,
+                self.contact_pairs.envs_n_pairs,
+                self.contact_pairs.n_pairs,
+                n_max_per_env=self.contact_pairs.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CONTACTS,
+                errno=errno,
+            )
+            if i_p >= 0:
+                self.contact_pairs.batch_idx[i_p] = i_b
+                self.contact_pairs.key[i_p] = qd.u64(i_v)
+                self.contact_pairs.link_idx[i_p] = i_l
+                self.contact_pairs.contact_pos[i_p] = pos_v
+                self.contact_pairs.contact_info.k[i_p] = sap_info.rigid_floor_vert_stiffness[None]
+                self.contact_pairs.contact_info.phi0[i_p] = distance
+                self.contact_pairs.contact_info.mu[i_p] = geoms_info.coup_friction[i_g]
 
 
 @qd.data_oriented
-class RigidFloorTetContactHandler(RigidContactHandler):
+class RigidFEMContactHandler(GeomsTreeMixin, RigidContactHandler):
+    """
+    Class for handling contact between rigid triangles and FEM tets in a simulation using hydroelastic model.
+
+    The velocity of a contact is the one of the FEM side relative to the rigid side.
+    """
+
+    has_candidates = True
+    has_query = True
+    n_fem_corners = 4
+    rigid_sides_sign = (-1.0,)
+
     def __init__(
         self,
         simulator: "Simulator",
-        eps: float = 1e-10,
+        options: SAPCouplerOptions,
+        ground_geom_idx: int,
+        faces_range: tuple[tuple[int, int], ...],
     ) -> None:
-        super().__init__(simulator)
-        self.name = "RigidFloorTetContactHandler"
-        self.rigid_solver = self.sim.rigid_solver
-        self.floor_height = self.sim.fem_solver.floor_height
-        self.eps = eps
-        self.contact_candidate_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            geom_idx=gs.qd_int,  # index of the element
-            intersection_code=gs.qd_int,  # intersection code for the element
-            distance=gs.qd_vec4,  # distance vector for the element
+        fem_solver = simulator.fem_solver
+        rigid_solver = simulator.rigid_solver
+        # The key of a pair is its rigid face and its FEM tet
+        self.key_bits = max(1, rigid_solver.n_faces - 1).bit_length() + max(1, fem_solver.n_elements - 1).bit_length()
+        # Each pair of a triangle of a geom and a surface tet gives one candidate and one contact at most
+        n_pairs_max = sum(end - start for start, end in faces_range) * fem_solver.n_surface_elements
+        n_contacts, n_candidates = get_contact_capacities(options, n_pairs_max, n_pairs_max)
+        self.max_contact_candidates = n_candidates * fem_solver.n_envs_
+        self.contact_candidates = RigidFEMCandidates(
+            sizes=dict(envs=fem_solver.n_envs_, contact_candidates=self.max_contact_candidates)
         )
-        self.n_contact_candidates = qd.field(gs.qd_int, shape=())
-        self.max_contact_candidates = self.coupler.rigid_volume_elems.shape[0] * self.sim._B * 8
-        self.contact_candidates = self.contact_candidate_type.field(shape=(self.max_contact_candidates,))
+        self.tet_clip_planes = RigidFEMTetClipPlanes(
+            sizes=dict(surface_elements=fem_solver.n_surface_elements, envs=fem_solver.n_envs_), env_first=True
+        )
+        self.max_contact_pairs = n_contacts * fem_solver.n_envs_
+        self.contact_pairs = RigidFEMPairs(sizes=dict(envs=fem_solver.n_envs_, contact_pairs=self.max_contact_pairs))
 
-        self.contact_pair_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            link_idx=gs.qd_int,  # index of the link
-            contact_pos=gs.qd_vec3,  # contact position
-            sap_info=self.sap_contact_info_type,  # contact info
+        # The tree of the geoms of each environment but the ground, which the floor contacts hold (see
+        # FloorContactMixin), and the pairs of a surface tet and a triangle that the tets of each environment find
+        # through it in the tree of the mesh of each geom.
+        self.geoms_tree, self.geoms_tree_config = get_bvh_data(fem_solver.n_envs_, rigid_solver.n_geoms)
+        self.excluded_geom_idx = ground_geom_idx
+        self.query_results = BVHQueryResults(
+            sizes=dict(query_results=self.max_contact_candidates, bvh_trees=fem_solver.n_envs_)
         )
-        self.max_contact_pairs = self.coupler.rigid_volume_elems.shape[0] * self.sim._B
-        self.contact_pairs = self.contact_pair_type.field(shape=(self.max_contact_pairs,))
-        self.Jt = qd.field(gs.qd_vec3, shape=(self.max_contact_pairs, self.rigid_solver.n_dofs))
-        self.M_inv_Jt = qd.field(gs.qd_vec3, shape=(self.max_contact_pairs, self.rigid_solver.n_dofs))
-        self.W = qd.field(gs.qd_mat3, shape=(self.max_contact_pairs,))
+        # The tets crossing the plane of a triangle alone take a result, as the candidates of the pairs require. The
+        # triangles of each collision geom make a mesh in the frame of the geom.
+        dyn_info = rigid_solver.dyn_info
+        self.query = InstancesQuery(
+            RigidFacesQuery(
+                self.query_results,
+                fem_solver.fem_state,
+                rigid_solver.dyn_state.free_verts,
+                rigid_solver.dyn_state.fixed_verts,
+                fem_solver.fem_info,
+                rigid_solver.dyn_info.verts,
+                rigid_solver.dyn_info.faces,
+            ),
+            get_meshes_trees(rigid_solver, dyn_info.verts.init_pos, dyn_info.faces.verts_idx, faces_range),
+            rigid_solver.dyn_state.geoms,
+        )
 
     @qd.func
     def detection(
         self,
-        f: qd.i32,
-        links_info: array_class.LinksInfo,
-        verts_info: array_class.VertsInfo,
-        faces_info: array_class.FacesInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
+        fem_state: FEMState,
+        free_verts_state: VertsState,
+        fixed_verts_state: VertsState,
+        geoms_state: GeomsState,
+        sap_state: SAPState,
+        fem_tets_state: BVHState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        verts_info: VertsInfo,
+        faces_info: FacesInfo,
+        geoms_info: GeomsInfo,
+        sap_info: SAPInfo,
+        rigid_config: qd.template(),
+        sap_config: qd.template(),
+        errno: qd.Tensor,
     ):
-        overflow = False
-        candidates = qd.static(self.contact_candidates)
-        # Compute contact pairs
-        self.n_contact_candidates[None] = 0
-        # TODO Check surface element only instead of all elements
-        for i_b, i_e in qd.ndrange(self.sim._B, self.coupler.n_rigid_volume_elems):
-            i_g = self.coupler.rigid_volume_elems_geom_idx[i_e]
+        n_envs = self.contact_candidates.envs_n_candidates.shape[0]
+        self.query_results.count[0] = 0
+        func_bvh_query_leaves(fem_tets_state.leaves, self.geoms_tree.tree, self.query)
+        func_flag_query_overflow(self.query_results, errno)
+
+        # The candidates, the pairs of a rigid triangle and a FEM surface tet crossing its plane
+        self.contact_candidates.n_candidates[None] = 0
+        for i_sq, i_b in qd.ndrange(
+            *self.tet_clip_planes.active.shape, axes=qd.static(eoa(self.tet_clip_planes.active))
+        ):
+            self.tet_clip_planes.active[i_sq, i_b] = 0
+        for i_r in range(self.query_results.count[0]):
+            i_b, i_a, i_sq = self.query_results.triplets[i_r]
+            i_q = fem_info.surface_elements[i_sq]
+            i_g = faces_info.geom_idx[i_a]
             i_l = geoms_info.link_idx[i_g]
-            if links_info.is_fixed[i_l]:
+            I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+            if links_info.is_fixed[I_l] and not func_is_fem_element_free(i_q, i_b, fem_info, vertex_constraints):
                 continue
-            intersection_code = qd.int32(0)
-            distance = qd.Vector.zero(gs.qd_float, 4)
-            for i in qd.static(range(4)):
-                i_v = self.coupler.rigid_volume_elems[i_e][i]
-                pos_v = self.coupler.rigid_volume_verts[i_b, i_v]
-                distance[i] = pos_v.z - self.floor_height
-                if distance[i] > 0.0:
-                    intersection_code |= 1 << i
 
-            # check if the element intersect with the floor
-            if intersection_code != 0 and intersection_code != 15:
-                i_c = qd.atomic_add(self.n_contact_candidates[None], 1)
-                if i_c < self.max_contact_candidates:
-                    candidates[i_c].batch_idx = i_b
-                    candidates[i_c].geom_idx = i_e
-                    candidates[i_c].intersection_code = intersection_code
-                    candidates[i_c].distance = distance
-                else:
-                    overflow = True
-
-        pairs = qd.static(self.contact_pairs)
-        sap_info = qd.static(pairs.sap_info)
-        self.n_contact_pairs[None] = 0
-        # Compute pair from candidates
-        result_count = qd.min(self.n_contact_candidates[None], self.max_contact_candidates)
-        for i_c in range(result_count):
-            candidate = candidates[i_c]
-            i_b = candidate.batch_idx
-            i_e = candidate.geom_idx
-            intersection_code = candidate.intersection_code
-            distance = candidate.distance
-            intersected_edges = self.coupler.MarchingTetsEdgeTable[intersection_code]
-            tet_vertices = qd.Matrix.zero(gs.qd_float, 3, 4)  # 4 vertices
-            tet_pressures = qd.Vector.zero(gs.qd_float, 4)  # pressures at the vertices
-
-            for i in qd.static(range(4)):
-                i_v = self.coupler.rigid_volume_elems[i_e][i]
-                tet_vertices[:, i] = self.coupler.rigid_volume_verts[i_b, i_v]
-                tet_pressures[i] = self.coupler.rigid_pressure_field[i_v]
-
-            polygon_vertices = qd.Matrix.zero(gs.qd_float, 3, 4)  # 3 or 4 vertices
-            total_area = gs.EPS  # avoid division by zero
-            total_area_weighted_centroid = qd.Vector([0.0, 0.0, 0.0])
-            for i in range(4):
-                if intersected_edges[i] >= 0:
-                    edge = self.coupler.TetEdges[intersected_edges[i]]
-                    pos_v0 = tet_vertices[:, edge[0]]
-                    pos_v1 = tet_vertices[:, edge[1]]
-                    d_v0 = distance[edge[0]]
-                    d_v1 = distance[edge[1]]
-                    t = d_v0 / (d_v0 - d_v1)
-                    polygon_vertices[:, i] = pos_v0 + t * (pos_v1 - pos_v0)
-
-                    # Compute tirangle area and centroid
-                    if i >= 2:
-                        e1 = polygon_vertices[:, i - 1] - polygon_vertices[:, 0]
-                        e2 = polygon_vertices[:, i] - polygon_vertices[:, 0]
-                        area = 0.5 * e1.cross(e2).norm()
-                        total_area += area
-                        total_area_weighted_centroid += (
-                            area * (polygon_vertices[:, 0] + polygon_vertices[:, i - 1] + polygon_vertices[:, i]) / 3.0
-                        )
-
-            centroid = total_area_weighted_centroid / total_area
-
-            # Compute barycentric coordinates
-            barycentric = tet_barycentric(centroid, tet_vertices)
-            pressure = (
-                barycentric[0] * tet_pressures[0]
-                + barycentric[1] * tet_pressures[1]
-                + barycentric[2] * tet_pressures[2]
-                + barycentric[3] * tet_pressures[3]
-            )
-
-            rigid_g = self.coupler.rigid_pressure_gradient[i_b, i_e].z
-            g = rigid_g  # harmonic average
-            rigid_k = total_area * g
-            rigid_phi0 = -pressure / g
-            if rigid_k < self.eps or rigid_phi0 > self.eps:
-                continue
-            i_p = qd.atomic_add(self.n_contact_pairs[None], 1)
-            i_g = self.coupler.rigid_volume_elems_geom_idx[i_e]
-            i_l = geoms_info.link_idx[i_g]
-            if i_p < self.max_contact_pairs:
-                pairs[i_p].batch_idx = i_b
-                pairs[i_p].link_idx = i_l
-                pairs[i_p].contact_pos = centroid
-                sap_info[i_p].k = rigid_k
-                sap_info[i_p].phi0 = rigid_phi0
-                sap_info[i_p].mu = geoms_info.coup_friction[i_g]
-            else:
-                overflow = True
-
-        return overflow
-
-
-@qd.data_oriented
-class RigidFemTriTetContactHandler(RigidFEMContactHandler):
-    """
-    Class for handling self-contact between tetrahedral elements in a simulation using hydroelastic model.
-
-    This class extends the FEMContact class and provides methods for detecting self-contact
-    between tetrahedral elements, computing contact pairs, and managing contact-related computations.
-    """
-
-    def __init__(
-        self,
-        simulator: "Simulator",
-        eps: float = 1e-10,
-    ) -> None:
-        super().__init__(simulator)
-        self.name = "RigidFemTriTetContactHandler"
-        self.eps = eps
-        self.area_eps = float(np.finfo(gs.np_float).eps)
-        self.contact_candidate_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            geom_idx0=gs.qd_int,  # index of the FEM element
-            geom_idx1=gs.qd_int,  # index of the Rigid Triangle
-            vert_idx1=gs.qd_ivec3,  # vertex indices of the rigid triangle
-            normal=gs.qd_vec3,  # contact plane normal
-            x=gs.qd_vec3,  # a point on the contact plane
-        )
-        self.n_contact_candidates = qd.field(gs.qd_int, shape=())
-        self.n_contact_candidates_attempted = qd.field(gs.qd_int, shape=())
-        self.n_contact_candidates_dropped = qd.field(gs.qd_int, shape=())
-        self.n_contact_candidates_overflow = qd.field(gs.qd_int, shape=())
-        self.max_contact_candidates = max(self.fem_solver.n_surface_elements, self.rigid_solver.n_faces) * self.fem_solver._B * 8
-        self.contact_candidates = self.contact_candidate_type.field(shape=(self.max_contact_candidates,))
-        self.active_tet = qd.field(gs.qd_bool, shape=(self.fem_solver._B, self.fem_solver.n_elements))
-        self.tet_clip_plane_points = qd.field(
-            gs.qd_vec3, shape=(self.fem_solver._B, self.fem_solver.n_elements, 4)
-        )
-        self.tet_clip_plane_normals = qd.field(
-            gs.qd_vec3, shape=(self.fem_solver._B, self.fem_solver.n_elements, 4)
-        )
-        self.contact_pair_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            normal=gs.qd_vec3,  # contact plane normal
-            tangent0=gs.qd_vec3,  # contact plane tangent0
-            tangent1=gs.qd_vec3,  # contact plane tangent1
-            geom_idx0=gs.qd_int,  # index of the FEM element
-            barycentric0=gs.qd_vec4,  # barycentric coordinates of the contact point in tet
-            mechanical_weights0=gs.qd_vec4,  # W^T beta in mechanical owner coordinates
-            link_idx=gs.qd_int,  # index of the link
-            rigid_geom_idx=gs.qd_int,  # index of the rigid collision geom
-            rigid_face_idx=gs.qd_int,  # index of the rigid collision face
-            contact_pos=gs.qd_vec3,  # contact position
-            public_relative_velocity=gs.qd_vec3,  # final contact-frame relative velocity
-            public_gamma=gs.qd_vec3,  # final contact-frame impulse
-            public_mode=gs.qd_int,  # final ContactMode
-            contact_pressure=gs.qd_float,  # pressure at contact-cell centroid
-            contact_gradient=gs.qd_vec3,  # dynamic contact-cell pressure gradient
-            contact_area=gs.qd_float,  # positive clipping-polygon area
-            sap_info=self.sap_contact_info_type,  # contact info
-        )
-        self.max_contact_pairs = max(self.fem_solver.n_surface_elements, self.rigid_solver.n_faces) * self.fem_solver._B
-        self.contact_pairs = self.contact_pair_type.field(shape=(self.max_contact_pairs,))
-        self.n_contact_pairs_attempted = qd.field(gs.qd_int, shape=())
-        self.n_contact_pairs_dropped = qd.field(gs.qd_int, shape=())
-        self.n_contact_pairs_overflow = qd.field(gs.qd_int, shape=())
-        links_by_index = {link.idx: link for link in self.rigid_solver.links}
-        support_offsets = np.zeros(self.rigid_solver.n_links + 1, dtype=np.int32)
-        support_dofs = []
-        support_source_links = []
-        link_owner_entity = np.zeros(self.rigid_solver.n_links, dtype=np.int32)
-        entity_slot_by_index = {entity.idx: slot for slot, entity in enumerate(self.rigid_solver.entities)}
-        for link_index in range(self.rigid_solver.n_links):
-            link = links_by_index[link_index]
-            link_owner_entity[link_index] = entity_slot_by_index[link.entity.idx]
-            current = link
-            while current is not None:
-                for i_d in range(current.dof_end - 1, current.dof_start - 1, -1):
-                    support_dofs.append(i_d)
-                    support_source_links.append(current.idx)
-                current = links_by_index.get(current.parent_idx)
-            support_offsets[link_index + 1] = len(support_dofs)
-        entity_dof_start = np.asarray([entity.dof_start for entity in self.rigid_solver.entities], dtype=np.int32)
-        entity_dof_count = np.asarray([entity.n_dofs for entity in self.rigid_solver.entities], dtype=np.int32)
-        self.max_link_support = int(np.max(np.diff(support_offsets), initial=0))
-        self.max_entity_dofs = int(np.max(entity_dof_count, initial=0))
-        self.link_support_offsets = qd.field(gs.qd_int, shape=support_offsets.shape, needs_grad=False)
-        self.link_support_dofs = qd.field(gs.qd_int, shape=(len(support_dofs),), needs_grad=False)
-        self.link_support_source_links = qd.field(
-            gs.qd_int, shape=(len(support_source_links),), needs_grad=False
-        )
-        self.link_owner_entity = qd.field(gs.qd_int, shape=link_owner_entity.shape, needs_grad=False)
-        self.entity_dof_start = qd.field(gs.qd_int, shape=entity_dof_start.shape, needs_grad=False)
-        self.entity_dof_count = qd.field(gs.qd_int, shape=entity_dof_count.shape, needs_grad=False)
-        self.link_support_offsets.from_numpy(support_offsets)
-        self.link_support_dofs.from_numpy(np.asarray(support_dofs, dtype=np.int32))
-        self.link_support_source_links.from_numpy(np.asarray(support_source_links, dtype=np.int32))
-        self.link_owner_entity.from_numpy(link_owner_entity)
-        self.entity_dof_start.from_numpy(entity_dof_start)
-        self.entity_dof_count.from_numpy(entity_dof_count)
-        self.J_rigid = qd.field(gs.qd_vec3, shape=(self.max_contact_pairs, self.max_link_support))
-        self.rigid_delassus_work = qd.field(
-            gs.qd_vec3, shape=(self.max_contact_pairs, self.max_entity_dofs)
-        )
-        self.W = qd.field(gs.qd_mat3, shape=(self.max_contact_pairs,))
-
-    @qd.func
-    def compute_jacobian(
-        self, links_info: array_class.LinksInfo, dofs_state: array_class.DofsState, links_state: array_class.LinksState
-    ):
-        pairs = qd.static(self.contact_pairs)
-        for i_p in range(self.n_contact_pairs[None]):
-            i_b = pairs[i_p].batch_idx
-            i_link = pairs[i_p].link_idx
-            support_start = self.link_support_offsets[i_link]
-            support_end = self.link_support_offsets[i_link + 1]
-            for support_index in range(support_start, support_end):
-                slot = support_index - support_start
-                i_d = self.link_support_dofs[support_index]
-                source_link = self.link_support_source_links[support_index]
-                angular = dofs_state.cdof_ang[i_d, i_b]
-                linear = dofs_state.cdof_vel[i_d, i_b]
-                offset = pairs[i_p].contact_pos - links_state.root_COM[source_link, i_b]
-                self.J_rigid[i_p, slot] = linear + angular.cross(offset)
-
-    @qd.func
-    def _append_candidate(
-        self,
-        i_b: qd.i32,
-        normal,
-        x,
-        i_q: qd.i32,
-        i_a: qd.i32,
-        vert_idx1,
-    ):
-        """Bound candidate reservation before indexing the candidate array."""
-        overflow = False
-        attempted = qd.atomic_add(self.n_contact_candidates_attempted[None], 1)
-        if attempted < self.max_contact_candidates:
-            i_c = qd.atomic_add(self.n_contact_candidates[None], 1)
-            if i_c < self.max_contact_candidates:
-                self.contact_candidates[i_c].batch_idx = i_b
-                self.contact_candidates[i_c].normal = normal
-                self.contact_candidates[i_c].x = x
-                self.contact_candidates[i_c].geom_idx0 = i_q
-                self.contact_candidates[i_c].geom_idx1 = i_a
-                self.contact_candidates[i_c].vert_idx1 = vert_idx1
-                self.active_tet[i_b, i_q] = True
-            else:
-                qd.atomic_add(self.n_contact_candidates_dropped[None], 1)
-                self.n_contact_candidates_overflow[None] = 1
-                overflow = True
-        else:
-            qd.atomic_add(self.n_contact_candidates_dropped[None], 1)
-            self.n_contact_candidates_overflow[None] = 1
-            overflow = True
-        return qd.i32(overflow)
-
-    @qd.func
-    def _compute_candidates_from_local_forest(
-        self,
-        f: qd.i32,
-        faces_info: array_class.FacesInfo,
-        verts_info: array_class.VertsInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-    ):
-        overflow = qd.i32(0)
-        result_count = qd.min(
-            self.coupler.rigid_local_tri_bvh_forest.query_result_count[None],
-            self.coupler.rigid_local_tri_bvh_forest.max_query_results,
-        )
-        for i_r in range(result_count):
-            query_record = self.coupler.rigid_local_tri_bvh_forest.query_result[i_r]
-            i_b = query_record[0]
-            i_a = self.coupler.rigid_fem_compact_to_global_face[query_record[1]]
-            i_sq = query_record[2]
-            i_q = self.fem_solver.surface_elements[i_sq]
-            g0 = self.coupler.fem_pressure_gradient[i_b, i_q]
             vert_idx1 = qd.Vector.zero(gs.qd_int, 3)
             tri_vertices = qd.Matrix.zero(gs.qd_float, 3, 3)
             for i in qd.static(range(3)):
@@ -8718,529 +8660,389 @@ class RigidFemTriTetContactHandler(RigidFEMContactHandler):
                 else:
                     tri_vertices[:, i] = free_verts_state.pos[i_fv, i_b]
                 vert_idx1[i] = i_v
-            pos_v0 = tri_vertices[:, 0]
-            pos_v1 = tri_vertices[:, 1]
-            pos_v2 = tri_vertices[:, 2]
-            normal = (pos_v1 - pos_v0).cross(pos_v2 - pos_v0)
-            magnitude_sqr = normal.norm_sqr()
-            valid_normal = magnitude_sqr >= gs.EPS
-            if valid_normal == True:
-                normal *= qd.rsqrt(magnitude_sqr)
-                valid_normal = g0.dot(normal) >= gs.EPS
-            if valid_normal == True:
-                intersection_code = qd.int32(0)
-                for i in qd.static(range(4)):
-                    i_v = self.fem_solver.elements_i[i_q].el2v[i]
-                    pos_v = self.fem_solver.elements_v[f, i_v, i_b].pos
-                    distance = (pos_v - pos_v0).dot(normal)
-                    if distance > 0.0:
-                        intersection_code |= 1 << i
-                intersects = intersection_code != 0
-                if intersects == True:
-                    intersects = intersection_code != 15
-                if intersects == True:
-                    overflow |= self._append_candidate(
-                        i_b,
-                        normal,
-                        pos_v0,
-                        i_q,
-                        i_a,
-                        vert_idx1,
-                    )
-        return overflow != 0
+            pos_v0, pos_v1, pos_v2 = tri_vertices[:, 0], tri_vertices[:, 1], tri_vertices[:, 2]
 
-    @qd.func
-    def compute_candidates(
-        self,
-        f: qd.i32,
-        faces_info: array_class.FacesInfo,
-        verts_info: array_class.VertsInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-    ):
-        self.n_contact_candidates[None] = 0
-        self.n_contact_candidates_attempted[None] = 0
-        self.n_contact_candidates_dropped[None] = 0
-        self.n_contact_candidates_overflow[None] = 0
-        for i_b, i_e in qd.ndrange(self.fem_solver._B, self.fem_solver.n_elements):
-            self.active_tet[i_b, i_e] = False
-        return self._compute_candidates_from_local_forest(
-            f,
-            faces_info,
-            verts_info,
-            free_verts_state,
-            fixed_verts_state,
-        )
-
-    @qd.func
-    def _populate_active_tet_clip_planes(self, f: qd.i32):
-        normal_signs = qd.Vector([1.0, -1.0, 1.0, -1.0])
-        for i_b, i_e in qd.ndrange(self.fem_solver._B, self.fem_solver.n_elements):
-            if not self.active_tet[i_b, i_e]:
+            e1 = pos_v1 - pos_v0
+            e2 = pos_v2 - pos_v0
+            normal = e1.cross(e2)
+            magnitude = normal.norm()
+            # A triangle is degenerate when the sine of its angle at its first vertex is round-off
+            if magnitude <= sap_info.precision[None] * e1.norm() * e2.norm():
                 continue
-            tet_vertices = qd.Matrix.zero(gs.qd_float, 3, 4)
+            normal = normal / magnitude
+            g0 = sap_state.fem_pressure_gradient[i_q, i_b]
+            if g0.dot(normal) <= sap_info.contact_gradient_rtol[None] * g0.norm():
+                continue
+
+            intersection_code = qd.int32(0)
             for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_e].el2v[i]
-                tet_vertices[:, i] = self.fem_solver.elements_v[f, i_v, i_b].pos
-            for face in qd.static(range(4)):
-                x = tet_vertices[:, (face + 1) % 4]
-                normal = (tet_vertices[:, (face + 2) % 4] - x).cross(
-                    tet_vertices[:, (face + 3) % 4] - x
-                ) * normal_signs[face]
-                normal /= normal.norm()
-                self.tet_clip_plane_points[i_b, i_e, face] = x
-                self.tet_clip_plane_normals[i_b, i_e, face] = normal
+                i_v = fem_info.elements.el2v[i_q][i]
+                if (fem_state.vertices.pos[i_v, i_b] - pos_v0).dot(normal) > 0.0:
+                    intersection_code |= 1 << i
+            if intersection_code == 0 or intersection_code == 15:
+                continue
 
-    @qd.func
-    def compute_pairs(
-        self,
-        f: qd.i32,
-        verts_info: array_class.VertsInfo,
-        geoms_info: array_class.GeomsInfo,
-        friction_ratio: qd.Tensor,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-    ):
-        """
-        Computes the tet triangle intersection pair and their properties.
+            i_c = func_add_slot(
+                i_b,
+                self.contact_candidates.envs_n_candidates,
+                self.contact_candidates.n_candidates,
+                n_max_per_env=self.contact_candidates.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CANDIDATE_CONTACTS,
+                errno=errno,
+            )
+            if i_c >= 0:
+                self.contact_candidates.batch_idx[i_c] = i_b
+                self.contact_candidates.normal[i_c] = normal
+                self.contact_candidates.x[i_c] = pos_v0
+                self.contact_candidates.surface_tet_idx[i_c] = i_sq
+                self.contact_candidates.geom_idx1[i_c] = i_a
+                self.contact_candidates.vert_idx1[i_c] = vert_idx1
+                qd.atomic_max(self.tet_clip_planes.active[i_sq, i_b], 1)
 
-        Intersection code reference:
-        https://github.com/RobotLocomotion/drake/blob/49ab120ec6f5981484918daa821fc7101e10ebc6/geometry/proximity/mesh_intersection.cc
-        """
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        overflow = False
-        self.n_contact_pairs[None] = 0
-        self.n_contact_pairs_attempted[None] = 0
-        self.n_contact_pairs_dropped[None] = 0
-        self.n_contact_pairs_overflow[None] = 0
-        result_count = qd.min(self.n_contact_candidates[None], self.max_contact_candidates)
-        for i_c in range(result_count):
-            i_b = self.contact_candidates[i_c].batch_idx
-            i_e = self.contact_candidates[i_c].geom_idx0
+        # Prepare each candidate-bearing tet once, regardless of the number of overlapping rigid triangles.
+        for i_sq, i_b in qd.ndrange(
+            *self.tet_clip_planes.active.shape, axes=qd.static(eoa(self.tet_clip_planes.active))
+        ):
+            if self.tet_clip_planes.active[i_sq, i_b] > 0:
+                i_e = fem_info.surface_elements[i_sq]
+                tet_vertices = qd.Matrix.zero(gs.qd_float, 3, 4)
+                face_normals = qd.Matrix.zero(gs.qd_float, 3, 4)
+                for i in qd.static(range(4)):
+                    i_v = fem_info.elements.el2v[i_e][i]
+                    tet_vertices[:, i] = fem_state.vertices.pos[i_v, i_b]
+                for face in qd.static(range(4)):
+                    x = tet_vertices[:, (face + 1) % 4]
+                    face_normals[:, face] = func_tet_clip_face_normal(tet_vertices, face, x)
+                self.tet_clip_planes.vertices[i_sq, i_b] = tet_vertices
+                self.tet_clip_planes.face_normals[i_sq, i_b] = face_normals
 
-            tri_vertices = qd.Matrix.zero(gs.qd_float, 3, 3)  # 3 vertices of the triangle
+        # The pairs, the triangle clipped by the tet. Intersection code reference:
+        # https://github.com/RobotLocomotion/drake/blob/49ab120ec6f5981484918daa821fc7101e10ebc6/geometry/proximity/mesh_intersection.cc
+        self.contact_pairs.n_pairs[None] = 0
+        for i_c in range(self.contact_candidates.n_candidates[None]):
+            i_b = self.contact_candidates.batch_idx[i_c]
+            i_sq = self.contact_candidates.surface_tet_idx[i_c]
+            i_e = fem_info.surface_elements[i_sq]
+
+            tet_vertices = self.tet_clip_planes.vertices[i_sq, i_b]
+            tet_pressures = qd.Vector.zero(gs.qd_float, 4)  # pressures at the vertices of tet 0
+            polygon_vertices = qd.Matrix.zero(gs.qd_float, 3, 7)  # maximum 7 vertices
             for i in qd.static(range(3)):
-                i_v = self.contact_candidates[i_c].vert_idx1[i]
+                i_v = self.contact_candidates.vert_idx1[i_c][i]
                 i_fv = verts_info.verts_state_idx[i_v]
                 if verts_info.is_fixed[i_v]:
-                    tri_vertices[:, i] = fixed_verts_state.pos[i_fv]
+                    polygon_vertices[:, i] = fixed_verts_state.pos[i_fv]
                 else:
-                    tri_vertices[:, i] = free_verts_state.pos[i_fv, i_b]
-
-            polygon_vertices = qd.Matrix.zero(gs.qd_float, 3, 7)  # maximum 7 vertices
-            polygon_n_vertices = 3
-            for i in qd.static(range(3)):
-                polygon_vertices[:, i] = tri_vertices[:, i]
-            clipped_vertices = qd.Matrix.zero(gs.qd_float, 3, 7)  # maximum 7 vertices
-            clipped_n_vertices = 0
-            distances = qd.Vector.zero(gs.qd_float, 7)
-            clipping_active = True
-            for face in range(4):
-                if clipping_active:
-                    clipped_n_vertices = 0
-                    x = self.tet_clip_plane_points[i_b, i_e, face]
-                    normal = self.tet_clip_plane_normals[i_b, i_e, face]
-
-                    for i in range(polygon_n_vertices):
-                        distances[i] = (polygon_vertices[:, i] - x).dot(normal)
-
-                    for i in range(polygon_n_vertices):
-                        j = (i + 1) % polygon_n_vertices
-                        if distances[i] <= 0.0:
-                            clipped_vertices[:, clipped_n_vertices] = polygon_vertices[:, i]
-                            clipped_n_vertices += 1
-                        if distances[i] * distances[j] < 0.0:
-                            wa = distances[j] / (distances[j] - distances[i])
-                            wb = 1.0 - wa
-                            clipped_vertices[:, clipped_n_vertices] = (
-                                wa * polygon_vertices[:, i] + wb * polygon_vertices[:, j]
-                            )
-                            clipped_n_vertices += 1
-                    polygon_n_vertices = clipped_n_vertices
-                    polygon_vertices = clipped_vertices
-                    if polygon_n_vertices < 3:
-                        # Keep later face iterations structurally present for
-                        # QD, but make them no-ops after the polygon vanishes.
-                        clipping_active = False
-
-            if polygon_n_vertices < 3:
+                    polygon_vertices[:, i] = free_verts_state.pos[i_fv, i_b]
+            for i in qd.static(range(4)):
+                i_v = fem_info.elements.el2v[i_e][i]
+                tet_pressures[i] = sap_info.fem_pressure[i_v]
+            polygon_n_vertices = gs.qd_int(3)
+            face_normals = self.tet_clip_planes.face_normals[i_sq, i_b]
+            if not func_clip_polygon_by_tet(polygon_vertices, polygon_n_vertices, tet_vertices, face_normals):
                 continue
 
-            tet_vertices = qd.Matrix.zero(gs.qd_float, 3, 4)  # 4 vertices of tet 0
-            tet_pressures = qd.Vector.zero(gs.qd_float, 4)  # pressures at the vertices of tet 0
-            for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_e].el2v[i]
-                tet_vertices[:, i] = self.fem_solver.elements_v[f, i_v, i_b].pos
-                tet_pressures[i] = self.coupler.fem_pressure[i_v]
-
-            total_area = 0.0
+            total_area = gs.qd_float(0.0)
             total_area_weighted_centroid = qd.Vector.zero(gs.qd_float, 3)
             for i in range(2, polygon_n_vertices):
-                e1 = polygon_vertices[:, i - 1] - polygon_vertices[:, 0]
-                e2 = polygon_vertices[:, i] - polygon_vertices[:, 0]
-                area = 0.5 * e1.cross(e2).norm()
-                total_area += area
-                total_area_weighted_centroid += (
-                    area * (polygon_vertices[:, 0] + polygon_vertices[:, i - 1] + polygon_vertices[:, i]) / 3.0
-                )
-
+                accumulate_area_centroid(polygon_vertices, i, total_area, total_area_weighted_centroid)
+            if total_area < sap_info.contact_area_min[None]:
+                continue
             centroid = total_area_weighted_centroid / total_area
             barycentric0 = tet_barycentric(centroid, tet_vertices)
+            normal = self.contact_candidates.normal[i_c]
             tangent0 = (polygon_vertices[:, 0] - centroid).normalized()
-            tangent1 = self.contact_candidates[i_c].normal.cross(tangent0)
-            h_face_sqr = 0.0
-            for i, j in qd.ndrange(3, 3):
-                h_face_sqr = qd.max(h_face_sqr, (tri_vertices[:, i] - tri_vertices[:, j]).norm_sqr())
-            deformable_g = self.coupler._hydroelastic_stiffness
-            rigid_g = self.coupler.fem_pressure_gradient[i_b, i_e].dot(
-                self.contact_candidates[i_c].normal
-            )
-            contact_gradient = self.coupler.fem_pressure_gradient[i_b, i_e]
+            tangent1 = normal.cross(tangent0)
+            deformable_g = sap_info.hydroelastic_stiffness[None]
+            grad = sap_state.fem_pressure_gradient[i_e, i_b]
+            rigid_g = grad.dot(normal)
             pressure = barycentric0.dot(tet_pressures)
-            h_cell_sqr = 0.0
-            for i, j in qd.ndrange(4, 4):
-                h_cell_sqr = qd.max(
-                    h_cell_sqr,
-                    (tet_vertices[:, i] - tet_vertices[:, j]).norm_sqr(),
-                )
-            area_threshold = 64.0 * qd.static(self.area_eps) * qd.max(h_cell_sqr, h_face_sqr)
-            if total_area <= area_threshold:
+            if rigid_g <= sap_info.contact_gradient_rtol[None] * grad.norm():
                 continue
-            if rigid_g < self.eps:
-                continue
+            # TODO: The published hydroelastic model treats the rigid side as infinitely stiff (g = FEM gradient alone).
+            # Also, 'hydroelastic_stiffness' is a pressure gradient here but a modulus in the rigid pressure fields.
             g = rigid_g * deformable_g / (deformable_g + rigid_g)  # harmonic average
-            rigid_k = total_area * g
-            rigid_phi0 = -pressure / g
-            i_g = verts_info.geom_idx[self.contact_candidates[i_c].vert_idx1[0]]
-            i_l = geoms_info.link_idx[i_g]
-            i_f = self.contact_candidates[i_c].geom_idx1
-            pair_attempted = qd.atomic_add(self.n_contact_pairs_attempted[None], 1)
-            i_p = qd.i32(0)
-            pair_slot_available = pair_attempted < self.max_contact_pairs
-            if pair_slot_available:
-                i_p = qd.atomic_add(self.n_contact_pairs[None], 1)
-                pair_slot_available = i_p < self.max_contact_pairs
-            if pair_slot_available:
-                self.contact_pairs[i_p].batch_idx = i_b
-                self.contact_pairs[i_p].normal = self.contact_candidates[i_c].normal
-                self.contact_pairs[i_p].tangent0 = tangent0
-                self.contact_pairs[i_p].tangent1 = tangent1
-                self.contact_pairs[i_p].geom_idx0 = i_e
-                self.contact_pairs[i_p].barycentric0 = barycentric0
-                mechanical_weights0 = qd.Vector.zero(gs.qd_float, 4)
-                for i in qd.static(range(4)):
-                    mechanical_weights0[i] = barycentric0[i]
-                self.contact_pairs[i_p].mechanical_weights0 = mechanical_weights0
-                self.contact_pairs[i_p].link_idx = i_l
-                self.contact_pairs[i_p].rigid_geom_idx = i_g
-                self.contact_pairs[i_p].rigid_face_idx = i_f
-                self.contact_pairs[i_p].contact_pos = centroid
-                self.contact_pairs[i_p].contact_pressure = pressure
-                self.contact_pairs[i_p].contact_gradient = contact_gradient
-                self.contact_pairs[i_p].contact_area = total_area
-                sap_info[i_p].k = rigid_k
-                sap_info[i_p].phi0 = rigid_phi0
-                sap_info[i_p].mu = qd.sqrt(
-                    self.fem_solver.elements_i[i_e].friction_mu
-                    * geoms_info.coup_friction[i_g]
-                    * friction_ratio[i_g, i_b]
-                )
-            else:
-                qd.atomic_add(self.n_contact_pairs_dropped[None], 1)
-                self.n_contact_pairs_overflow[None] = 1
-                overflow = True
-
-        return overflow
-
-    @qd.kernel
-    def finalize_public_state(self):
-        sap_info = qd.static(self.contact_pairs.sap_info)
-        for i_p in range(self.n_contact_pairs[None]):
-            velocity = self.compute_contact_velocity(i_p)
-            self.compute_contact_gamma_G(sap_info, i_p, velocity)
-            target_velocity = qd.Vector.zero(gs.qd_float, 3)
-            target_velocity[2] = sap_info[i_p].vn_hat
-            y = target_velocity - velocity
-            y[0] *= sap_info[i_p].Rt_inv
-            y[1] *= sap_info[i_p].Rt_inv
-            y[2] *= sap_info[i_p].Rn_inv
-            yr = y[:2].norm(gs.EPS)
-            mode = self.compute_contact_mode(sap_info[i_p].mu, sap_info[i_p].mu_hat, yr, y[2])
-            self.contact_pairs[i_p].public_relative_velocity = velocity
-            self.contact_pairs[i_p].public_gamma = sap_info[i_p].gamma
-            self.contact_pairs[i_p].public_mode = mode
-
-    @qd.func
-    def detection(
-        self,
-        f: qd.i32,
-        links_info: array_class.LinksInfo,
-        verts_info: array_class.VertsInfo,
-        faces_info: array_class.FacesInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
-        geoms_pos: qd.Tensor,
-        geoms_quat: qd.Tensor,
-        friction_ratio: qd.Tensor,
-    ):
-        overflow = False
-        overflow |= self.coupler.rigid_local_tri_bvh_forest.query(
-            f,
-            faces_info,
-            verts_info,
-            free_verts_state,
-            fixed_verts_state,
-            geoms_pos,
-            geoms_quat,
-        )
-        overflow |= self.compute_candidates(f, faces_info, verts_info, free_verts_state, fixed_verts_state)
-        self._populate_active_tet_clip_planes(f)
-        overflow |= self.compute_pairs(
-            f,
-            verts_info,
-            geoms_info,
-            friction_ratio,
-            free_verts_state,
-            fixed_verts_state,
-        )
-        return overflow
-
-    @qd.func
-    def compute_delassus_world_frame(
-        self,
-        entities_info: array_class.EntitiesInfo,
-        rigid_global_info: array_class.RigidGlobalInfo,
-    ):
-        dt2_inv = 1.0 / self.sim._substep_dt**2
-        for i_p in range(self.n_contact_pairs[None]):
-            self.W[i_p] = qd.Matrix.zero(gs.qd_float, 3, 3)
-            i_link = self.contact_pairs[i_p].link_idx
-            i_entity = self.link_owner_entity[i_link]
-            entity_start = self.entity_dof_start[i_entity]
-            entity_count = self.entity_dof_count[i_entity]
-            support_start = self.link_support_offsets[i_link]
-            support_end = self.link_support_offsets[i_link + 1]
-            for local_dof in range(entity_count):
-                self.rigid_delassus_work[i_p, local_dof] = qd.Vector.zero(gs.qd_float, 3)
-            for support_index in range(support_start, support_end):
-                slot = support_index - support_start
-                local_dof = self.link_support_dofs[support_index] - entity_start
-                self.rigid_delassus_work[i_p, local_dof] = self.J_rigid[i_p, slot]
-
-            i_b = self.contact_pairs[i_p].batch_idx
-            for local_dof_ in range(entity_count):
-                local_dof = entity_count - local_dof_ - 1
-                i_d = entity_start + local_dof
-                value = self.rigid_delassus_work[i_p, local_dof]
-                for local_j in range(local_dof + 1, entity_count):
-                    j_d = entity_start + local_j
-                    value -= rigid_global_info.mass_mat_L[j_d, i_d, i_b] * self.rigid_delassus_work[i_p, local_j]
-                self.rigid_delassus_work[i_p, local_dof] = value
-            for local_dof in range(entity_count):
-                i_d = entity_start + local_dof
-                self.rigid_delassus_work[i_p, local_dof] *= rigid_global_info.mass_mat_D_inv[i_d, i_b]
-            for local_dof in range(entity_count):
-                i_d = entity_start + local_dof
-                value = self.rigid_delassus_work[i_p, local_dof]
-                for local_j in range(local_dof):
-                    j_d = entity_start + local_j
-                    value -= rigid_global_info.mass_mat_L[i_d, j_d, i_b] * self.rigid_delassus_work[i_p, local_j]
-                self.rigid_delassus_work[i_p, local_dof] = value
-            for support_index in range(support_start, support_end):
-                slot = support_index - support_start
-                local_dof = self.link_support_dofs[support_index] - entity_start
-                response = self.rigid_delassus_work[i_p, local_dof]
-                jacobian = self.J_rigid[i_p, slot]
-                for row, col in qd.static(qd.ndrange(3, 3)):
-                    self.W[i_p][row, col] += response[row] * jacobian[col]
-
-        # fem
-        mechanical_weights0 = qd.static(self.contact_pairs.mechanical_weights0)
-        for i_p in range(self.n_contact_pairs[None]):
-            i_g0 = self.contact_pairs[i_p].geom_idx0
-            i_b = self.contact_pairs[i_p].batch_idx
-            for i in qd.static(range(4)):
-                i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-                self.W[i_p] += (
-                    mechanical_weights0[i_p][i] ** 2
-                    * dt2_inv
-                    * self.fem_solver.pcg_state_v[i_b, i_v].prec
+            i_v = self.contact_candidates.vert_idx1[i_c][0]
+            i_g = verts_info.geom_idx[i_v]
+            i_p = func_add_slot(
+                i_b,
+                self.contact_pairs.envs_n_pairs,
+                self.contact_pairs.n_pairs,
+                n_max_per_env=self.contact_pairs.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CONTACTS,
+                errno=errno,
+            )
+            if i_p >= 0:
+                self.contact_pairs.batch_idx[i_p] = i_b
+                self.contact_pairs.normal[i_p] = normal
+                self.contact_pairs.tangent0[i_p] = tangent0
+                self.contact_pairs.tangent1[i_p] = tangent1
+                n_elements = fem_info.elements.V.shape[0]
+                i_f = self.contact_candidates.geom_idx1[i_c]
+                self.contact_pairs.key[i_p] = qd.u64(i_f) * qd.u64(n_elements) + qd.u64(i_e)
+                self.contact_pairs.geom_idx0[i_p] = i_e
+                self.contact_pairs.barycentric0[i_p] = barycentric0
+                self.contact_pairs.link_idx[i_p] = geoms_info.link_idx[i_g]
+                self.contact_pairs.contact_pos[i_p] = centroid
+                self.contact_pairs.contact_info.k[i_p] = total_area * g
+                self.contact_pairs.contact_info.phi0[i_p] = -pressure / g
+                self.contact_pairs.contact_info.mu[i_p] = qd.sqrt(
+                    fem_info.elements.friction_mu[i_e] * geoms_info.coup_friction[i_g]
                 )
 
     @qd.func
-    def compute_delassus(self, i_p):
-        world = qd.Matrix.zero(gs.qd_float, 3, 3)
-        world[:, 0] = self.contact_pairs[i_p].tangent0
-        world[:, 1] = self.contact_pairs[i_p].tangent1
-        world[:, 2] = self.contact_pairs[i_p].normal
-        return world.transpose() @ self.W[i_p] @ world
+    def fem_corner_vertex(self, i_c: int, i_corner: int, fem_info: FEMInfo):
+        """Return the FEM vertex at a corner of the tet of a contact pair."""
+        i_e = self.contact_pairs.geom_idx0[i_c]
+        return fem_info.elements.el2v[i_e][i_corner]
 
     @qd.func
-    def compute_Jx(self, i_p, x0, x1):
-        """
-        Compute the contact Jacobian J times a vector x.
-        """
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g0 = self.contact_pairs[i_p].geom_idx0
+    def fem_corner_weight(self, i_c: int, i_corner: int):
+        """Return the weight of the velocity of a corner in the velocity of its contact pair."""
+        return self.contact_pairs.barycentric0[i_c][i_corner]
+
+    @qd.func
+    def compute_delassus(
+        self,
+        i_p: int,
+        i_lane: int,
+        i_slot0: int,
+        chains_dof: qd.Tensor,
+        chains_w: qd.Tensor,
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        rigid_info: RigidInfo,
+        sap_config: qd.template(),
+        n_chain: int,
+    ):
+        i_b = self.contact_pairs.batch_idx[i_p]
+        W = func_link_point_delassus(
+            self.contact_pairs.link_idx[i_p],
+            -1,
+            i_b,
+            i_lane,
+            i_slot0,
+            self.contact_pairs.contact_pos[i_p],
+            chains_dof,
+            chains_w,
+            dofs_state,
+            links_state,
+            links_info,
+            rigid_info,
+            sap_config,
+            n_chain,
+            mode=0,
+        )
+        i_e = self.contact_pairs.geom_idx0[i_p]
+        for i in qd.static(range(4)):
+            i_v = fem_info.elements.el2v[i_e][i]
+            w = self.contact_pairs.barycentric0[i_p][i]
+            W = W + func_fem_delassus_vertex(i_v, i_b, w, fem_state, fem_info, vertex_constraints)
+        world = self.contact_frame(i_p)
+        return world.transpose() @ W @ world
+
+    @qd.func
+    def compute_Jx(
+        self,
+        i_p: int,
+        x_fem: qd.Tensor,
+        x_rigid: qd.Tensor,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_config: qd.template(),
+    ):
+        i_b = self.contact_pairs.batch_idx[i_p]
+        i_e = self.contact_pairs.geom_idx0[i_p]
         Jx = qd.Vector.zero(gs.qd_float, 3)
-
-        # fem
         for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-            Jx = Jx + self.contact_pairs[i_p].mechanical_weights0[i] * x0[i_b, i_v]
-
-        # rigid
-        i_link = self.contact_pairs[i_p].link_idx
-        support_start = self.link_support_offsets[i_link]
-        support_end = self.link_support_offsets[i_link + 1]
-        for support_index in range(support_start, support_end):
-            slot = support_index - support_start
-            i_d = self.link_support_dofs[support_index]
-            Jx = Jx - self.J_rigid[i_p, slot] * x1[i_b, i_d]
-        result = qd.Vector.zero(gs.qd_float, 3)
-        result[0] = Jx.dot(self.contact_pairs[i_p].tangent0)
-        result[1] = Jx.dot(self.contact_pairs[i_p].tangent1)
-        result[2] = Jx.dot(self.contact_pairs[i_p].normal)
-        return result
+            i_v = fem_info.elements.el2v[i_e][i]
+            Jx = Jx + self.contact_pairs.barycentric0[i_p][i] * x_fem[i_v, i_b]
+        Jx_rigid, _ = func_link_point_jacobian_product(
+            self.contact_pairs.link_idx[i_p],
+            i_b,
+            self.contact_pairs.contact_pos[i_p],
+            x_rigid,
+            dofs_state,
+            links_state,
+            links_info,
+            sap_config,
+        )
+        Jx = Jx - Jx_rigid
+        return self.contact_frame(i_p).transpose() @ Jx
 
     @qd.func
-    def add_Jt_x(self, y0, y1, i_p, x):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g0 = self.contact_pairs[i_p].geom_idx0
-        world = qd.Matrix.zero(gs.qd_float, 3, 3)
-        world[:, 0] = self.contact_pairs[i_p].tangent0
-        world[:, 1] = self.contact_pairs[i_p].tangent1
-        world[:, 2] = self.contact_pairs[i_p].normal
-        x_ = world @ x
-
-        # fem
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-            y0[i_b, i_v] += self.contact_pairs[i_p].mechanical_weights0[i] * x_
-
-        # rigid
-        i_link = self.contact_pairs[i_p].link_idx
-        support_start = self.link_support_offsets[i_link]
-        support_end = self.link_support_offsets[i_link + 1]
-        for support_index in range(support_start, support_end):
-            slot = support_index - support_start
-            i_d = self.link_support_dofs[support_index]
-            y1[i_b, i_d] -= self.J_rigid[i_p, slot].dot(x_)
-
-    @qd.func
-    def add_Jt_A_J_diag3x3(self, y, i_p, A):
-        i_b = self.contact_pairs[i_p].batch_idx
-        i_g0 = self.contact_pairs[i_p].geom_idx0
-        world = qd.Matrix.zero(gs.qd_float, 3, 3)
-        world[:, 0] = self.contact_pairs[i_p].tangent0
-        world[:, 1] = self.contact_pairs[i_p].tangent1
-        world[:, 2] = self.contact_pairs[i_p].normal
-        B_ = world @ A @ world.transpose()
-        for i in qd.static(range(4)):
-            i_v = self.fem_solver.elements_i[i_g0].el2v[i]
-            if i_v < self.fem_solver.n_vertices:
-                y[i_b, i_v] += self.contact_pairs[i_p].mechanical_weights0[i] ** 2 * B_
+    def coarse_hessian(self, i_p: int, i_side: int, sap_state: SAPState, fem_info: FEMInfo, sap_info: SAPInfo):
+        """Return the FEM entity and the Hessian restricted to its rigid motions of a contact pair."""
+        i_e = self.contact_pairs.geom_idx0[i_p]
+        i_v = fem_info.elements.el2v[i_e][0]
+        return func_fem_coarse_contact_hessian(
+            i_v,
+            self.contact_pairs.batch_idx[i_p],
+            self.contact_pairs.contact_pos[i_p],
+            self.contact_frame(i_p),
+            self.contact_pairs.contact_info.G[i_p],
+            sap_state,
+            sap_info,
+        )
 
 
 @qd.data_oriented
-class RigidRigidTetContactHandler(RigidRigidContactHandler):
-    """
-    Class for handling contact between Rigid bodies using hydroelastic model.
+class RigidRigidContactHandler(GeomsTreeMixin, RigidContactHandler):
+    """The contacts between rigid bodies, through the hydroelastic pressure fields of their tets."""
 
-    This class extends the RigidContact class and provides methods for detecting contact
-    between tetrahedral elements, computing contact pairs, and managing contact-related computations.
-    """
+    has_candidates = True
+    has_query = True
+    n_rigid_sides = 2
+    rigid_sides_sign = (1.0, -1.0)
 
     def __init__(
         self,
         simulator: "Simulator",
-        eps: float = 1e-10,
+        options: SAPCouplerOptions,
+        n_rigid_volume_elems: int,
+        rigid_volumes: list[RigidVolume],
+        collision_pair_idx: np.ndarray,
     ) -> None:
-        super().__init__(simulator)
-        self.coupler = simulator.coupler
-        self.name = "RigidRigidTetContactHandler"
-        self.eps = eps
-        self.contact_candidate_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            geom_idx0=gs.qd_int,  # index of the element
-            geom_idx1=gs.qd_int,  # index of the other element
-            intersection_code0=gs.qd_int,  # intersection code for element0
-            normal=gs.qd_vec3,  # contact plane normal
-            x=gs.qd_vec3,  # a point on the contact plane
-            distance0=gs.qd_vec4,  # distance vector for element0
+        rigid_solver = simulator.rigid_solver
+        # The key of a pair is its two tets
+        self.key_bits = 2 * max(1, n_rigid_volume_elems - 1).bit_length()
+        # Each pair of tets of two geoms that may collide gives one candidate and one contact at most
+        geoms_n_tets = np.zeros(rigid_solver.n_geoms, dtype=gs.np_int)
+        for volume in rigid_volumes:
+            geoms_n_tets[volume.geom_idx] = len(volume.elems)
+        geoms_is_pair = (collision_pair_idx >= 0) | (collision_pair_idx.T >= 0)
+        n_pairs_max = int(np.triu(np.outer(geoms_n_tets, geoms_n_tets) * geoms_is_pair, k=1).sum())
+        n_contacts, n_candidates = get_contact_capacities(options, n_pairs_max, n_pairs_max)
+        self.max_contact_candidates = n_candidates * rigid_solver.n_envs_
+        self.contact_candidates = RigidRigidCandidates(
+            sizes=dict(envs=rigid_solver.n_envs_, contact_candidates=self.max_contact_candidates)
         )
-        self.n_contact_candidates = qd.field(gs.qd_int, shape=())
-        self.max_contact_candidates = self.coupler.rigid_volume_elems.shape[0] * self.sim._B * 8
-        self.contact_candidates = self.contact_candidate_type.field(shape=(self.max_contact_candidates,))
 
-        self.contact_pair_type = qd.types.struct(
-            batch_idx=gs.qd_int,  # batch index
-            normal=gs.qd_vec3,  # contact plane normal
-            tangent0=gs.qd_vec3,  # contact plane tangent0
-            tangent1=gs.qd_vec3,  # contact plane tangent1
-            link_idx0=gs.qd_int,  # index of the link
-            link_idx1=gs.qd_int,  # index of the other link
-            contact_pos=gs.qd_vec3,  # contact position
-            sap_info=self.sap_contact_info_type,  # contact info
+        self.max_contact_pairs = n_contacts * rigid_solver.n_envs_
+        self.contact_pairs = RigidRigidPairs(
+            sizes=dict(envs=rigid_solver.n_envs_, contact_pairs=self.max_contact_pairs)
         )
-        self.max_contact_pairs = self.coupler.rigid_volume_elems.shape[0] * self.sim._B
-        self.contact_pairs = self.contact_pair_type.field(shape=(self.max_contact_pairs,))
-        self.Jt = qd.field(gs.qd_vec3, shape=(self.max_contact_pairs, self.rigid_solver.n_dofs))
-        self.M_inv_Jt = qd.field(gs.qd_vec3, shape=(self.max_contact_pairs, self.rigid_solver.n_dofs))
-        self.W = qd.field(gs.qd_mat3, shape=(self.max_contact_pairs,))
+
+        # The tets of the geoms, the first elements of the rigid volumes, in the frame of their geom, a tree per
+        # distinct mesh, and the tree of the geoms of each environment.
+        geoms_volume = {volume.geom_idx: volume for volume in rigid_volumes}
+        geoms_tet_start = np.cumsum(geoms_n_tets) - geoms_n_tets
+        geoms_tets = [
+            geoms_volume[i_g].verts[geoms_volume[i_g].elems] if i_g in geoms_volume else np.zeros((0, 4, 3))
+            for i_g in range(rigid_solver.n_geoms)
+        ]
+        tets_instances = build_packed_instances(
+            geoms_tet_start.tolist(),
+            [tets.min(axis=1) for tets in geoms_tets],
+            [tets.max(axis=1) for tets in geoms_tets],
+        )
+        self.rigid_geoms = RigidRigidGeoms(
+            sizes=dict(rigid_rigid_tets=int(geoms_n_tets.sum()), geoms=rigid_solver.n_geoms)
+        )
+        self.rigid_geoms.tets_geom_idx.from_numpy(
+            np.repeat(np.arange(rigid_solver.n_geoms, dtype=gs.np_int), geoms_n_tets)
+        )
+        self.rigid_geoms.geoms_is_pair.from_numpy(geoms_is_pair)
+        self.geoms_tree, self.geoms_tree_config = get_bvh_data(rigid_solver.n_envs_, rigid_solver.n_geoms)
+        self.excluded_geom_idx = -1
+        self.query_results = BVHQueryResults(
+            sizes=dict(query_results=self.max_contact_candidates, bvh_trees=rigid_solver.n_envs_)
+        )
+        self.query = InstancesQuery(
+            RigidTetsQuery(
+                self.query_results,
+                self.rigid_geoms,
+                rigid_solver.constraint_solver.constraint_state,
+                rigid_solver.dyn_info.geoms,
+                rigid_solver.dyn_info.equalities,
+                rigid_solver.rigid_info,
+            ),
+            tets_instances,
+            rigid_solver.dyn_state.geoms,
+        )
 
     @qd.func
-    def compute_candidates(self, f: qd.i32):
-        overflow = False
-        candidates = qd.static(self.contact_candidates)
-        self.n_contact_candidates[None] = 0
-        result_count = qd.min(
-            self.coupler.rigid_tet_bvh.query_result_count[None],
-            self.coupler.rigid_tet_bvh.max_query_results,
-        )
-        for i_r in range(result_count):
-            i_b, i_a, i_q = self.coupler.rigid_tet_bvh.query_result[i_r]
-            i_v0 = self.coupler.rigid_volume_elems[i_a][0]
-            i_v1 = self.coupler.rigid_volume_elems[i_q][1]
-            x0 = self.coupler.rigid_volume_verts[i_b, i_v0]
-            x1 = self.coupler.rigid_volume_verts[i_b, i_v1]
-            p0 = self.coupler.rigid_pressure_field[i_v0]
-            p1 = self.coupler.rigid_pressure_field[i_v1]
-            g0 = self.coupler.rigid_pressure_gradient[i_b, i_a]
-            g1 = self.coupler.rigid_pressure_gradient[i_b, i_q]
-            g0_norm = g0.norm()
-            g1_norm = g1.norm()
-            if g0_norm < gs.EPS or g1_norm < gs.EPS:
-                continue
-            # Calculate the isosurface, i.e. equal pressure plane defined by x and normal
-            # Solve for p0 + g0.dot(x - x0) = p1 + g1.dot(x - x1)
-            normal = g0 - g1
-            magnitude = normal.norm()
-            if magnitude < gs.EPS:
-                continue
-            normal /= magnitude
-            b = p1 - p0 - g1.dot(x1) + g0.dot(x0)
-            x = b / magnitude * normal
-            # Check that the normal is pointing along g0 and against g1, some allowance as used in Drake
-            if normal.dot(g0) < self.eps or normal.dot(g1) > -self.eps:
+    def detection(
+        self,
+        fem_state: FEMState,
+        free_verts_state: VertsState,
+        fixed_verts_state: VertsState,
+        geoms_state: GeomsState,
+        sap_state: SAPState,
+        fem_tets_state: BVHState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        verts_info: VertsInfo,
+        faces_info: FacesInfo,
+        geoms_info: GeomsInfo,
+        sap_info: SAPInfo,
+        rigid_config: qd.template(),
+        sap_config: qd.template(),
+        errno: qd.Tensor,
+    ):
+        n_envs = self.contact_candidates.envs_n_candidates.shape[0]
+        # The tets of each geom against the tets of the lower geoms it may collide with, in their frame
+        self.query_results.count[0] = 0
+        for i_b, i_q in qd.ndrange(n_envs, self.rigid_geoms.tets_geom_idx.shape[0]):
+            verts = qd.Matrix.zero(gs.qd_float, 4, 3)
+            for i in qd.static(range(4)):
+                i_v = sap_info.rigid_volume_elems[i_q][i]
+                verts[i, :] = sap_state.rigid_volume_verts[i_v, i_b]
+            aabb_min = qd.Vector(
+                [qd.min(verts[0, j], verts[1, j], verts[2, j], verts[3, j]) for j in qd.static(range(3))]
+            )
+            aabb_max = qd.Vector(
+                [qd.max(verts[0, j], verts[1, j], verts[2, j], verts[3, j]) for j in qd.static(range(3))]
+            )
+            func_bvh_traverse(
+                i_b,
+                i_q,
+                i_root=0,
+                leaf_offset=self.geoms_tree.tree.leaves_idx.shape[1] - 1,
+                leaf_base=0,
+                query=self.query.Query(verts=verts, aabb_min=aabb_min, aabb_max=aabb_max),
+                bound=0.0,
+                tree=self.geoms_tree.tree,
+                visitor=self.query,
+            )
+        func_flag_query_overflow(self.query_results, errno)
+
+        # The candidates, the pairs of tets crossing their equal-pressure plane
+        self.contact_candidates.n_candidates[None] = 0
+        for i_r in range(self.query_results.count[0]):
+            i_b, i_a, i_q = self.query_results.triplets[i_r]
+            i_v0 = sap_info.rigid_volume_elems[i_a][0]
+            i_v1 = sap_info.rigid_volume_elems[i_q][0]
+            is_valid, normal, x = func_equal_pressure_plane(
+                sap_state.rigid_volume_verts[i_v0, i_b],
+                sap_state.rigid_volume_verts[i_v1, i_b],
+                sap_state.rigid_pressure_gradient[i_a, i_b],
+                sap_state.rigid_pressure_gradient[i_q, i_b],
+                sap_info.rigid_pressure_field[i_v0],
+                sap_info.rigid_pressure_field[i_v1],
+                sap_info.contact_gradient_rtol[None],
+            )
+            if not is_valid:
                 continue
 
             intersection_code0 = qd.int32(0)
-            distance0 = qd.Vector([0.0, 0.0, 0.0, 0.0])
+            distance0 = qd.Vector.zero(gs.qd_float, 4)
             intersection_code1 = qd.int32(0)
-            distance1 = qd.Vector([0.0, 0.0, 0.0, 0.0])
             for i in qd.static(range(4)):
-                i_v = self.coupler.rigid_volume_elems[i_a][i]
-                pos_v = self.coupler.rigid_volume_verts[i_b, i_v]
-                distance0[i] = (pos_v - x).dot(normal)  # signed distance
-                if distance0[i] > 0:
+                i_v = sap_info.rigid_volume_elems[i_a][i]
+                distance0[i] = (sap_state.rigid_volume_verts[i_v, i_b] - x).dot(normal)  # signed distance
+                if distance0[i] > 0.0:
                     intersection_code0 |= 1 << i
             for i in qd.static(range(4)):
-                i_v = self.coupler.rigid_volume_elems[i_q][i]
-                pos_v = self.coupler.rigid_volume_verts[i_b, i_v]
-                distance1[i] = (pos_v - x).dot(normal)
-                if distance1[i] > 0:
+                i_v = sap_info.rigid_volume_elems[i_q][i]
+                if (sap_state.rigid_volume_verts[i_v, i_b] - x).dot(normal) > 0.0:
                     intersection_code1 |= 1 << i
             # Fast check for whether both tets intersect with the plane
             if (
@@ -9250,1749 +9052,171 @@ class RigidRigidTetContactHandler(RigidRigidContactHandler):
                 or intersection_code1 == 15
             ):
                 continue
-            i_c = qd.atomic_add(self.n_contact_candidates[None], 1)
-            if i_c < self.max_contact_candidates:
-                candidates[i_c].batch_idx = i_b
-                candidates[i_c].normal = normal
-                candidates[i_c].x = x
-                candidates[i_c].geom_idx0 = i_a
-                candidates[i_c].intersection_code0 = intersection_code0
-                candidates[i_c].distance0 = distance0
-                candidates[i_c].geom_idx1 = i_q
-            else:
-                overflow = True
-        return overflow
+            i_c = func_add_slot(
+                i_b,
+                self.contact_candidates.envs_n_candidates,
+                self.contact_candidates.n_candidates,
+                n_max_per_env=self.contact_candidates.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CANDIDATE_CONTACTS,
+                errno=errno,
+            )
+            if i_c >= 0:
+                self.contact_candidates.batch_idx[i_c] = i_b
+                self.contact_candidates.normal[i_c] = normal
+                self.contact_candidates.x[i_c] = x
+                self.contact_candidates.geom_idx0[i_c] = i_a
+                self.contact_candidates.intersection_code0[i_c] = intersection_code0
+                self.contact_candidates.distance0[i_c] = distance0
+                self.contact_candidates.geom_idx1[i_c] = i_q
 
-    @qd.func
-    def compute_pairs(self, i_step: qd.i32, geoms_info: array_class.GeomsInfo):
-        overflow = False
-        candidates = qd.static(self.contact_candidates)
-        pairs = qd.static(self.contact_pairs)
-        sap_info = qd.static(pairs.sap_info)
-        normal_signs = qd.Vector([1.0, -1.0, 1.0, -1.0])  # make normal point outward
-        self.n_contact_pairs[None] = 0
-        result_count = qd.min(self.n_contact_candidates[None], self.max_contact_candidates)
-        for i_c in range(result_count):
-            i_b = candidates[i_c].batch_idx
-            i_e0 = candidates[i_c].geom_idx0
-            i_e1 = candidates[i_c].geom_idx1
-            intersection_code0 = candidates[i_c].intersection_code0
-            distance0 = candidates[i_c].distance0
-            intersected_edges0 = self.coupler.MarchingTetsEdgeTable[intersection_code0]
+        # The pairs, the polygon of the plane in tet 0 clipped by tet 1
+        self.contact_pairs.n_pairs[None] = 0
+        for i_c in range(self.contact_candidates.n_candidates[None]):
+            i_b = self.contact_candidates.batch_idx[i_c]
+            i_e0 = self.contact_candidates.geom_idx0[i_c]
+            i_e1 = self.contact_candidates.geom_idx1[i_c]
+            distance0 = self.contact_candidates.distance0[i_c]
+            intersection_code0 = self.contact_candidates.intersection_code0[i_c]
+            intersected_edges0 = sap_info.marching_tets_edge_table[intersection_code0]
             tet_vertices0 = qd.Matrix.zero(gs.qd_float, 3, 4)  # 4 vertices of tet 0
             tet_pressures0 = qd.Vector.zero(gs.qd_float, 4)  # pressures at the vertices of tet 0
             tet_vertices1 = qd.Matrix.zero(gs.qd_float, 3, 4)  # 4 vertices of tet 1
-
             for i in qd.static(range(4)):
-                i_v = self.coupler.rigid_volume_elems[i_e0][i]
-                tet_vertices0[:, i] = self.coupler.rigid_volume_verts[i_b, i_v]
-                tet_pressures0[i] = self.coupler.rigid_pressure_field[i_v]
-
+                i_v = sap_info.rigid_volume_elems[i_e0][i]
+                tet_vertices0[:, i] = sap_state.rigid_volume_verts[i_v, i_b]
+                tet_pressures0[i] = sap_info.rigid_pressure_field[i_v]
             for i in qd.static(range(4)):
-                i_v = self.coupler.rigid_volume_elems[i_e1][i]
-                tet_vertices1[:, i] = self.coupler.rigid_volume_verts[i_b, i_v]
+                i_v = sap_info.rigid_volume_elems[i_e1][i]
+                tet_vertices1[:, i] = sap_state.rigid_volume_verts[i_v, i_b]
 
             polygon_vertices = qd.Matrix.zero(gs.qd_float, 3, 8)  # maximum 8 vertices
             polygon_n_vertices = gs.qd_int(0)
-            clipped_vertices = qd.Matrix.zero(gs.qd_float, 3, 8)  # maximum 8 vertices
-            clipped_n_vertices = gs.qd_int(0)
             for i in range(4):
                 if intersected_edges0[i] >= 0:
-                    edge = self.coupler.TetEdges[intersected_edges0[i]]
+                    edge = sap_info.tet_edges[intersected_edges0[i]]
                     pos_v0 = tet_vertices0[:, edge[0]]
                     pos_v1 = tet_vertices0[:, edge[1]]
-                    d_v0 = distance0[edge[0]]
-                    d_v1 = distance0[edge[1]]
-                    t = d_v0 / (d_v0 - d_v1)
+                    t = distance0[edge[0]] / (distance0[edge[0]] - distance0[edge[1]])
                     polygon_vertices[:, polygon_n_vertices] = pos_v0 + t * (pos_v1 - pos_v0)
-                    polygon_n_vertices += 1
-            # Intersects the polygon with the four halfspaces of the four triangles
-            # of the tetrahedral element1.
-            for face in range(4):
-                clipped_n_vertices = 0
-                x = tet_vertices1[:, (face + 1) % 4]
-                normal = (tet_vertices1[:, (face + 2) % 4] - x).cross(
-                    tet_vertices1[:, (face + 3) % 4] - x
-                ) * normal_signs[face]
-                normal /= normal.norm()
-
-                distances = qd.Vector.zero(gs.qd_float, 8)
-                for i in range(polygon_n_vertices):
-                    distances[i] = (polygon_vertices[:, i] - x).dot(normal)
-
-                for i in range(polygon_n_vertices):
-                    j = (i + 1) % polygon_n_vertices
-                    if distances[i] <= 0.0:
-                        clipped_vertices[:, clipped_n_vertices] = polygon_vertices[:, i]
-                        clipped_n_vertices += 1
-                        if distances[j] > 0.0:
-                            wa = distances[j] / (distances[j] - distances[i])
-                            wb = 1.0 - wa
-                            clipped_vertices[:, clipped_n_vertices] = (
-                                wa * polygon_vertices[:, i] + wb * polygon_vertices[:, j]
-                            )
-                            clipped_n_vertices += 1
-                    elif distances[j] <= 0.0:
-                        wa = distances[j] / (distances[j] - distances[i])
-                        wb = 1.0 - wa
-                        clipped_vertices[:, clipped_n_vertices] = (
-                            wa * polygon_vertices[:, i] + wb * polygon_vertices[:, j]
-                        )
-                        clipped_n_vertices += 1
-                polygon_n_vertices = clipped_n_vertices
-                polygon_vertices = clipped_vertices
-
-                if polygon_n_vertices < 3:
-                    # If the polygon has less than 3 vertices, it is not a valid contact
-                    break
-
-            if polygon_n_vertices < 3:
+                    polygon_n_vertices = polygon_n_vertices + 1
+            if not func_clip_polygon_by_tet(polygon_vertices, polygon_n_vertices, tet_vertices1, None):
                 continue
 
             # compute centroid and area of the polygon
-            total_area = 0.0  # avoid division by zero
+            total_area = gs.qd_float(0.0)
             total_area_weighted_centroid = qd.Vector.zero(gs.qd_float, 3)
             for i in range(2, polygon_n_vertices):
-                e1 = polygon_vertices[:, i - 1] - polygon_vertices[:, 0]
-                e2 = polygon_vertices[:, i] - polygon_vertices[:, 0]
-                area = 0.5 * e1.cross(e2).norm()
-                total_area += area
-                total_area_weighted_centroid += (
-                    area * (polygon_vertices[:, 0] + polygon_vertices[:, i - 1] + polygon_vertices[:, i]) / 3.0
-                )
-
-            if total_area < self.eps:
+                accumulate_area_centroid(polygon_vertices, i, total_area, total_area_weighted_centroid)
+            if total_area < sap_info.contact_area_min[None]:
                 continue
             centroid = total_area_weighted_centroid / total_area
+            normal = self.contact_candidates.normal[i_c]
             tangent0 = polygon_vertices[:, 0] - centroid
-            tangent0 /= tangent0.norm()
-            tangent1 = candidates[i_c].normal.cross(tangent0)
-            g0 = self.coupler.rigid_pressure_gradient[i_b, i_e0].dot(candidates[i_c].normal)
-            g1 = -self.coupler.rigid_pressure_gradient[i_b, i_e1].dot(candidates[i_c].normal)
-            g = 1.0 / (1.0 / g0 + 1.0 / g1)  # harmonic average, can handle infinity
-            rigid_k = total_area * g
+            tangent0 = tangent0 / tangent0.norm()
+            tangent1 = normal.cross(tangent0)
+            grad0 = sap_state.rigid_pressure_gradient[i_e0, i_b]
+            grad1 = sap_state.rigid_pressure_gradient[i_e1, i_b]
+            g0 = grad0.dot(normal)
+            g1 = -grad1.dot(normal)
+            g_rtol = sap_info.contact_gradient_rtol[None]
+            if g0 <= g_rtol * grad0.norm() or g1 <= g_rtol * grad1.norm():
+                continue
+            g = 1.0 / (1.0 / g0 + 1.0 / g1)  # harmonic average
             barycentric0 = tet_barycentric(centroid, tet_vertices0)
-            pressure = (
-                barycentric0[0] * tet_pressures0[0]
-                + barycentric0[1] * tet_pressures0[1]
-                + barycentric0[2] * tet_pressures0[2]
-                + barycentric0[3] * tet_pressures0[3]
-            )
-            rigid_phi0 = -pressure / g
-            if rigid_phi0 > self.eps:
+            rigid_phi0 = -barycentric0.dot(tet_pressures0) / g
+            if rigid_phi0 > sap_info.contact_separation_max[None]:
                 continue
-            i_p = qd.atomic_add(self.n_contact_pairs[None], 1)
-            if i_p < self.max_contact_pairs:
-                pairs[i_p].batch_idx = i_b
-                pairs[i_p].normal = candidates[i_c].normal
-                pairs[i_p].tangent0 = tangent0
-                pairs[i_p].tangent1 = tangent1
-                pairs[i_p].contact_pos = centroid
-                i_g0 = self.coupler.rigid_volume_elems_geom_idx[i_e0]
-                i_g1 = self.coupler.rigid_volume_elems_geom_idx[i_e1]
-                i_l0 = geoms_info.link_idx[i_g0]
-                i_l1 = geoms_info.link_idx[i_g1]
-                pairs[i_p].link_idx0 = i_l0
-                pairs[i_p].link_idx1 = i_l1
-                sap_info[i_p].k = rigid_k
-                sap_info[i_p].phi0 = rigid_phi0
-                sap_info[i_p].mu = qd.sqrt(geoms_info.friction[i_g0] * geoms_info.friction[i_g1])
-            else:
-                overflow = True
-        return overflow
+            i_p = func_add_slot(
+                i_b,
+                self.contact_pairs.envs_n_pairs,
+                self.contact_pairs.n_pairs,
+                n_max_per_env=self.contact_pairs.batch_idx.shape[0] // n_envs,
+                code=SAPErrorCode.OVERFLOW_CONTACTS,
+                errno=errno,
+            )
+            if i_p >= 0:
+                i_g0 = sap_info.rigid_volume_elems_geom_idx[i_e0]
+                i_g1 = sap_info.rigid_volume_elems_geom_idx[i_e1]
+                self.contact_pairs.batch_idx[i_p] = i_b
+                n_elements = sap_info.rigid_volume_elems.shape[0]
+                self.contact_pairs.key[i_p] = qd.u64(i_e0) * qd.u64(n_elements) + qd.u64(i_e1)
+                self.contact_pairs.normal[i_p] = normal
+                self.contact_pairs.tangent0[i_p] = tangent0
+                self.contact_pairs.tangent1[i_p] = tangent1
+                self.contact_pairs.contact_pos[i_p] = centroid
+                self.contact_pairs.link_idx0[i_p] = geoms_info.link_idx[i_g0]
+                self.contact_pairs.link_idx1[i_p] = geoms_info.link_idx[i_g1]
+                self.contact_pairs.contact_info.k[i_p] = total_area * g
+                self.contact_pairs.contact_info.phi0[i_p] = rigid_phi0
+                self.contact_pairs.contact_info.mu[i_p] = qd.sqrt(geoms_info.friction[i_g0] * geoms_info.friction[i_g1])
 
     @qd.func
-    def detection(
+    def rigid_side_link(self, i_c: int, i_side: int):
+        i_l = self.contact_pairs.link_idx0[i_c]
+        if i_side == 1:
+            i_l = self.contact_pairs.link_idx1[i_c]
+        return i_l
+
+    @qd.func
+    def compute_delassus(
         self,
-        f: qd.i32,
-        links_info: array_class.LinksInfo,
-        verts_info: array_class.VertsInfo,
-        faces_info: array_class.FacesInfo,
-        free_verts_state: array_class.VertsState,
-        fixed_verts_state: array_class.VertsState,
-        geoms_info: array_class.GeomsInfo,
+        i_p: int,
+        i_lane: int,
+        i_slot0: int,
+        chains_dof: qd.Tensor,
+        chains_w: qd.Tensor,
+        fem_state: FEMState,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        vertex_constraints: FEMVertexConstraints,
+        links_info: LinksInfo,
+        rigid_info: RigidInfo,
+        sap_config: qd.template(),
+        n_chain: int,
     ):
-        overflow = False
-        overflow |= self.coupler.rigid_tet_bvh.query(self.coupler.rigid_tet_aabb.aabbs)
-        overflow |= self.compute_candidates(f)
-        overflow |= self.compute_pairs(f, geoms_info)
-        return overflow
+        world = self.contact_frame(i_p)
+        W = func_link_point_delassus(
+            self.contact_pairs.link_idx0[i_p],
+            self.contact_pairs.link_idx1[i_p],
+            self.contact_pairs.batch_idx[i_p],
+            i_lane,
+            i_slot0,
+            self.contact_pairs.contact_pos[i_p],
+            chains_dof,
+            chains_w,
+            dofs_state,
+            links_state,
+            links_info,
+            rigid_info,
+            sap_config,
+            n_chain,
+            mode=0,
+        )
+        return world.transpose() @ W @ world
 
-
-@qd.data_oriented
-class GPUContactSchurSolver:
-    """SAP Newton solve in contact space, with all large algebra resident on CUDA."""
-
-    def __init__(self, coupler):
-        self.coupler = coupler
-        self.fem = coupler.fem_solver
-        self.rigid = coupler.rigid_solver
-        self.n_vertices = self.fem.n_vertices
-        self.n_dofs = self.rigid.n_dofs
-        self.n_fem = 3 * self.n_vertices
-        self.max_rows = coupler._contact_schur_max_rows
-        self.specs = ()
-        self.rows_by_batch = (0,)
-        self.jt = None
-        self.w = None
-        self.j = None
-        self.schur = None
-        self.vbar = None
-        self._elements = None
-        self._native_support = {}
-        self._fem_compliance = None
-        self._fem_compliance_factor = None
-        self._compliance_substep = -1
-        self._full_h_cudss = os.environ.get("GENESIS_CONTACT_FULL_H_CUDSS") == "1"
-        self._full_h_factor = None
-        self._full_h_base = None
-        self._full_h_j = None
-
-    def reset(self):
-        if self._fem_compliance_factor is not None:
-            self._fem_compliance_factor.close()
-        if self._full_h_factor is not None:
-            self._full_h_factor.close()
-        self._fem_compliance = None
-        self._fem_compliance_factor = None
-        self._compliance_substep = -1
-        self._full_h_factor = None
-        self._full_h_base = None
-        self._full_h_j = None
-
-    @staticmethod
-    def _aos_prefix(field, count):
-        """Copy an active AOS struct-member prefix onto CUDA for Torch algebra."""
-        return qd_to_torch(field, copy=True)[:count]
-
-    @qd.kernel
-    def _pack_contact_sap_info(
+    @qd.func
+    def compute_Jx(
         self,
-        info: qd.template(),
-        count: qd.i32,
-        gamma: qd.types.ndarray(),
-        G: qd.types.ndarray(),
+        i_p: int,
+        x_fem: qd.Tensor,
+        x_rigid: qd.Tensor,
+        dofs_state: DofsState,
+        links_state: LinksState,
+        fem_info: FEMInfo,
+        links_info: LinksInfo,
+        sap_config: qd.template(),
     ):
-        for i in range(count):
-            for j in qd.static(range(3)):
-                gamma[i, j] = info[i].gamma[j]
-                for k in qd.static(range(3)):
-                    G[i, j, k] = info[i].G[j, k]
-
-    @qd.kernel
-    def _pack_scalar_sap_info(
-        self,
-        info: qd.template(),
-        count: qd.i32,
-        gamma: qd.types.ndarray(),
-        G: qd.types.ndarray(),
-    ):
-        for i in range(count):
-            gamma[i] = info[i].gamma
-            G[i] = info[i].G
-
-    @qd.kernel
-    def _pack_native_contact_geometry(
-        self,
-        pairs: qd.template(),
-        count: qd.i32,
-        geom: qd.types.ndarray(),
-        weights: qd.types.ndarray(),
-        frame: qd.types.ndarray(),
-        link: qd.types.ndarray(),
-    ):
-        for i in range(count):
-            geom[i] = pairs[i].geom_idx0
-            link[i] = pairs[i].link_idx
-            for j in qd.static(range(4)):
-                weights[i, j] = pairs[i].mechanical_weights0[j]
-            for j in qd.static(range(3)):
-                frame[i, j, 0] = pairs[i].tangent0[j]
-                frame[i, j, 1] = pairs[i].tangent1[j]
-                frame[i, j, 2] = pairs[i].normal[j]
-
-    def _active_specs(self):
-        specs = []
-        row = 0
-        if self.rigid.n_equalities > 0:
-            handler = self.coupler.equality_constraint_handler
-            count = int(handler.n_constraints[None])
-            if count:
-                specs.append(("equality", handler, row, count))
-                row += count
-        if self.coupler._enable_sap_joint_limits:
-            handler = self.coupler.joint_limit_constraint_handler
-            count = int(handler.n_constraints[None])
-            if count:
-                specs.append(("joint_limit", handler, row, count))
-                row += count
-        for handler in self.coupler.contact_handlers:
-            count = int(handler.n_contact_pairs[None])
-            if not count:
-                continue
-            specs.append(("contact", handler, row, count))
-            row += 3 * count
-        if row > self.max_rows:
-            raise RuntimeError(
-                f"contact_schur needs {row} rows, exceeding contact_schur_max_rows={self.max_rows}; "
-                "no constraints were dropped"
+        i_b = self.contact_pairs.batch_idx[i_p]
+        Jx = qd.Vector.zero(gs.qd_float, 3)
+        for i_s in range(2):
+            i_l = self.contact_pairs.link_idx0[i_p]
+            sign = 1.0
+            if i_s == 1:
+                i_l = self.contact_pairs.link_idx1[i_p]
+                sign = -1.0
+            Jx_link, _ = func_link_point_jacobian_product(
+                i_l, i_b, self.contact_pairs.contact_pos[i_p], x_rigid, dofs_state, links_state, links_info, sap_config
             )
-        return tuple(specs), row
-
-    @staticmethod
-    def _put(target, states, rows, values):
-        target.index_put_((states.reshape(-1), rows.reshape(-1)), values.reshape(-1), accumulate=True)
-
-    def _contact_frame(self, pairs, count, device):
-        tangent0 = self._aos_prefix(pairs.tangent0, count)
-        tangent1 = self._aos_prefix(pairs.tangent1, count)
-        normal = self._aos_prefix(pairs.normal, count)
-        return torch.stack((tangent0, tangent1, normal), dim=2).to(device=device)
-
-    def _pack_scalar_jt(self, target, handler, start, count):
-        values = qd_to_torch(handler.Jt, copy=False)[:count]
-        contacts = torch.arange(count, device=target.device, dtype=torch.long)
-        dofs = torch.arange(self.n_dofs, device=target.device, dtype=torch.long)
-        states = self.n_fem + dofs[None, :].expand(count, -1)
-        rows = start + contacts[:, None].expand(-1, self.n_dofs)
-        self._put(target, states, rows, values)
-
-    def _pack_floor_tet_jt(self, target, handler, start, count):
-        pairs = handler.contact_pairs
-        geom = self._aos_prefix(pairs.geom_idx, count).long()
-        barycentric = self._aos_prefix(pairs.barycentric, count)
-        vertices = self._elements[geom]
-        contacts = torch.arange(count, device=target.device, dtype=torch.long)
-        axes = torch.arange(3, device=target.device, dtype=torch.long)
-        constrained = None
-        if self.fem._enable_vertex_constraints:
-            constrained = qd_to_torch(self.fem.vertex_constraints.is_constrained, copy=False)[:, 0]
-        for local in range(4):
-            states = 3 * vertices[:, local, None] + axes[None, :]
-            rows = start + 3 * contacts[:, None] + axes[None, :]
-            values = barycentric[:, local, None].expand(-1, 3)
-            if constrained is not None:
-                values = values * (~constrained[vertices[:, local]])[:, None]
-            self._put(target, states, rows, values)
-
-    def _pack_floor_vert_jt(self, target, handler, start, count):
-        vertex = self._aos_prefix(handler.contact_pairs.geom_idx, count).long()
-        contacts = torch.arange(count, device=target.device, dtype=torch.long)
-        axes = torch.arange(3, device=target.device, dtype=torch.long)
-        states = 3 * vertex[:, None] + axes[None, :]
-        rows = start + 3 * contacts[:, None] + axes[None, :]
-        values = torch.ones((count, 3), dtype=target.dtype, device=target.device)
-        if self.fem._enable_vertex_constraints:
-            constrained = qd_to_torch(self.fem.vertex_constraints.is_constrained, copy=False)[:, 0]
-            values = values * (~constrained[vertex])[:, None]
-        self._put(target, states, rows, values)
-
-    def _pack_self_tet_jt(self, target, handler, start, count):
-        pairs = handler.contact_pairs
-        frame = self._contact_frame(pairs, count, target.device)
-        contacts = torch.arange(count, device=target.device, dtype=torch.long)
-        world_axes = torch.arange(3, device=target.device, dtype=torch.long)
-        contact_axes = torch.arange(3, device=target.device, dtype=torch.long)
-        constrained = None
-        if self.fem._enable_vertex_constraints:
-            constrained = qd_to_torch(self.fem.vertex_constraints.is_constrained, copy=False)[:, 0]
-        for geom_name, bary_name, sign in (
-            ("geom_idx0", "barycentric0", 1.0),
-            ("geom_idx1", "barycentric1", -1.0),
-        ):
-            geom = self._aos_prefix(getattr(pairs, geom_name), count).long()
-            barycentric = self._aos_prefix(getattr(pairs, bary_name), count)
-            vertices = self._elements[geom]
-            for local in range(4):
-                states = (
-                    3 * vertices[:, local, None, None] + world_axes[None, :, None]
-                ).expand(-1, -1, 3)
-                rows = (
-                    start + 3 * contacts[:, None, None] + contact_axes[None, None, :]
-                ).expand(-1, 3, -1)
-                values = sign * barycentric[:, local, None, None] * frame
-                if constrained is not None:
-                    values = values * (~constrained[vertices[:, local]])[:, None, None]
-                self._put(target, states, rows, values)
-
-    def _pack_snap_jt(self, target, handler, start, count):
-        pairs = handler.contact_pairs
-        vertex = self._aos_prefix(pairs.vertex_idx, count).long()
-        contacts = torch.arange(count, device=target.device, dtype=torch.long)
-        axes = torch.arange(3, device=target.device, dtype=torch.long)
-        states = 3 * vertex[:, None] + axes[None, :]
-        rows = start + 3 * contacts[:, None] + axes[None, :]
-        self._put(target, states, rows, torch.ones_like(states, dtype=target.dtype))
-
-        jacobian = -qd_to_torch(handler.Jt, copy=False)[:count]
-        dofs = torch.arange(self.n_dofs, device=target.device, dtype=torch.long)
-        states = (self.n_fem + dofs[None, :, None]).expand(count, -1, 3)
-        rows = (start + 3 * contacts[:, None, None] + axes[None, None, :]).expand(
-            -1, self.n_dofs, -1
-        )
-        self._put(target, states, rows, jacobian)
-
-    def _native_support_arrays(self, handler):
-        key = id(handler)
-        if key not in self._native_support:
-            offsets = np.asarray(handler.link_support_offsets.to_numpy(), dtype=np.int64)
-            dofs = np.asarray(handler.link_support_dofs.to_numpy(), dtype=np.int64)
-            self._native_support[key] = (offsets, dofs)
-        return self._native_support[key]
-
-    def _pack_native_jt(self, target, handler, start, count):
-        pairs = handler.contact_pairs
-        geom = torch.empty(count, dtype=torch.int32, device=target.device)
-        weights = torch.empty((count, 4), dtype=target.dtype, device=target.device)
-        frame = torch.empty((count, 3, 3), dtype=target.dtype, device=target.device)
-        link = torch.empty(count, dtype=torch.int32, device=target.device)
-        self._pack_native_contact_geometry(pairs, count, geom, weights, frame, link)
-        geom = geom.long()
-        vertices = self._elements[geom]
-        contacts = torch.arange(count, device=target.device, dtype=torch.long)
-        world_axes = torch.arange(3, device=target.device, dtype=torch.long)
-        contact_axes = torch.arange(3, device=target.device, dtype=torch.long)
-        for local in range(4):
-            states = (
-                3 * vertices[:, local, None, None] + world_axes[None, :, None]
-            ).expand(-1, -1, 3)
-            rows = (
-                start + 3 * contacts[:, None, None] + contact_axes[None, None, :]
-            ).expand(-1, 3, -1)
-            self._put(target, states, rows, weights[:, local, None, None] * frame)
-
-        transfer_start = time.perf_counter()
-        link_host = link.detach().cpu().numpy().astype(np.int64, copy=False)
-        self.coupler._contact_schur_transfer_seconds += time.perf_counter() - transfer_start
-        offsets, support_dofs = self._native_support_arrays(handler)
-        rigid_jacobian = qd_to_torch(handler.J_rigid, copy=False)[:count]
-        for link in np.unique(link_host):
-            host_rows = np.flatnonzero(link_host == link)
-            selected = torch.as_tensor(host_rows, dtype=torch.long, device=target.device)
-            start_support, end_support = int(offsets[link]), int(offsets[link + 1])
-            dofs = torch.as_tensor(
-                support_dofs[start_support:end_support], dtype=torch.long, device=target.device
-            )
-            values = -torch.einsum(
-                "nkw,nwc->nkc",
-                rigid_jacobian[selected, : end_support - start_support],
-                frame[selected],
-            )
-            states = (self.n_fem + dofs[None, :, None]).expand(len(host_rows), -1, 3)
-            rows = (
-                start + 3 * selected[:, None, None] + contact_axes[None, None, :]
-            ).expand(-1, len(dofs), -1)
-            self._put(target, states, rows, values)
-
-    def _pack_rigid_contact_jt(self, target, handler, start, count):
-        pairs = handler.contact_pairs
-        jacobian = qd_to_torch(handler.Jt, copy=False)[:count]
-        if isinstance(handler, RigidRigidContactHandler):
-            jacobian = torch.einsum(
-                "ndw,nwc->ndc", jacobian, self._contact_frame(pairs, count, target.device)
-            )
-        contacts = torch.arange(count, device=target.device, dtype=torch.long)
-        axes = torch.arange(3, device=target.device, dtype=torch.long)
-        dofs = torch.arange(self.n_dofs, device=target.device, dtype=torch.long)
-        states = (self.n_fem + dofs[None, :, None]).expand(count, -1, 3)
-        rows = (start + 3 * contacts[:, None, None] + axes[None, None, :]).expand(
-            -1, self.n_dofs, -1
-        )
-        self._put(target, states, rows, jacobian)
-
-    def _pack_contact_jt(self, target, handler, start, count):
-        if isinstance(handler, FEMFloorTetContactHandler):
-            self._pack_floor_tet_jt(target, handler, start, count)
-        elif isinstance(handler, FEMFloorVertContactHandler):
-            self._pack_floor_vert_jt(target, handler, start, count)
-        elif isinstance(handler, FEMSelfTetContactHandler):
-            self._pack_self_tet_jt(target, handler, start, count)
-        elif isinstance(handler, RigidFEMVertexSnapHandler):
-            self._pack_snap_jt(target, handler, start, count)
-        elif isinstance(handler, RigidFemTriTetContactHandler):
-            self._pack_native_jt(target, handler, start, count)
-        elif isinstance(handler, RigidContactHandler):
-            self._pack_rigid_contact_jt(target, handler, start, count)
-        else:
-            raise RuntimeError(f"contact_schur does not recognize contact handler {type(handler).__name__}")
-
-    def _pack_jt(self, device, rows):
-        target = torch.zeros(
-            (self.n_fem + self.n_dofs, rows), dtype=torch.float64, device=device
-        )
-        self._elements = qd_to_torch(self.fem.elements_i.el2v, copy=False).long()
-        for kind, handler, start, count in self.specs:
-            if kind == "contact":
-                self._pack_contact_jt(target, handler, start, count)
-            else:
-                self._pack_scalar_jt(target, handler, start, count)
-        return target
-
-    def refresh(self, i_step):
-        qd.sync()
-        self.specs, rows = self._active_specs()
-        self.rows_by_batch = (rows,)
-        device = qd_to_torch(self.coupler.fem_state_v.v, copy=False).device
-        self.jt = self._pack_jt(device, rows)
-
-        if self._full_h_cudss:
-            import cupy as cp
-            import cupyx.scipy.sparse as cpxs
-
-            fem_factor = self.fem._direct_velocity_factors[0]
-            a_lower = cpxs.csr_matrix(
-                (fem_factor._values, fem_factor._col_ind, fem_factor._row_ptr),
-                shape=fem_factor._shape,
-            )
-            a = a_lower + a_lower.T - cpxs.diags(a_lower.diagonal())
-            mass_torch = qd_to_torch(
-                self.rigid._rigid_global_info.mass_mat, copy=False
-            )[:, :, 0]
-            mass = cpxs.csr_matrix(cp.from_dlpack(mass_torch))
-            self._full_h_base = cpxs.bmat([[a, None], [None, mass]], format="csr")
-            j_torch = self.jt.transpose(0, 1).to_sparse_csr()
-            self._full_h_j = cpxs.csr_matrix(
-                (
-                    cp.from_dlpack(j_torch.values()),
-                    cp.from_dlpack(j_torch.col_indices()).astype(cp.int32, copy=False),
-                    cp.from_dlpack(j_torch.crow_indices()).astype(cp.int32, copy=False),
-                ),
-                shape=j_torch.shape,
-            )
-            self.w = None
-            self.schur = None
-            self.vbar = None
-            torch.cuda.synchronize(device)
-            return
-
-        self.j = self.jt.float().transpose(0, 1).to_sparse_csr()
-
-        cache_interval = self.coupler._contact_schur_compliance_cache_substeps
-        cache_bytes = self.n_fem * self.n_fem * torch.float64.itemsize
-        use_compliance_cache = (
-            cache_interval > 0
-            and cache_bytes <= self.coupler._contact_schur_compliance_cache_max_bytes
-        )
-        global_substep = int(self.coupler.sim.cur_substep_global)
-        if use_compliance_cache and (
-            (self._fem_compliance is None and self._fem_compliance_factor is None)
-            or global_substep < self._compliance_substep
-            or global_substep - self._compliance_substep >= cache_interval
-        ):
-            if self.fem._sparse_direct_backend == "cudss":
-                from genesis.utils.cudss_sparse import CudssSpdFactor
-
-                if self._fem_compliance_factor is not None:
-                    self._fem_compliance_factor.close()
-                self._fem_compliance_factor = CudssSpdFactor(
-                    self.fem._direct_velocity_matrices[0]
-                )
-                self._fem_compliance = None
-            else:
-                identity = torch.eye(self.n_fem, dtype=torch.float64, device=device)
-                self._fem_compliance = self.fem.solve_sparse_direct_velocity_rhs_gpu(0, identity).detach()
-            self._compliance_substep = global_substep
-
-        if self._fem_compliance_factor is not None:
-            fem_w = self._fem_compliance_factor.solve_gpu(self.jt[: self.n_fem])
-            self.vbar = None
-        elif self._fem_compliance is not None:
-            fem_j = self.jt[: self.n_fem].transpose(0, 1).to_sparse_csr()
-            fem_w = torch.sparse.mm(fem_j, self._fem_compliance.transpose(0, 1)).transpose(0, 1)
-            self.vbar = None
-        else:
-            residual = qd_to_torch(self.coupler._direct_fem_free_residual, copy=False)[0].reshape(
-                self.n_fem
-            )
-            fem_rhs = torch.cat((self.jt[: self.n_fem], residual[:, None]), dim=1)
-            fem_response = self.fem.solve_sparse_direct_velocity_rhs_gpu(0, fem_rhs)
-            fem_w = fem_response[:, :rows]
-            free_fem = qd_to_torch(self.fem.elements_v.vel, copy=False)[i_step + 1, :, 0].reshape(
-                self.n_fem
-            )
-            vbar_fem = free_fem + fem_response[:, rows]
-
-        mass = qd_to_torch(self.rigid._rigid_global_info.mass_mat, copy=False)[:, :, 0]
-        rigid_w = torch.linalg.solve(mass, self.jt[self.n_fem :])
-        self.w = torch.cat((fem_w, rigid_w), dim=0)
-        # The contact-space factorization dominates this backend.  Build and
-        # factor the dense Schur complement in FP32, while retaining the state
-        # response and the accepted Newton direction in FP64.
-        self.schur = torch.sparse.mm(self.j, self.w.float())
-        if self._fem_compliance is None and self._fem_compliance_factor is None:
-            free_rigid = qd_to_torch(self.rigid.dofs_state.vel, copy=False)[:, 0]
-            self.vbar = torch.cat((vbar_fem, free_rigid), dim=0)
-        torch.cuda.synchronize(device)
-
-    def _contact_velocity(self, velocity):
-        return torch.sparse.mm(self.j, velocity.float()[:, None])[:, 0].to(velocity.dtype)
-
-    def _pack_gamma_g(self):
-        rows = self.rows_by_batch[0]
-        gamma = torch.zeros(rows, dtype=self.jt.dtype, device=self.jt.device)
-        blocks = []
-        for kind, handler, start, count in self.specs:
-            info = handler.constraints.sap_info if kind != "contact" else handler.contact_pairs.sap_info
-            if kind == "contact":
-                contact_gamma = torch.empty((count, 3), dtype=self.jt.dtype, device=self.jt.device)
-                contact_G = torch.empty((count, 3, 3), dtype=self.jt.dtype, device=self.jt.device)
-                self._pack_contact_sap_info(info, count, contact_gamma, contact_G)
-                if not self._full_h_cudss:
-                    contact_G = contact_G.float()
-                contact = torch.arange(count, device=self.jt.device, dtype=torch.long)
-                axes = torch.arange(3, device=self.jt.device, dtype=torch.long)
-                block_rows = start + 3 * contact[:, None] + axes[None, :]
-                gamma[block_rows] = contact_gamma
-                blocks.append((block_rows, contact_G))
-            else:
-                block_rows = start + torch.arange(count, device=self.jt.device, dtype=torch.long)
-                scalar_gamma = torch.empty(count, dtype=self.jt.dtype, device=self.jt.device)
-                scalar_G = torch.empty(count, dtype=self.jt.dtype, device=self.jt.device)
-                self._pack_scalar_sap_info(info, count, scalar_gamma, scalar_G)
-                gamma[block_rows] = scalar_gamma
-                if not self._full_h_cudss:
-                    scalar_G = scalar_G.float()
-                blocks.append((block_rows[:, None], scalar_G[:, None, None]))
-        return gamma, tuple(blocks)
-
-    def _apply_contact_blocks(self, blocks, rhs):
-        result = torch.empty_like(rhs, dtype=torch.float32)
-        for block_rows, values in blocks:
-            flat_rows = block_rows.reshape(-1)
-            if rhs.ndim == 1:
-                block_rhs = rhs[flat_rows].float().reshape(values.shape[0], values.shape[1], 1)
-                result[flat_rows] = torch.bmm(values, block_rhs).reshape(-1)
-            else:
-                block_rhs = rhs[flat_rows].float().reshape(values.shape[0], values.shape[1], -1)
-                result[flat_rows] = torch.bmm(values, block_rhs).reshape(len(flat_rows), -1)
-        return result
-
-    def _factor_contact_matrix(self, blocks):
-        rows = self.rows_by_batch[0]
-        matrix = torch.eye(rows, dtype=torch.float32, device=self.jt.device)
-        matrix.add_(self._apply_contact_blocks(blocks, self.schur))
-        if self.coupler._contact_schur_regularization:
-            matrix.diagonal().add_(self.coupler._contact_schur_regularization)
-        row_scale = matrix.abs().amax(dim=1).clamp_min_(torch.finfo(matrix.dtype).tiny)
-        lu, pivots = torch.linalg.lu_factor(matrix / row_scale[:, None])
-        return lu, pivots, row_scale
-
-    def _contact_solve(self, blocks, contact_rhs, factors):
-        lu, pivots, row_scale = factors
-        rhs = self._apply_contact_blocks(blocks, contact_rhs) / row_scale
-        solution = torch.linalg.lu_solve(lu, pivots, rhs[:, None])[:, 0]
-        return solution.to(contact_rhs.dtype)
-
-    def _inverse_a0(self, rhs):
-        if self._fem_compliance_factor is not None:
-            fem = self._fem_compliance_factor.solve_gpu(rhs[: self.n_fem, None])[:, 0]
-        elif self._fem_compliance is None:
-            fem = self.fem.solve_sparse_direct_velocity_rhs_gpu(
-                0, rhs[: self.n_fem, None]
-            )[:, 0]
-        else:
-            fem = self._fem_compliance @ rhs[: self.n_fem]
-        mass = qd_to_torch(self.rigid._rigid_global_info.mass_mat, copy=False)[:, :, 0]
-        rigid = torch.linalg.solve(mass, rhs[self.n_fem :])
-        return torch.cat((fem, rigid), dim=0)
-
-    @qd.kernel
-    def _load_direction_for_true_residual(self):
-        for batch in range(self.coupler._B):
-            self.coupler.batch_pcg_active[batch] = self.coupler.batch_active[batch]
-        for batch, vertex in qd.ndrange(self.coupler._B, self.n_vertices):
-            self.coupler.pcg_fem_state_v[batch, vertex].p = self.coupler.pcg_fem_state_v[
-                batch, vertex
-            ].x
-        for batch, dof in qd.ndrange(self.coupler._B, self.n_dofs):
-            self.coupler.pcg_rigid_state_dof[batch, dof].p = self.coupler.pcg_rigid_state_dof[
-                batch, dof
-            ].x
-
-    @qd.kernel
-    def _compute_hessian_product(self, rigid_global_info: array_class.RigidGlobalInfo):
-        self.coupler.compute_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-
-    def _store_direction(self, direction):
-        fem_x = qd_to_torch(self.coupler.pcg_fem_state_v.x, copy=False)
-        rigid_x = qd_to_torch(self.coupler.pcg_rigid_state_dof.x, copy=False)
-        fem_x[0].copy_(direction[: self.n_fem].reshape(self.n_vertices, 3))
-        rigid_x[0].copy_(direction[self.n_fem :])
-
-    def _solve_full_h_cudss(self, blocks, gradient, *, compute_residual=False):
-        import cupy as cp
-        import cupyx.scipy.sparse as cpxs
-        from genesis.utils.cudss_sparse import CudssDeviceSpdFactor
-
-        profile = os.environ.get("GENESIS_FEM_CUDSS_TELEMETRY") == "1"
-        stream = cp.cuda.get_current_stream()
-        if profile:
-            stream.synchronize()
-            profile_start = time.perf_counter()
-        phase_start = time.perf_counter()
-        base = self._full_h_base
-        if profile:
-            stream.synchronize()
-            base_seconds = time.perf_counter() - phase_start
-            phase_start = time.perf_counter()
-
-        j = self._full_h_j
-        if profile:
-            stream.synchronize()
-            jacobian_seconds = time.perf_counter() - phase_start
-            phase_start = time.perf_counter()
-        g_rows = []
-        g_cols = []
-        g_values = []
-        for block_rows, values in blocks:
-            block_rows_cp = cp.from_dlpack(block_rows).astype(cp.int32, copy=False)
-            values_cp = cp.from_dlpack(values).astype(cp.float64, copy=False)
-            block_size = block_rows_cp.shape[1]
-            g_rows.append(cp.repeat(block_rows_cp, block_size, axis=1).reshape(-1))
-            g_cols.append(cp.tile(block_rows_cp, (1, block_size)).reshape(-1))
-            g_values.append(values_cp.reshape(-1))
-        g = cpxs.coo_matrix(
-            (cp.concatenate(g_values), (cp.concatenate(g_rows), cp.concatenate(g_cols))),
-            shape=(self.rows_by_batch[0], self.rows_by_batch[0]),
-        ).tocsr()
-        if profile:
-            stream.synchronize()
-            g_seconds = time.perf_counter() - phase_start
-            phase_start = time.perf_counter()
-        hessian = (base + j.T @ (g @ j)).tocsr()
-        hessian.sum_duplicates()
-        hessian.sort_indices()
-        if profile:
-            stream.synchronize()
-            hessian_seconds = time.perf_counter() - phase_start
-            phase_start = time.perf_counter()
-        lower = cpxs.tril(hessian, format="csr")
-        if profile:
-            stream.synchronize()
-            lower_seconds = time.perf_counter() - phase_start
-        factor = self._full_h_factor
-        reuse_analysis = False
-        if factor is not None:
-            reuse_analysis = (
-                factor._shape == lower.shape
-                and factor._values.size == lower.data.size
-                and bool(cp.array_equal(factor._row_ptr, lower.indptr).item())
-                and bool(cp.array_equal(factor._col_ind, lower.indices).item())
-            )
-            if not reuse_analysis:
-                factor.close()
-                factor = None
-        if factor is None:
-            factor = CudssDeviceSpdFactor(lower)
-            self._full_h_factor = factor
-            analysis_seconds = factor.analysis_seconds
-            factor_seconds = factor.factor_seconds_total
-        else:
-            factor_seconds_before = factor.factor_seconds_total
-            factor.refactor_lower_values(lower.data.astype(cp.float64, copy=False))
-            analysis_seconds = 0.0
-            factor_seconds = factor.factor_seconds_total - factor_seconds_before
-        solve_seconds_before = factor.solve_seconds_total
-        gradient_cp = cp.from_dlpack(gradient)
-        direction_cp = -factor._solve_cupy(gradient_cp)
-        solve_seconds = factor.solve_seconds_total - solve_seconds_before
-        residual_cp = -gradient_cp - hessian @ direction_cp if compute_residual else None
-        direction = torch.from_dlpack(direction_cp)
-        residual = torch.from_dlpack(residual_cp) if residual_cp is not None else None
-        if profile:
-            stream.synchronize()
-            total_seconds = time.perf_counter() - profile_start
-            print(
-                "[FULL_H_CUDSS] "
-                f"dofs={lower.shape[0]} rows={self.rows_by_batch[0]} "
-                f"j_nnz={j.nnz} h_nnz={hessian.nnz} lower_nnz={lower.nnz} "
-                f"base_s={base_seconds:.6f} jacobian_s={jacobian_seconds:.6f} "
-                f"g_s={g_seconds:.6f} hessian_s={hessian_seconds:.6f} "
-                f"lower_s={lower_seconds:.6f} reuse_analysis={int(reuse_analysis)} "
-                f"analysis_s={analysis_seconds:.6f} factor_s={factor_seconds:.6f} "
-                f"solve_s={solve_seconds:.6f} total_s={total_seconds:.6f}"
-            )
-        return direction, residual
-
-    def _true_residual(self, gradient, direction):
-        self._store_direction(direction)
-        torch.cuda.synchronize(direction.device)
-        self._load_direction_for_true_residual()
-        self._compute_hessian_product(rigid_global_info=self.rigid._rigid_global_info)
-        qd.sync()
-        fem_ap = qd_to_torch(self.coupler.pcg_fem_state_v.Ap, copy=False)[0].reshape(self.n_fem)
-        rigid_ap = qd_to_torch(self.coupler.pcg_rigid_state_dof.Ap, copy=False)[0]
-        return -gradient - torch.cat((fem_ap, rigid_ap), dim=0)
-
-    def solve(self, validate=False):
-        qd.sync()
-        gamma, blocks = self._pack_gamma_g()
-        fem_gradient = qd_to_torch(self.coupler.fem_state_v.gradient, copy=False)[0].reshape(
-            self.n_fem
-        )
-        rigid_gradient = qd_to_torch(self.coupler.rigid_state_dof.gradient, copy=False)[0]
-        gradient = torch.cat((fem_gradient, rigid_gradient), dim=0)
-        if self._full_h_cudss:
-            direction, residual = self._solve_full_h_cudss(
-                blocks, gradient, compute_residual=validate
-            )
-            if not validate:
-                self._store_direction(direction)
-                torch.cuda.synchronize(self.jt.device)
-                self.coupler.batch_pcg_active.fill(False)
-                self.coupler.pcg_state.rTr.fill(0.0)
-                self.coupler.pcg_state.rTz.fill(0.0)
-                return np.asarray([0.0]), np.asarray([True])
-            if os.environ.get("GENESIS_CONTACT_FULL_H_QD_RESIDUAL_CHECK") == "1":
-                qd_residual = self._true_residual(gradient, direction)
-                assembled_norm = torch.linalg.vector_norm(residual)
-                qd_norm = torch.linalg.vector_norm(qd_residual)
-                difference_norm = torch.linalg.vector_norm(residual - qd_residual)
-                torch.cuda.synchronize(self.jt.device)
-                print(
-                    "[FULL_H_RESIDUAL_CHECK] "
-                    f"assembled={float(assembled_norm.detach().cpu()):.9e} "
-                    f"qd={float(qd_norm.detach().cpu()):.9e} "
-                    f"difference={float(difference_norm.detach().cpu()):.9e}",
-                    flush=True,
-                )
-            residual_norm = torch.linalg.vector_norm(residual)
-            gradient_norm = torch.linalg.vector_norm(gradient)
-            threshold = (
-                self.coupler._contact_schur_true_residual_atol
-                + self.coupler._contact_schur_true_residual_rtol * gradient_norm
-            )
-            self._store_direction(direction)
-            converged_device = residual_norm <= threshold
-            torch.cuda.synchronize(self.jt.device)
-            residual_value = float(residual_norm.detach().cpu())
-            converged_value = bool(converged_device.detach().cpu())
-            self.coupler.batch_pcg_active.fill(False)
-            self.coupler.pcg_state.rTr.fill(residual_value * residual_value)
-            self.coupler.pcg_state.rTz.fill(residual_value * residual_value)
-            return np.asarray([residual_value]), np.asarray([converged_value])
-        if self._fem_compliance is None and self._fem_compliance_factor is None:
-            fem_v = qd_to_torch(self.coupler.fem_state_v.v, copy=False)[0].reshape(self.n_fem)
-            rigid_v = qd_to_torch(self.coupler.rigid_state_dof.v, copy=False)[0]
-            velocity = torch.cat((fem_v, rigid_v), dim=0)
-            q = velocity - self.vbar - self.w @ gamma
-        else:
-            mass = qd_to_torch(self.rigid._rigid_global_info.mass_mat, copy=False)[:, :, 0]
-            if self._fem_compliance_factor is not None:
-                fem_q = self._fem_compliance_factor.solve_gpu(fem_gradient[:, None])[:, 0]
-            else:
-                fem_q = self._fem_compliance @ fem_gradient
-            q = torch.cat(
-                (
-                    fem_q,
-                    torch.linalg.solve(mass, rigid_gradient),
-                ),
-                dim=0,
-            )
-        factors = self._factor_contact_matrix(blocks)
-        correction = self.w @ self._contact_solve(
-            blocks, self._contact_velocity(q), factors
-        )
-        direction = -q + correction
-
-        if not validate:
-            self._store_direction(direction)
-            torch.cuda.synchronize(self.jt.device)
-            self.coupler.batch_pcg_active.fill(False)
-            self.coupler.pcg_state.rTr.fill(0.0)
-            self.coupler.pcg_state.rTz.fill(0.0)
-            return np.asarray([0.0]), np.asarray([True])
-
-        residual = self._true_residual(gradient, direction)
-        gradient_norm = torch.linalg.vector_norm(gradient)
-        threshold = (
-            self.coupler._contact_schur_true_residual_atol
-            + self.coupler._contact_schur_true_residual_rtol * gradient_norm
-        )
-        residual_norm = torch.linalg.vector_norm(residual)
-        for _ in range(self.coupler._contact_schur_max_refinement_steps):
-            if bool((residual_norm <= threshold).item()):
-                break
-            a0_inverse_residual = self._inverse_a0(residual)
-            contact_correction = self.w @ self._contact_solve(
-                blocks, self._contact_velocity(a0_inverse_residual), factors
-            )
-            direction = direction + a0_inverse_residual - contact_correction
-            residual = self._true_residual(gradient, direction)
-            residual_norm = torch.linalg.vector_norm(residual)
-        self._store_direction(direction)
-        converged_device = residual_norm <= threshold
-        torch.cuda.synchronize(self.jt.device)
-        transfer_start = time.perf_counter()
-        residual_value = float(residual_norm.detach().cpu())
-        converged_value = bool(converged_device.detach().cpu())
-        self.coupler._contact_schur_transfer_seconds += time.perf_counter() - transfer_start
-        self.coupler.batch_pcg_active.fill(False)
-        self.coupler.pcg_state.rTr.fill(residual_value * residual_value)
-        self.coupler.pcg_state.rTz.fill(residual_value * residual_value)
-        if not np.isfinite(residual_value):
-            raise RuntimeError(
-                "contact_schur produced a non-finite full-Hessian true residual after "
-                f"{self.coupler._contact_schur_max_refinement_steps} refinement steps"
-            )
-        return np.asarray([residual_value]), np.asarray([converged_value])
-
-
-@qd.data_oriented
-class EnrichedPCGPreconditioner:
-    """GPU-resident balanced coarse preconditioner for the accurate SAP Newton system."""
-
-    def __init__(self, coupler):
-        self.coupler = coupler
-        self.fem = coupler.fem_solver
-        self.rigid = coupler.rigid_solver
-        self._B = coupler._B
-        self.n_vertices = self.fem.n_vertices
-        self.n_dofs = self.rigid.n_dofs
-        weights, metadata = self.fem.get_material_connected_partition_of_unity(
-            max_partitions_per_component=coupler._enriched_max_partitions_per_component,
-            target_tets_per_partition=coupler._enriched_target_tets_per_partition,
-            smoothing_steps=coupler._enriched_pou_smoothing_steps,
-        )
-        self.n_partitions = int(weights.shape[0])
-        self.n_components = max(item.component_index for item in metadata) + 1
-        self.n_links = max(1, self.rigid.n_links)
-        enabled_links = tuple(
-            sorted(
-                {
-                    int(link_idx)
-                    for entry in coupler._rigid_fem_whitelist_receipt.entries
-                    if entry.collision_enabled
-                    for link_idx in entry.resolved_link_indices
-                }
-            )
-        ) if coupler._rigid_fem_whitelist_receipt is not None else ()
-        if not enabled_links and (coupler.rigid_fem_snap is not None or coupler._enable_rigid_fem_contact):
-            enabled_links = tuple(range(self.rigid.n_links))
-        self.response_link_indices = enabled_links
-        self.n_response_links = max(1, len(enabled_links))
-        link_slot = np.full((self.n_links,), -1, dtype=gs.np_int)
-        for slot, link_idx in enumerate(enabled_links):
-            link_slot[link_idx] = slot
-        self.link_slot = qd.field(gs.qd_int, shape=(self.n_links,), needs_grad=False)
-        self.link_slot.from_numpy(link_slot)
-        component_weights = np.zeros((self.n_components, self.n_vertices), dtype=np.float64)
-        for partition, item in zip(weights, metadata):
-            component_weights[item.component_index] += partition
-        vertex_component = np.argmax(component_weights, axis=0).astype(gs.np_int, copy=False)
-
-        self.partition_weights = qd.field(
-            gs.qd_float, shape=(self.n_partitions, self.n_vertices), needs_grad=False
-        )
-        self.partition_weights.from_numpy(np.asarray(weights, dtype=gs.np_float))
-        self.vertex_component = qd.field(gs.qd_int, shape=(self.n_vertices,), needs_grad=False)
-        self.vertex_component.from_numpy(vertex_component)
-        pair_index = np.zeros((self.n_components, self.n_components), dtype=gs.np_int)
-        pair = 0
-        for first in range(self.n_components):
-            for second in range(first, self.n_components):
-                pair_index[first, second] = pair_index[second, first] = pair
-                pair += 1
-        self.component_pair_index = qd.field(
-            gs.qd_int, shape=(self.n_components, self.n_components), needs_grad=False
-        )
-        self.component_pair_index.from_numpy(pair_index)
-
-        self.floor_tet = getattr(coupler, "fem_floor_tet_contact", None)
-        self.floor_vert = getattr(coupler, "fem_floor_vert_contact", None)
-        self.self_tet = getattr(coupler, "fem_self_tet_contact", None)
-        self.snap = coupler.rigid_fem_snap
-        self.native = getattr(coupler, "rigid_fem_contact", None)
-        self._has_floor_tet = self.floor_tet is not None
-        self._has_floor_vert = self.floor_vert is not None
-        self._has_self_tet = self.self_tet is not None
-        self._has_snap = self.snap is not None
-        self._has_native = self.native is not None
-
-        offset = 0
-        self._floor_tet_offset = offset
-        offset += self.n_components if self._has_floor_tet else 0
-        self._floor_vert_offset = offset
-        offset += self.n_components if self._has_floor_vert else 0
-        self._self_tet_offset = offset
-        offset += self.n_components * (self.n_components + 1) // 2 if self._has_self_tet else 0
-        self._snap_offset = offset
-        offset += self.n_components * self.n_response_links if self._has_snap else 0
-        self._native_offset = offset
-        offset += self.n_components * self.n_response_links if self._has_native else 0
-        self.n_response_groups = offset
-        self.n_response_columns = 6 * self.n_response_groups
-        self.n_geometry_columns = 6 * self.n_partitions
-        self.n_columns = max(1, self.n_geometry_columns + self.n_response_columns)
-        self._response_storage_columns = max(1, self.n_response_columns)
-
-        self.partition_mass = qd.field(gs.qd_float, shape=(self.n_partitions,), needs_grad=False)
-        masses = np.asarray(self.fem.elements_v_info.mass.to_numpy(), dtype=np.float64)
-        self.partition_mass.from_numpy(np.asarray(weights @ masses, dtype=gs.np_float))
-        self.partition_centroid = qd.field(
-            gs.qd_vec3, shape=(self._B, self.n_partitions), needs_grad=False
-        )
-        self.response_count = qd.field(
-            gs.qd_int, shape=(self._B, max(1, self.n_response_groups)), needs_grad=False
-        )
-        self.response_centroid = qd.field(
-            gs.qd_vec3, shape=(self._B, max(1, self.n_response_groups)), needs_grad=False
-        )
-        self.response_radius = qd.field(
-            gs.qd_float, shape=(self._B, max(1, self.n_response_groups)), needs_grad=False
-        )
-        self.response_active = qd.field(
-            gs.qd_bool, shape=(self._B, max(1, self.n_response_groups)), needs_grad=False
-        )
-        self.response_rhs_fem = qd.field(
-            gs.qd_vec3,
-            shape=(self._B, self.n_vertices, self._response_storage_columns),
-            needs_grad=False,
-        )
-        self.response_rhs_rigid = qd.field(
-            gs.qd_float,
-            shape=(self._B, self.n_dofs, self._response_storage_columns),
-            needs_grad=False,
-        )
-        self.response_solution_fem = qd.field(
-            gs.qd_vec3,
-            shape=(self._B, self.n_vertices, self._response_storage_columns),
-            needs_grad=False,
-        )
-
-        basis_shape_fem = (self._B, self.n_vertices, self.n_columns)
-        basis_shape_rigid = (self._B, self.n_dofs, self.n_columns)
-        self.raw_fem = qd.field(gs.qd_vec3, shape=basis_shape_fem, needs_grad=False)
-        self.raw_rigid = qd.field(gs.qd_float, shape=basis_shape_rigid, needs_grad=False)
-        self.z_fem = qd.field(gs.qd_vec3, shape=basis_shape_fem, needs_grad=False)
-        self.z_rigid = qd.field(gs.qd_float, shape=basis_shape_rigid, needs_grad=False)
-        self.hz_fem = qd.field(gs.qd_vec3, shape=basis_shape_fem, needs_grad=False)
-        self.hz_rigid = qd.field(gs.qd_float, shape=basis_shape_rigid, needs_grad=False)
-        matrix_shape = (self._B, self.n_columns, self.n_columns)
-        self.gram = qd.field(gs.qd_float, shape=matrix_shape, needs_grad=False)
-        self.transform = qd.field(gs.qd_float, shape=matrix_shape, needs_grad=False)
-        self.coarse_matrix = qd.field(gs.qd_float, shape=matrix_shape, needs_grad=False)
-        self.coarse_cholesky = qd.field(gs.qd_float, shape=matrix_shape, needs_grad=False)
-        self.rank = qd.field(gs.qd_int, shape=(self._B,), needs_grad=False)
-
-        self.coarse_rhs = qd.field(
-            gs.qd_float, shape=(self._B, self.n_columns), needs_grad=False
-        )
-        self.coarse_rhs2 = qd.field(
-            gs.qd_float, shape=(self._B, self.n_columns), needs_grad=False
-        )
-        self.coarse_tmp = qd.field(
-            gs.qd_float, shape=(self._B, self.n_columns), needs_grad=False
-        )
-        self.coarse_a = qd.field(gs.qd_float, shape=(self._B, self.n_columns), needs_grad=False)
-        self.coarse_b = qd.field(gs.qd_float, shape=(self._B, self.n_columns), needs_grad=False)
-        self.scratch_t_fem = qd.field(
-            gs.qd_vec3, shape=(self._B, self.n_vertices), needs_grad=False
-        )
-        self.scratch_s_fem = qd.field(
-            gs.qd_vec3, shape=(self._B, self.n_vertices), needs_grad=False
-        )
-        self.scratch_t_rigid = qd.field(
-            gs.qd_float, shape=(self._B, self.n_dofs), needs_grad=False
-        )
-        self.scratch_s_rigid = qd.field(
-            gs.qd_float, shape=(self._B, self.n_dofs), needs_grad=False
-        )
-        self.iterations = qd.field(gs.qd_int, shape=(self._B,), needs_grad=False)
-        self.geometry_columns_by_batch = (0,) * self._B
-        self.response_columns_by_batch = (0,) * self._B
-        self.retained_columns_by_batch = (0,) * self._B
-
-    @qd.func
-    def _tet_component(self, element, weights):
-        corner = 0
-        largest = qd.abs(weights[0])
-        for local in qd.static(range(1, 4)):
-            candidate = qd.abs(weights[local])
-            if candidate > largest:
-                largest = candidate
-                corner = local
-        return self.vertex_component[self.fem.elements_i[element].el2v[corner]]
-
-    @qd.func
-    def _accumulate_group_point(self, batch, group, point):
-        self.response_count[batch, group] += 1
-        self.response_centroid[batch, group] += point
-
-    @qd.kernel
-    def _refresh_response_group_centroids(self):
-        self.response_count.fill(0)
-        self.response_centroid.fill(0.0)
-        if qd.static(self._has_floor_tet):
-            for row in range(self.floor_tet.n_contact_pairs[None]):
-                pair = self.floor_tet.contact_pairs[row]
-                component = self._tet_component(pair.geom_idx, pair.barycentric)
-                self._accumulate_group_point(
-                    pair.batch_idx, self._floor_tet_offset + component, pair.contact_pos
-                )
-        if qd.static(self._has_floor_vert):
-            for row in range(self.floor_vert.n_contact_pairs[None]):
-                pair = self.floor_vert.contact_pairs[row]
-                component = self.vertex_component[pair.geom_idx]
-                self._accumulate_group_point(
-                    pair.batch_idx, self._floor_vert_offset + component, pair.contact_pos
-                )
-        if qd.static(self._has_self_tet):
-            for row in range(self.self_tet.n_contact_pairs[None]):
-                pair = self.self_tet.contact_pairs[row]
-                first = self._tet_component(pair.geom_idx0, pair.barycentric0)
-                second = self._tet_component(pair.geom_idx1, pair.barycentric1)
-                group = self._self_tet_offset + self.component_pair_index[first, second]
-                self._accumulate_group_point(pair.batch_idx, group, pair.contact_pos)
-        if qd.static(self._has_snap):
-            for row in range(self.snap.n_contact_pairs[None]):
-                pair = self.snap.contact_pairs[row]
-                component = self.vertex_component[pair.vertex_idx]
-                group = self._snap_offset + component * self.n_response_links + self.link_slot[pair.link_idx]
-                self._accumulate_group_point(pair.batch_idx, group, pair.contact_pos)
-        if qd.static(self._has_native):
-            for row in range(self.native.n_contact_pairs[None]):
-                pair = self.native.contact_pairs[row]
-                component = self._tet_component(pair.geom_idx0, pair.mechanical_weights0)
-                group = self._native_offset + component * self.n_response_links + self.link_slot[pair.link_idx]
-                self._accumulate_group_point(pair.batch_idx, group, pair.contact_pos)
-        for batch, group in qd.ndrange(self._B, self.n_response_groups):
-            count = self.response_count[batch, group]
-            self.response_active[batch, group] = count > 0
-            if count > 0:
-                self.response_centroid[batch, group] /= count
-
-    @qd.func
-    def _accumulate_group_radius(self, batch, group, point):
-        delta = point - self.response_centroid[batch, group]
-        self.response_radius[batch, group] += delta.norm_sqr()
-
-    @qd.kernel
-    def _refresh_response_group_radii(self):
-        self.response_radius.fill(0.0)
-        if qd.static(self._has_floor_tet):
-            for row in range(self.floor_tet.n_contact_pairs[None]):
-                pair = self.floor_tet.contact_pairs[row]
-                component = self._tet_component(pair.geom_idx, pair.barycentric)
-                self._accumulate_group_radius(
-                    pair.batch_idx, self._floor_tet_offset + component, pair.contact_pos
-                )
-        if qd.static(self._has_floor_vert):
-            for row in range(self.floor_vert.n_contact_pairs[None]):
-                pair = self.floor_vert.contact_pairs[row]
-                component = self.vertex_component[pair.geom_idx]
-                self._accumulate_group_radius(
-                    pair.batch_idx, self._floor_vert_offset + component, pair.contact_pos
-                )
-        if qd.static(self._has_self_tet):
-            for row in range(self.self_tet.n_contact_pairs[None]):
-                pair = self.self_tet.contact_pairs[row]
-                first = self._tet_component(pair.geom_idx0, pair.barycentric0)
-                second = self._tet_component(pair.geom_idx1, pair.barycentric1)
-                group = self._self_tet_offset + self.component_pair_index[first, second]
-                self._accumulate_group_radius(pair.batch_idx, group, pair.contact_pos)
-        if qd.static(self._has_snap):
-            for row in range(self.snap.n_contact_pairs[None]):
-                pair = self.snap.contact_pairs[row]
-                component = self.vertex_component[pair.vertex_idx]
-                group = self._snap_offset + component * self.n_response_links + self.link_slot[pair.link_idx]
-                self._accumulate_group_radius(pair.batch_idx, group, pair.contact_pos)
-        if qd.static(self._has_native):
-            for row in range(self.native.n_contact_pairs[None]):
-                pair = self.native.contact_pairs[row]
-                component = self._tet_component(pair.geom_idx0, pair.mechanical_weights0)
-                group = self._native_offset + component * self.n_response_links + self.link_slot[pair.link_idx]
-                self._accumulate_group_radius(pair.batch_idx, group, pair.contact_pos)
-        for batch, group in qd.ndrange(self._B, self.n_response_groups):
-            count = self.response_count[batch, group]
-            if count > 0:
-                self.response_radius[batch, group] = qd.sqrt(
-                    self.response_radius[batch, group] / count + 1.0e-24
-                )
-
-    @qd.func
-    def _response_world_value(self, batch, group, mode, point):
-        # ``mode`` is specialized by static callers.  Avoid indexing a local
-        # length-three vector with both ``mode`` and ``mode - 3``: Quadrants'
-        # scalarizer still visits the inactive branch and treats its constant
-        # out-of-range index as an invalid alloca offset.
-        axis = qd.Vector([1.0, 0.0, 0.0], dt=gs.qd_float)
-        if mode == 1 or mode == 4:
-            axis = qd.Vector([0.0, 1.0, 0.0], dt=gs.qd_float)
-        elif mode == 2 or mode == 5:
-            axis = qd.Vector([0.0, 0.0, 1.0], dt=gs.qd_float)
-        value = axis
-        if mode >= 3:
-            radius = qd.max(self.response_radius[batch, group], 1.0e-12)
-            value = axis.cross(point - self.response_centroid[batch, group]) / radius
-        return value
-
-    @qd.func
-    def _add_floor_tet_response(self, row, group):
-        pair = self.floor_tet.contact_pairs[row]
-        for mode in qd.static(range(6)):
-            column = 6 * group + mode
-            value = self._response_world_value(pair.batch_idx, group, mode, pair.contact_pos)
-            for local in qd.static(range(4)):
-                vertex = self.fem.elements_i[pair.geom_idx].el2v[local]
-                if qd.static(self.fem._enable_vertex_constraints):
-                    if not self.fem.vertex_constraints.is_constrained[vertex, pair.batch_idx]:
-                        self.response_rhs_fem[pair.batch_idx, vertex, column] += pair.barycentric[local] * value
-                else:
-                    self.response_rhs_fem[pair.batch_idx, vertex, column] += pair.barycentric[local] * value
-
-    @qd.kernel
-    def _build_response_rhs(self):
-        self.response_rhs_fem.fill(0.0)
-        self.response_rhs_rigid.fill(0.0)
-        if qd.static(self._has_floor_tet):
-            for row in range(self.floor_tet.n_contact_pairs[None]):
-                pair = self.floor_tet.contact_pairs[row]
-                component = self._tet_component(pair.geom_idx, pair.barycentric)
-                self._add_floor_tet_response(row, self._floor_tet_offset + component)
-        if qd.static(self._has_floor_vert):
-            for row in range(self.floor_vert.n_contact_pairs[None]):
-                pair = self.floor_vert.contact_pairs[row]
-                group = self._floor_vert_offset + self.vertex_component[pair.geom_idx]
-                for mode in qd.static(range(6)):
-                    column = 6 * group + mode
-                    value = self._response_world_value(pair.batch_idx, group, mode, pair.contact_pos)
-                    if qd.static(self.fem._enable_vertex_constraints):
-                        if not self.fem.vertex_constraints.is_constrained[pair.geom_idx, pair.batch_idx]:
-                            self.response_rhs_fem[pair.batch_idx, pair.geom_idx, column] += value
-                    else:
-                        self.response_rhs_fem[pair.batch_idx, pair.geom_idx, column] += value
-        if qd.static(self._has_self_tet):
-            for row in range(self.self_tet.n_contact_pairs[None]):
-                pair = self.self_tet.contact_pairs[row]
-                first = self._tet_component(pair.geom_idx0, pair.barycentric0)
-                second = self._tet_component(pair.geom_idx1, pair.barycentric1)
-                group = self._self_tet_offset + self.component_pair_index[first, second]
-                for mode in qd.static(range(6)):
-                    column = 6 * group + mode
-                    value = self._response_world_value(pair.batch_idx, group, mode, pair.contact_pos)
-                    for local in qd.static(range(4)):
-                        vertex0 = self.fem.elements_i[pair.geom_idx0].el2v[local]
-                        vertex1 = self.fem.elements_i[pair.geom_idx1].el2v[local]
-                        if qd.static(self.fem._enable_vertex_constraints):
-                            if not self.fem.vertex_constraints.is_constrained[vertex0, pair.batch_idx]:
-                                self.response_rhs_fem[pair.batch_idx, vertex0, column] += pair.barycentric0[local] * value
-                            if not self.fem.vertex_constraints.is_constrained[vertex1, pair.batch_idx]:
-                                self.response_rhs_fem[pair.batch_idx, vertex1, column] -= pair.barycentric1[local] * value
-                        else:
-                            self.response_rhs_fem[pair.batch_idx, vertex0, column] += pair.barycentric0[local] * value
-                            self.response_rhs_fem[pair.batch_idx, vertex1, column] -= pair.barycentric1[local] * value
-        if qd.static(self._has_snap):
-            for row in range(self.snap.n_contact_pairs[None]):
-                pair = self.snap.contact_pairs[row]
-                component = self.vertex_component[pair.vertex_idx]
-                group = self._snap_offset + component * self.n_response_links + self.link_slot[pair.link_idx]
-                for mode in qd.static(range(6)):
-                    column = 6 * group + mode
-                    value = self._response_world_value(pair.batch_idx, group, mode, pair.contact_pos)
-                    self.response_rhs_fem[pair.batch_idx, pair.vertex_idx, column] += value
-                    for dof in range(self.n_dofs):
-                        self.response_rhs_rigid[pair.batch_idx, dof, column] -= self.snap.Jt[row, dof].dot(value)
-        if qd.static(self._has_native):
-            for row in range(self.native.n_contact_pairs[None]):
-                pair = self.native.contact_pairs[row]
-                component = self._tet_component(pair.geom_idx0, pair.mechanical_weights0)
-                group = self._native_offset + component * self.n_response_links + self.link_slot[pair.link_idx]
-                for mode in qd.static(range(6)):
-                    column = 6 * group + mode
-                    value = self._response_world_value(pair.batch_idx, group, mode, pair.contact_pos)
-                    for local in qd.static(range(4)):
-                        vertex = self.fem.elements_i[pair.geom_idx0].el2v[local]
-                        self.response_rhs_fem[pair.batch_idx, vertex, column] += (
-                            pair.mechanical_weights0[local] * value
-                        )
-                    support_start = self.native.link_support_offsets[pair.link_idx]
-                    support_end = self.native.link_support_offsets[pair.link_idx + 1]
-                    for support_index in range(support_start, support_end):
-                        slot = support_index - support_start
-                        dof = self.native.link_support_dofs[support_index]
-                        self.response_rhs_rigid[pair.batch_idx, dof, column] -= (
-                            self.native.J_rigid[row, slot].dot(value)
-                        )
-
-    @qd.kernel
-    def _refresh_geometry_raw_basis(self, i_step: qd.i32):
-        self.raw_fem.fill(0.0)
-        self.raw_rigid.fill(0.0)
-        self.partition_centroid.fill(0.0)
-        for batch, partition, vertex in qd.ndrange(self._B, self.n_partitions, self.n_vertices):
-            weight = self.partition_weights[partition, vertex]
-            self.partition_centroid[batch, partition] += (
-                weight
-                * self.fem.elements_v_info[vertex].mass
-                * self.fem.elements_v[i_step + 1, vertex, batch].pos
-                / self.partition_mass[partition]
-            )
-        for batch, partition, vertex, mode in qd.ndrange(
-            self._B, self.n_partitions, self.n_vertices, 6
-        ):
-            constrained = False
-            if qd.static(self.fem._enable_vertex_constraints):
-                constrained = self.fem.vertex_constraints.is_constrained[vertex, batch]
-            if not constrained:
-                axis = qd.Vector.zero(gs.qd_float, 3)
-                value = qd.Vector.zero(gs.qd_float, 3)
-                weight = self.partition_weights[partition, vertex]
-                if mode < 3:
-                    axis[mode] = 1.0
-                    value = weight * axis
-                else:
-                    axis[mode - 3] = 1.0
-                    value = weight * axis.cross(
-                        self.fem.elements_v[i_step + 1, vertex, batch].pos
-                        - self.partition_centroid[batch, partition]
-                    )
-                self.raw_fem[batch, vertex, 6 * partition + mode] = value
-
-    @qd.kernel
-    def _load_response_rigid_rhs(self, column: qd.i32):
-        group = column // 6
-        for batch in range(self._B):
-            self.coupler.batch_pcg_active[batch] = self.response_active[batch, group]
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            self.coupler.pcg_rigid_state_dof[batch, dof].r = self.response_rhs_rigid[
-                batch, dof, column
-            ]
-
-    @qd.kernel
-    def _store_response_rigid_solution(self, column: qd.i32):
-        raw_column = self.n_geometry_columns + column
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            self.raw_rigid[batch, dof, raw_column] = self.coupler.pcg_rigid_state_dof[
-                batch, dof
-            ].z
-
-    @qd.kernel
-    def _solve_loaded_response_rigid_rhs(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        self.coupler.rigid_solve_pcg(
-            self.coupler.pcg_rigid_state_dof.r,
-            self.coupler.pcg_rigid_state_dof.z,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
-        )
-
-    @qd.kernel
-    def _merge_response_fem_solution(self):
-        for batch, vertex, column in qd.ndrange(
-            self._B, self.n_vertices, self.n_response_columns
-        ):
-            self.raw_fem[batch, vertex, self.n_geometry_columns + column] = (
-                self.response_solution_fem[batch, vertex, column]
-            )
-
-    @qd.kernel
-    def _compute_gram(self):
-        self.gram.fill(0.0)
-        for batch, row, column, vertex in qd.ndrange(
-            self._B, self.n_columns, self.n_columns, self.n_vertices
-        ):
-            self.gram[batch, row, column] += self.raw_fem[batch, vertex, row].dot(
-                self.raw_fem[batch, vertex, column]
-            )
-        for batch, row, column, dof in qd.ndrange(
-            self._B, self.n_columns, self.n_columns, self.n_dofs
-        ):
-            self.gram[batch, row, column] += (
-                self.raw_rigid[batch, dof, row] * self.raw_rigid[batch, dof, column]
-            )
-
-    @qd.kernel
-    def _form_orthonormal_basis(self):
-        self.z_fem.fill(0.0)
-        self.z_rigid.fill(0.0)
-        for batch, vertex, column, raw_column in qd.ndrange(
-            self._B, self.n_vertices, self.n_columns, self.n_columns
-        ):
-            if column < self.rank[batch]:
-                self.z_fem[batch, vertex, column] += (
-                    self.raw_fem[batch, vertex, raw_column]
-                    * self.transform[batch, raw_column, column]
-                )
-        for batch, dof, column, raw_column in qd.ndrange(
-            self._B, self.n_dofs, self.n_columns, self.n_columns
-        ):
-            if column < self.rank[batch]:
-                self.z_rigid[batch, dof, column] += (
-                    self.raw_rigid[batch, dof, raw_column]
-                    * self.transform[batch, raw_column, column]
-                )
-
-    def refresh(self, i_step):
-        unsupported_snap_links = {
-            int(row["rigid_link_idx"])
-            for row in (self.snap.bindings if self.snap is not None else ())
-            if int(row["rigid_link_idx"]) not in self.response_link_indices
-        }
-        if unsupported_snap_links:
-            raise RuntimeError(
-                "enriched_pcg response basis has no topology slot for active snap links "
-                f"{sorted(unsupported_snap_links)}"
-            )
-        self._refresh_geometry_raw_basis(i_step)
-        active = np.zeros((self._B, max(1, self.n_response_groups)), dtype=np.bool_)
-        if self.n_response_groups:
-            self._refresh_response_group_centroids()
-            self._refresh_response_group_radii()
-            self._build_response_rhs()
-            transfer_start = time.perf_counter()
-            active = np.asarray(self.response_active.to_numpy(), dtype=np.bool_)
-            rhs_device = qd_to_torch(self.response_rhs_fem, copy=False)
-            solution_device = qd_to_torch(self.response_solution_fem, copy=False)
-            solution_device.zero_()
-            self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-            for batch in range(self._B):
-                columns = np.repeat(active[batch, : self.n_response_groups], 6)
-                active_columns = np.flatnonzero(columns)
-                if active_columns.size:
-                    device_columns = torch.as_tensor(
-                        active_columns, dtype=torch.long, device=rhs_device.device
-                    )
-                    transfer_start = time.perf_counter()
-                    packed_rhs = (
-                        rhs_device[batch, :, device_columns, :]
-                        .permute(0, 2, 1)
-                        .reshape(3 * self.n_vertices, active_columns.size)
-                        .detach()
-                        .cpu()
-                        .numpy()
-                    )
-                    self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-                    packed_solution = self.fem.solve_sparse_direct_velocity_rhs(batch, packed_rhs)
-                    packed_solution = packed_solution.reshape(
-                        self.n_vertices, 3, active_columns.size
-                    ).transpose(0, 2, 1).copy()
-                    transfer_start = time.perf_counter()
-                    solution_device[batch, :, device_columns, :] = torch.as_tensor(
-                        packed_solution,
-                        dtype=solution_device.dtype,
-                        device=solution_device.device,
-                    )
-                    self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-            active_response_columns = np.flatnonzero(
-                np.any(np.repeat(active[:, : self.n_response_groups], 6, axis=1), axis=0)
-            )
-            for column in active_response_columns:
-                column = int(column)
-                self._load_response_rigid_rhs(column)
-                self._solve_loaded_response_rigid_rhs(
-                    entities_info=self.rigid.entities_info,
-                    rigid_global_info=self.rigid._rigid_global_info,
-                )
-                self._store_response_rigid_solution(column)
-            self._merge_response_fem_solution()
-
-        self._compute_gram()
-        transfer_start = time.perf_counter()
-        gram = np.asarray(self.gram.to_numpy(), dtype=np.float64)
-        self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-        transform = np.zeros_like(gram)
-        ranks = np.zeros(self._B, dtype=gs.np_int)
-        for batch in range(self._B):
-            symmetric = 0.5 * (gram[batch] + gram[batch].T)
-            eigenvalues, eigenvectors = np.linalg.eigh(symmetric)
-            maximum = float(np.max(eigenvalues, initial=0.0))
-            cutoff = max(
-                self.coupler._enriched_qr_rtol * maximum,
-                np.finfo(np.float64).eps * max(1.0, maximum),
-            )
-            keep = eigenvalues > cutoff
-            retained = np.flatnonzero(keep)
-            ranks[batch] = retained.size
-            if retained.size:
-                retained = retained[::-1]
-                transform[batch, :, : retained.size] = (
-                    eigenvectors[:, retained] / np.sqrt(eigenvalues[retained])[None, :]
-                )
-        transfer_start = time.perf_counter()
-        self.transform.from_numpy(np.asarray(transform, dtype=gs.np_float))
-        self.rank.from_numpy(ranks)
-        self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-        self._form_orthonormal_basis()
-        self.geometry_columns_by_batch = (self.n_geometry_columns,) * self._B
-        self.response_columns_by_batch = tuple(
-            int(6 * np.count_nonzero(active[batch, : self.n_response_groups]))
-            for batch in range(self._B)
-        )
-        self.retained_columns_by_batch = tuple(int(value) for value in ranks)
-
-    @qd.kernel
-    def _load_basis_column(self, column: qd.i32):
-        for batch in range(self._B):
-            self.coupler.batch_pcg_active[batch] = (
-                self.coupler.batch_active[batch] and column < self.rank[batch]
-            )
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            self.coupler.pcg_fem_state_v[batch, vertex].p = self.z_fem[batch, vertex, column]
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            self.coupler.pcg_rigid_state_dof[batch, dof].p = self.z_rigid[batch, dof, column]
-
-    @qd.kernel
-    def _store_hz_column(self, column: qd.i32):
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            if self.coupler.batch_pcg_active[batch]:
-                self.hz_fem[batch, vertex, column] = self.coupler.pcg_fem_state_v[
-                    batch, vertex
-                ].Ap
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            if self.coupler.batch_pcg_active[batch]:
-                self.hz_rigid[batch, dof, column] = self.coupler.pcg_rigid_state_dof[
-                    batch, dof
-                ].Ap
-
-    @qd.kernel
-    def _compute_hessian_product(self, rigid_global_info: array_class.RigidGlobalInfo):
-        self.coupler.compute_pcg_matrix_vector_product(rigid_global_info=rigid_global_info)
-
-    @qd.kernel
-    def _compute_coarse_matrix(self):
-        self.coarse_matrix.fill(0.0)
-        for batch, row, column, vertex in qd.ndrange(
-            self._B, self.n_columns, self.n_columns, self.n_vertices
-        ):
-            if row < self.rank[batch] and column < self.rank[batch]:
-                self.coarse_matrix[batch, row, column] += self.z_fem[
-                    batch, vertex, row
-                ].dot(self.hz_fem[batch, vertex, column])
-        for batch, row, column, dof in qd.ndrange(
-            self._B, self.n_columns, self.n_columns, self.n_dofs
-        ):
-            if row < self.rank[batch] and column < self.rank[batch]:
-                self.coarse_matrix[batch, row, column] += (
-                    self.z_rigid[batch, dof, row] * self.hz_rigid[batch, dof, column]
-                )
-
-    def prepare_hessian(self):
-        self.hz_fem.fill(0.0)
-        self.hz_rigid.fill(0.0)
-        for column in range(max(self.retained_columns_by_batch, default=0)):
-            self._load_basis_column(column)
-            self._compute_hessian_product(rigid_global_info=self.rigid._rigid_global_info)
-            self._store_hz_column(column)
-        self._compute_coarse_matrix()
-        transfer_start = time.perf_counter()
-        coarse = np.asarray(self.coarse_matrix.to_numpy(), dtype=np.float64)
-        self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-        factors = np.zeros_like(coarse)
-        for batch, rank in enumerate(self.retained_columns_by_batch):
-            factors[batch] = np.eye(self.n_columns)
-            if rank:
-                matrix = 0.5 * (coarse[batch, :rank, :rank] + coarse[batch, :rank, :rank].T)
-                floor = np.finfo(np.float64).eps * max(1.0, float(np.trace(matrix)) / rank)
-                factors[batch, :rank, :rank] = np.linalg.cholesky(
-                    matrix + floor * np.eye(rank)
-                )
-        transfer_start = time.perf_counter()
-        self.coarse_cholesky.from_numpy(np.asarray(factors, dtype=gs.np_float))
-        self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-
-    @qd.kernel
-    def _capture_initial_residual(self):
-        self.iterations.fill(0)
-        for batch in range(self._B):
-            self.coupler._enriched_pcg_initial_rTr[batch] = self.coupler.pcg_state[batch].rTr
-
-    @qd.func
-    def _solve_coarse(self, rhs, result):
-        for batch in range(self._B):
-            if not self.coupler.batch_pcg_active[batch]:
-                continue
-            for row in range(self.n_columns):
-                if row < self.rank[batch]:
-                    value = rhs[batch, row]
-                    for column in range(row):
-                        value -= self.coarse_cholesky[batch, row, column] * self.coarse_tmp[
-                            batch, column
-                        ]
-                    self.coarse_tmp[batch, row] = value / self.coarse_cholesky[
-                        batch, row, row
-                    ]
-            for reverse_row in range(self.n_columns):
-                row = self.n_columns - 1 - reverse_row
-                if row < self.rank[batch]:
-                    value = self.coarse_tmp[batch, row]
-                    for column in range(row + 1, self.n_columns):
-                        if column < self.rank[batch]:
-                            value -= self.coarse_cholesky[batch, column, row] * result[
-                                batch, column
-                            ]
-                    result[batch, row] = value / self.coarse_cholesky[batch, row, row]
-
-    @qd.kernel
-    def _balanced_begin(self):
-        self.coarse_rhs.fill(0.0)
-        self.coarse_a.fill(0.0)
-        self.coarse_tmp.fill(0.0)
-        for batch, column, vertex in qd.ndrange(self._B, self.n_columns, self.n_vertices):
-            if self.coupler.batch_pcg_active[batch] and column < self.rank[batch]:
-                self.coarse_rhs[batch, column] += self.z_fem[batch, vertex, column].dot(
-                    self.coupler.pcg_fem_state_v[batch, vertex].r
-                )
-        for batch, column, dof in qd.ndrange(self._B, self.n_columns, self.n_dofs):
-            if self.coupler.batch_pcg_active[batch] and column < self.rank[batch]:
-                self.coarse_rhs[batch, column] += (
-                    self.z_rigid[batch, dof, column]
-                    * self.coupler.pcg_rigid_state_dof[batch, dof].r
-                )
-        self._solve_coarse(self.coarse_rhs, self.coarse_a)
-
-    @qd.kernel
-    def _balanced_form_fine_residual(self):
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            if self.coupler.batch_pcg_active[batch]:
-                value = self.coupler.pcg_fem_state_v[batch, vertex].r
-                for column in range(self.n_columns):
-                    if column < self.rank[batch]:
-                        value -= self.hz_fem[batch, vertex, column] * self.coarse_a[
-                            batch, column
-                        ]
-                self.scratch_t_fem[batch, vertex] = value
-                self.scratch_s_fem[batch, vertex] = (
-                    self.coupler.pcg_fem_state_v[batch, vertex].prec @ value
-                )
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            if self.coupler.batch_pcg_active[batch]:
-                value = self.coupler.pcg_rigid_state_dof[batch, dof].r
-                for column in range(self.n_columns):
-                    if column < self.rank[batch]:
-                        value -= self.hz_rigid[batch, dof, column] * self.coarse_a[
-                            batch, column
-                        ]
-                self.scratch_t_rigid[batch, dof] = value
-
-    @qd.kernel
-    def _balanced_finish(self):
-        self.coarse_rhs2.fill(0.0)
-        self.coarse_b.fill(0.0)
-        self.coarse_tmp.fill(0.0)
-        for batch, column, vertex in qd.ndrange(self._B, self.n_columns, self.n_vertices):
-            if self.coupler.batch_pcg_active[batch] and column < self.rank[batch]:
-                self.coarse_rhs2[batch, column] += self.hz_fem[
-                    batch, vertex, column
-                ].dot(self.scratch_s_fem[batch, vertex])
-        for batch, column, dof in qd.ndrange(self._B, self.n_columns, self.n_dofs):
-            if self.coupler.batch_pcg_active[batch] and column < self.rank[batch]:
-                self.coarse_rhs2[batch, column] += (
-                    self.hz_rigid[batch, dof, column] * self.scratch_s_rigid[batch, dof]
-                )
-        self._solve_coarse(self.coarse_rhs2, self.coarse_b)
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            if self.coupler.batch_pcg_active[batch]:
-                value = self.scratch_s_fem[batch, vertex]
-                for column in range(self.n_columns):
-                    if column < self.rank[batch]:
-                        value += self.z_fem[batch, vertex, column] * (
-                            self.coarse_a[batch, column] - self.coarse_b[batch, column]
-                        )
-                self.coupler.pcg_fem_state_v[batch, vertex].z = value
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            if self.coupler.batch_pcg_active[batch]:
-                value = self.scratch_s_rigid[batch, dof]
-                for column in range(self.n_columns):
-                    if column < self.rank[batch]:
-                        value += self.z_rigid[batch, dof, column] * (
-                            self.coarse_a[batch, column] - self.coarse_b[batch, column]
-                        )
-                self.coupler.pcg_rigid_state_dof[batch, dof].z = value
-
-    @qd.kernel
-    def _solve_balanced_rigid_residual(
-        self, entities_info: array_class.EntitiesInfo, rigid_global_info: array_class.RigidGlobalInfo
-    ):
-        self.coupler.rigid_solve_pcg(
-            self.scratch_t_rigid,
-            self.scratch_s_rigid,
-            entities_info=entities_info,
-            rigid_global_info=rigid_global_info,
-        )
-
-    def apply(self):
-        self._balanced_begin()
-        self._balanced_form_fine_residual()
-        self._solve_balanced_rigid_residual(
-            entities_info=self.rigid.entities_info,
-            rigid_global_info=self.rigid._rigid_global_info,
-        )
-        self._balanced_finish()
-
-    @qd.kernel
-    def _increment_iterations(self):
-        for batch in range(self._B):
-            if self.coupler.batch_pcg_active[batch]:
-                self.iterations[batch] += 1
-
-    @qd.kernel
-    def _load_solution_for_true_residual(self):
-        for batch in range(self._B):
-            self.coupler.batch_pcg_active[batch] = self.coupler.batch_active[batch]
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            self.coupler.pcg_fem_state_v[batch, vertex].p = self.coupler.pcg_fem_state_v[
-                batch, vertex
-            ].x
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            self.coupler.pcg_rigid_state_dof[batch, dof].p = self.coupler.pcg_rigid_state_dof[
-                batch, dof
-            ].x
-
-    @qd.kernel
-    def _finish_true_residual(self):
-        for batch in range(self._B):
-            if self.coupler.batch_active[batch]:
-                self.coupler.pcg_state[batch].rTr = 0.0
-        for batch, vertex in qd.ndrange(self._B, self.n_vertices):
-            if self.coupler.batch_active[batch]:
-                residual = -self.coupler.fem_state_v[batch, vertex].gradient - self.coupler.pcg_fem_state_v[
-                    batch, vertex
-                ].Ap
-                self.coupler.pcg_state[batch].rTr += residual.norm_sqr()
-        for batch, dof in qd.ndrange(self._B, self.n_dofs):
-            if self.coupler.batch_active[batch]:
-                residual = -self.coupler.rigid_state_dof[batch, dof].gradient - self.coupler.pcg_rigid_state_dof[
-                    batch, dof
-                ].Ap
-                self.coupler.pcg_state[batch].rTr += residual * residual
-        for batch in range(self._B):
-            if self.coupler.batch_active[batch]:
-                threshold = self.coupler._enriched_pcg_initial_rTr[batch] * (
-                    self.coupler._enriched_pcg_rtol**2
-                )
-                self.coupler.batch_pcg_active[batch] = self.coupler.pcg_state[batch].rTr > threshold
-                self.coupler.pcg_state[batch].rTz = self.coupler.pcg_state[batch].rTr
-
-    def solve(self):
-        self.coupler._init_rigid_fem_contact_patch_pcg_baseline(
-            entities_info=self.rigid.entities_info,
-            rigid_global_info=self.rigid._rigid_global_info,
-        )
-        self._capture_initial_residual()
-        self.apply()
-        self.coupler._finish_rigid_fem_contact_patch_pcg_initialization()
-        for iteration in range(self.coupler._enriched_pcg_max_iterations):
-            self._increment_iterations()
-            self.coupler._begin_rigid_fem_contact_patch_pcg_iter(
-                entities_info=self.rigid.entities_info,
-                rigid_global_info=self.rigid._rigid_global_info,
-            )
-            self.apply()
-            self.coupler._finish_rigid_fem_contact_patch_pcg_iter()
-            if (iteration + 1) % 8 == 0:
-                transfer_start = time.perf_counter()
-                active = np.asarray(self.coupler.batch_pcg_active.to_numpy(), dtype=np.bool_)
-                self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-                if not np.any(active):
-                    break
-        self._load_solution_for_true_residual()
-        self._compute_hessian_product(rigid_global_info=self.rigid._rigid_global_info)
-        self._finish_true_residual()
-        transfer_start = time.perf_counter()
-        iterations = np.asarray(self.iterations.to_numpy(), dtype=np.int64)
-        residual = np.sqrt(np.asarray(self.coupler.pcg_state.rTr.to_numpy(), dtype=np.float64))
-        converged = ~np.asarray(self.coupler.batch_pcg_active.to_numpy(), dtype=np.bool_)
-        self.coupler._enriched_transfer_seconds += time.perf_counter() - transfer_start
-        return iterations, residual, converged
+            Jx = Jx + sign * Jx_link
+        return self.contact_frame(i_p).transpose() @ Jx

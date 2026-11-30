@@ -89,16 +89,13 @@ def _validated_motion_axis(params: dict[str, Any], controller_spec: dict[str, An
 
 
 def _box_ee_compliant_policy(entity) -> tuple[bool, float]:
-    from genesis.engine.couplers import IPCCoupler
-    from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-    if isinstance(entity.sim.coupler, IPCCoupler) and isinstance(entity.material, ClothMaterial):
+    if entity.uses_ipc_surface_constraints:
         # Existing FEMEntity API transports IPC surface strength-rate through the stiffness keyword.
         return True, BOX_EE_IPC_SURFACE_COMPLIANT_STRENGTH_RATE
     return True, BOX_EE_NATIVE_FEM_COMPLIANT_STIFFNESS
 
 
-def _force_limited_policy(session, entity) -> dict[str, object] | None:
+def _force_limited_policy(session) -> dict[str, object] | None:
     policy = getattr(session, "_scene_config", {}).get("box_ee_controller_policy")
     if policy is None:
         return None
@@ -124,7 +121,7 @@ def _force_limited_policy(session, entity) -> dict[str, object] | None:
             )
     from genesis.engine.couplers import IPCCoupler
 
-    if isinstance(entity.sim.coupler, IPCCoupler):
+    if isinstance(session.scene.sim.coupler, IPCCoupler):
         raise GenesisLiveError(
             "unsupported_controller_policy", "force-limited BoxEE currently supports native FEM only"
         )
@@ -181,7 +178,7 @@ def apply_probe_action(session, params: dict[str, Any]) -> dict[str, Any]:
             ),
         )
 
-        force_limited_policy = _force_limited_policy(session, entity)
+        force_limited_policy = _force_limited_policy(session)
         controller = BoxEndEffectorController(
             entity,
             controller_id=controller_id,

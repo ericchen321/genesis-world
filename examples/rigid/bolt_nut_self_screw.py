@@ -19,9 +19,9 @@ import genesis as gs
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-v", "--vis", action="store_true", default=False)
-    parser.add_argument("-g", "--gpu", action="store_true", default=False)
-    parser.add_argument("--torque", type=float, default=-4.0, help="driving torque about z [N*m]")
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
+    parser.add_argument("-g", "--gpu", action="store_true", help="Run on GPU instead of CPU")
+    parser.add_argument("--torque", type=float, default=-4.0, help="Driving torque about z [N*m]")
     args = parser.parse_args()
 
     # At this magnitude the steel nut spins faster than the thread contact can resolve and the solve diverges (NaN)
@@ -40,6 +40,9 @@ def main():
             # Fine-thread contact needs a stiff constraint (the default 0.01 is too soft): a softer one lets the nut
             # sink through the flanks and wobble, so it advances faster than the pitch instead of being held to it.
             constraint_timeconst=4e-3,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.2, 0.1, 0.1),
@@ -68,7 +71,6 @@ def main():
             fixed=True,
         ),
         material=steel,
-        vis_mode="collision",
     )
 
     # Nut: pre-engaged at the top of the shaft (base at z = 24 mm, top ~42 mm just below the tip), so it screws the
@@ -81,7 +83,6 @@ def main():
             convexify=False,
         ),
         material=steel,
-        vis_mode="collision",
     )
 
     scene.build()

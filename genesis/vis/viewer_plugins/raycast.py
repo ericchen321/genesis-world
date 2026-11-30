@@ -1,12 +1,20 @@
-from typing import TYPE_CHECKING
+from threading import Lock
+from typing import TYPE_CHECKING, override
 
 import numpy as np
-from typing_extensions import override
+import torch
 
 import genesis as gs
-from genesis.utils.misc import qd_to_numpy, qd_to_torch
-from genesis.utils.raycast import Ray, RayHit
 from genesis.ext.pyrender.camera import OrthographicCamera
+from genesis.utils.misc import qd_to_numpy, qd_to_torch, with_lock
+from genesis.utils.raycast import Ray, RayHit
+from genesis.utils.raycast_qd import (
+    RaycastResult,
+    RaycastTarget,
+    RaycastWorldTarget,
+    get_raycast_targets,
+    kernel_cast_ray,
+)
 
 from .base import ViewerPlugin
 
@@ -17,137 +25,143 @@ if TYPE_CHECKING:
 
 class Raycaster:
     """
-    BVH-accelerated single-ray cast for the viewer.
+    Bounding volume hierarchy (BVH) accelerated single-ray cast for the viewer.
 
     The per-env raycast (`kernel_cast_ray`) writes one hit per env into a batched `RaycastResult`; this class then
     reduces across envs in torch to pick the closest hit. Cross-env reduction is intentionally a viewer-side concern,
     not part of the kernel, because parallel envs are otherwise meant to be isolated.
 
-    After each `cast()`, `last_hit_env_idx` exposes the env that produced the returned `RayHit` (None when no hit).
+    Casts are serialized and each outcome travels entirely in the returned `RayHit`: all callers share the result
+    buffers the kernel writes into, so the viewer thread picking under the cursor and the stepping thread casting its
+    own rays would otherwise read each other's hit.
+
+    Parameters
+    ----------
+    scene : Scene
+        Scene whose geometry the rays are cast against.
+    use_visual_geom : bool, optional
+        Cast against the visual meshes of both the rigid and the kinematic solver, restricted to the entities opting
+        in through `use_visual_raycasting` of their entity spec - the same opt-in the raycaster sensors use, so the two
+        describe the same pickable geometry. `RayHit.geom` is then a `RigidVisGeom`. See `RaycasterViewerPlugin` for the
+        tradeoff this carries for the user. Default is False.
     """
 
-    def __init__(self, scene: "Scene"):
-        # NOTE: delayed imports to avoid pulling in rigid_solver / array_class before gs is fully initialized.
-        import genesis.utils.array_class as array_class
-        from genesis.engine.bvh import AABB, LBVH
-
+    def __init__(self, scene: "Scene", use_visual_geom: bool = False):
         self.scene = scene
-        self.solver = scene.sim.rigid_solver
-        self.envs_idx = scene._envs_idx
-        self.last_hit_env_idx: int | None = None
+        self._envs_offset = torch.as_tensor(scene.envs_offset, dtype=gs.tc_float, device=gs.device)
+        self.targets: list[RaycastTarget | RaycastWorldTarget] = []
+        self._lock = Lock()
 
-        n_faces = self.solver.faces_info.geom_idx.shape[0]
-        if n_faces == 0:
-            gs.logger.warning("No faces found in scene, viewer raycasting will not work.")
-            self.aabb = None
-            self.bvh = None
-            self.result = None
+        # The targets record their hits in one result, which the viewer reads after each of them. Visual meshes exist on
+        # both solvers, while collision geometry is the rigid solver's alone.
+        hits = RaycastResult(sizes=dict(envs=scene.sim.n_envs_))
+        solvers = (scene.sim.rigid_solver, scene.sim.kinematic_solver) if use_visual_geom else (scene.sim.rigid_solver,)
+        scoped_contexts = tuple(solver.render_context for solver in solvers)
+        self.targets.extend(get_raycast_targets(scoped_contexts, use_visual_geom, hits))
+
+        if not self.targets:
+            what = "visual mesh opting in through use_visual_raycasting" if use_visual_geom else "collision face"
+            gs.logger.warning(f"Scene holds no {what}, viewer raycasting will not work.")
             return
-
-        n_envs_max = len(self.envs_idx)
-        self.aabb = AABB(n_batches=n_envs_max, n_aabbs=n_faces)
-        self.bvh = LBVH(
-            self.aabb,
-            max_n_query_result_per_aabb=0,  # Not used for ray queries
-            n_radix_sort_groups=min(64, n_faces),
-        )
-        self.result = array_class.get_raycast_result(n_envs_max)
 
         self.update()
 
-        # Pre-compile to avoid a race condition with Quadrants on the first interactive cast.
+        # FIXME: quadrants#887 - a host-side read is refused while another thread traces a kernel, so the first
+        # interactive cast races the compilation of any kernel. Every buffer it reads is therefore converted up front.
         self.cast(ray_origin=np.zeros(3, dtype=gs.np_float), ray_direction=np.zeros(3, dtype=gs.np_float))
+        for target in self.targets:
+            for buffer in (target.hits.hit_point, target.hits.normal):
+                qd_to_numpy(buffer, row_mask=0, keepdim=False, transpose=True, copy=True)
 
+    @with_lock
     def update(self) -> None:
-        """Refresh per-env vertex positions, AABBs and rebuild the BVH."""
-        if self.bvh is None:
-            return
-        from genesis.utils.raycast_qd import kernel_update_verts_and_aabbs
+        """Fit every target to the current poses of its geoms."""
+        for target in self.targets:
+            target.update()
 
-        kernel_update_verts_and_aabbs(
-            geoms_info=self.solver.geoms_info,
-            geoms_state=self.solver.geoms_state,
-            verts_info=self.solver.verts_info,
-            faces_info=self.solver.faces_info,
-            free_verts_state=self.solver.free_verts_state,
-            fixed_verts_state=self.solver.fixed_verts_state,
-            links_info=self.solver.links_info,
-            static_rigid_sim_config=self.solver._static_rigid_sim_config,
-            aabb_state=self.aabb,
-        )
-        self.bvh.build()
-
-    def cast(
-        self,
-        ray_origin: np.ndarray,
-        ray_direction: np.ndarray,
-        max_range: float = 1000.0,
-        envs_idx=None,
-    ) -> RayHit | None:
+    @with_lock
+    def cast(self, ray_origin, ray_direction, max_range: float = 1000.0, envs_idx=None) -> RayHit | None:
         """
-        Cast a single ray against the BVH of each env in parallel and return the closest hit across envs.
+        Cast a single ray against the BVH of each env in parallel and return the closest hit across envs and solvers.
+
+        The ray and the hit are in the displayed world, where each env sits at its offset (see Scene.envs_offset):
+        the physics of every env is in its own coordinates, so the ray is shifted into each env and the hit back out.
+        `RayHit.env_idx` reports the env the hit comes from, None when the scene holds no parallel envs.
 
         Parameters
         ----------
-        ray_origin : np.ndarray, shape (3,)
-            Ray origin in world coordinates.
-        ray_direction : np.ndarray, shape (3,)
+        ray_origin : array-like, shape (3,)
+            Ray origin in the displayed world.
+        ray_direction : array-like, shape (3,)
             Normalized ray direction.
         max_range : float, optional
             Per-env BVH traversal max distance.
         envs_idx : optional
             Indices of envs to raycast. Defaults to all envs.
         """
-        from genesis.utils.raycast_qd import kernel_cast_ray
+        ray_origin = torch.as_tensor(ray_origin, dtype=gs.tc_float, device=gs.device)
+        ray_direction = torch.as_tensor(ray_direction, dtype=gs.tc_float, device=gs.device)
+        rays_origin = ray_origin - self._envs_offset
+        envs_idx = self.scene.sim.sanitize_envs_idx(envs_idx)
+        closest_hit: RayHit | None = None
+        for target in self.targets:
+            # Each pass caps its traversal at the best distance so far, so any hit it reports is closer by
+            # construction and the closest hit across targets needs no further comparison.
+            kernel_cast_ray(
+                envs_idx,
+                max_range=max_range if closest_hit is None else closest_hit.distance,
+                rays_start=rays_origin,
+                ray_direction=ray_direction,
+                target=target,
+            )
 
-        kernel_cast_ray(
-            self.solver.fixed_verts_state,
-            self.solver.free_verts_state,
-            self.solver.verts_info,
-            self.solver.faces_info,
-            self.bvh.nodes,
-            self.bvh.morton_codes,
-            np.ascontiguousarray(ray_origin, dtype=gs.np_float),
-            np.ascontiguousarray(ray_direction, dtype=gs.np_float),
-            max_range,
-            envs_idx if envs_idx is not None else self.envs_idx,
-            self.solver._rigid_global_info,
-            self.result,
-            gs.EPS,
-        )
+            # A no-hit env holds +inf, so argmin lands on the closest hitting env; geom_idx then rejects the
+            # all-inf case, which would otherwise report env 0 as a hit.
+            distances = qd_to_torch(target.hits.distance, copy=None)
+            winner = int(distances.argmin())
+            geom_idx = int(qd_to_numpy(target.hits.geom_idx, row_mask=winner, keepdim=False))
+            if geom_idx < 0:
+                continue
 
-        # Reduce per-env hits to the closest one. Distance is +inf for envs that didn't hit, so argmin alone
-        # picks the closest hitting env; geom_idx then confirms the winner actually hit (argmin on all-inf
-        # would otherwise return env 0).
-        distances = qd_to_torch(self.result.distance, copy=None)
-        winner = int(distances.argmin())
-        geom_idx = int(qd_to_numpy(self.result.geom_idx, row_mask=winner, keepdim=False))
-        if geom_idx < 0:
-            self.last_hit_env_idx = None
-            return None
+            distance = float(distances[winner])
+            position = qd_to_numpy(target.hits.hit_point, row_mask=winner, keepdim=False, transpose=True)
+            position = position + self.scene.envs_offset[winner]
+            # The normal escapes into the returned hit, which outlives the lock, while the next cast rewrites its buffer
+            normal = qd_to_numpy(target.hits.normal, row_mask=winner, keepdim=False, transpose=True, copy=True)
+            # The mesh hit names its geom by its segmentation keys (see GeomKey)
+            geom = None
+            if 0 <= geom_idx < len(target.meshes_seg_keys) and target.meshes_seg_keys[geom_idx] is not None:
+                geom_key = target.meshes_seg_keys[geom_idx].geom
+                solver = self.scene.entities[geom_key.entity].solver
+                geom = (solver.vgeoms if target.is_visual else solver.geoms)[geom_key.geom]
 
-        distance = float(distances[winner])
-        position = qd_to_numpy(self.result.hit_point, row_mask=winner, keepdim=False, transpose=True)
-        normal = qd_to_numpy(self.result.normal, row_mask=winner, keepdim=False, transpose=True)
-        geom = self.solver.geoms[geom_idx] if 0 <= geom_idx < len(self.solver.geoms) else None
-
-        self.last_hit_env_idx = winner if self.scene.n_envs > 0 else None
-        return RayHit(distance, position, normal, geom)
+            closest_hit = RayHit(distance, position, normal, geom, winner if self.scene.n_envs > 0 else None)
+        return closest_hit
 
 
 class RaycasterViewerPlugin(ViewerPlugin):
     """
     Base viewer plugins using mouse raycast
+
+    Parameters
+    ----------
+    use_visual_geom : bool, optional
+        Cast against the visual meshes rather than the collision meshes, so picking follows what is drawn on screen and
+        reaches entities carrying visual geometry alone. The cost is re-scanning every visual triangle on each step,
+        several times the price of the collision meshes on detailed geometry, and the geometry reported back is the
+        visual one, which the physics ignores. Only entities whose spec sets use_visual_raycasting=True are visible
+        to the cast. Default is False.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, use_visual_geom: bool = False) -> None:
         super().__init__()
+        self.use_visual_geom = use_visual_geom
         self._raycaster: "Raycaster | None" = None
 
     def build(self, viewer, camera: "Node", scene: "Scene"):
         super().build(viewer, camera, scene)
 
-        self._raycaster = Raycaster(self.scene)
+        self._raycaster = Raycaster(self.scene, self.use_visual_geom)
 
     @override
     def update_on_sim_step(self) -> None:

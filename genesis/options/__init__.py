@@ -1,39 +1,56 @@
 from .misc import CoacdOptions, FoamOptions
+from .patches import Geom, Vertex, VGeom
 from .profiling import ProfilingOptions
+from .scene import SceneOptions
 from .solvers import (
-    KinematicOptions,
     BaseCouplerOptions,
     FEMOptions,
+    FEMVisOptions,
     IPCCouplerOptions,
+    KinematicOptions,
+    KinematicVisOptions,
     LegacyCouplerOptions,
     MPMOptions,
+    MPMVisOptions,
+    ParticleVisOptions,
     PBDOptions,
+    PBDVisOptions,
     RigidOptions,
+    RigidVisOptions,
     SAPCouplerOptions,
-    SFOptions,
     SimOptions,
     SPHOptions,
-    ToolOptions,
 )
-from .vis import ViewerOptions, VisOptions
+from .vis import EntityVisOptions, FisheyeLens, ThinLens, ViewerOptions, VisOptions
 
 __all__ = [
-    "KinematicOptions",
     "BaseCouplerOptions",
     "CoacdOptions",
+    "EntityVisOptions",
     "FEMOptions",
+    "FEMVisOptions",
     "FoamOptions",
+    "Geom",
     "IPCCouplerOptions",
+    "KinematicOptions",
+    "KinematicVisOptions",
     "LegacyCouplerOptions",
     "MPMOptions",
+    "MPMVisOptions",
+    "ParticleVisOptions",
     "PBDOptions",
+    "PBDVisOptions",
     "ProfilingOptions",
     "RigidOptions",
+    "RigidVisOptions",
     "SAPCouplerOptions",
-    "SFOptions",
+    "SceneOptions",
     "SimOptions",
     "SPHOptions",
-    "ToolOptions",
+    "ThinLens",
+    "FisheyeLens",
+    "Vertex",
+    "VGeom",
     "ViewerOptions",
     "VisOptions",
 ]

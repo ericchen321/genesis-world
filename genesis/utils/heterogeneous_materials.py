@@ -11,10 +11,16 @@ import genesis as gs
 
 @dataclass(frozen=True)
 class HeterogeneousMaterial:
+    """Load elastic coefficients and density from named arrays in a per-tetrahedron NPZ file."""
+
     file: str | PathLike
     e_nu_key: str = "tet_E_nu"
     density_key: str = "tet_density"
     labels_key: str = "tet_part_labels"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.file, PathLike):
+            object.__setattr__(self, "file", str(self.file))
 
 
 @dataclass(frozen=True)
@@ -30,12 +36,18 @@ class HeterogeneousMaterialData:
 
 @dataclass(frozen=True)
 class SurfaceHeterogeneousMaterial:
+    """Load shell material coefficients from named arrays in a per-triangle NPZ file."""
+
     file: str | PathLike
     e_nu_key: str = "tri_E_nu"
     density_key: str = "tri_density"
     thickness_key: str = "tri_thickness"
     area_density_key: str = "tri_area_density"
     labels_key: str = "tri_part_labels"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.file, PathLike):
+            object.__setattr__(self, "file", str(self.file))
 
 
 @dataclass(frozen=True)
@@ -358,11 +370,16 @@ def load_surface_heterogeneous_material(
 
 
 def load_obj_triangle_faces(mesh_file: str | PathLike) -> np.ndarray:
+    return load_obj_triangle_mesh(mesh_file)[1]
+
+
+def load_obj_triangle_mesh(mesh_file: str | PathLike) -> tuple[np.ndarray, np.ndarray]:
+    """Return the source positions and triangle indices in authored OBJ file order."""
     if not isinstance(mesh_file, (str, PathLike)):
         gs.raise_exception("Surface mesh path must be a filesystem path.")
 
     mesh_path = Path(mesh_file)
-    vertex_count = 0
+    vertices = []
     face_records: list[tuple[int, int, list[str]]] = []
     with open(mesh_path, encoding="utf-8") as file:
         for line_number, raw_line in enumerate(file, start=1):
@@ -371,9 +388,14 @@ def load_obj_triangle_faces(mesh_file: str | PathLike) -> np.ndarray:
                 continue
             tokens = line.split()
             if tokens[0] == "v":
-                vertex_count += 1
+                try:
+                    vertices.append([float(value) for value in tokens[1:4]])
+                except ValueError:
+                    _raise_surface(mesh_path, f"OBJ vertex on line {line_number} has invalid coordinates")
+                if len(vertices[-1]) != 3:
+                    _raise_surface(mesh_path, f"OBJ vertex on line {line_number} has fewer than three coordinates")
             elif tokens[0] == "f":
-                face_records.append((line_number, vertex_count, tokens[1:]))
+                face_records.append((line_number, len(vertices), tokens[1:]))
 
     faces = []
     for line_number, face_vertex_count, tokens in face_records:
@@ -400,7 +422,7 @@ def load_obj_triangle_faces(mesh_file: str | PathLike) -> np.ndarray:
             face.append(zero_based)
         faces.append(face)
 
-    return np.asarray(faces, dtype=_int_dtype()).reshape((-1, 3))
+    return np.asarray(vertices, dtype=np.float64).reshape((-1, 3)), np.asarray(faces, dtype=_int_dtype()).reshape((-1, 3))
 
 
 def validate_surface_mesh_material_contract(

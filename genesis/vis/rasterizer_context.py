@@ -1,67 +1,61 @@
-import math
-import time
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
+
+from OpenGL.GL import GL_HALF_FLOAT, GL_TEXTURE_2D_ARRAY, GL_UNSIGNED_BYTE
 import trimesh
 
 import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.mesh as mu
-import genesis.utils.particle as pu
+from genesis.constants import TEXTURE_MAP_TYPE
+from genesis.engine.render_context import (
+    Arrows,
+    DynamicMesh,
+    Frames,
+    Lines,
+    Points,
+    SegmentationKeys,
+    Shape,
+    StaticMeshBatch,
+    TextureVariants,
+)
+from genesis.engine.state_change import StateChange, Subscriber, Tracker
 from genesis.ext import pyrender
+from genesis.ext.pyrender.constants import MAX_N_LIGHTS
 from genesis.ext.pyrender.jit_render import JITRenderer
-from genesis.utils.misc import tensor_to_array, qd_to_numpy
-
-PART_SEGMENTATION_CONTEXT_EDGE_RADIUS = 0.004
-PART_SHADED_METALLIC = 0.0
-PART_SHADED_ROUGHNESS = 0.65
-PART_SHADED_CREASE_DEGREES = 50.0
+from genesis.typing import IndexType
+from genesis.utils.misc import BuildableMixin, tensor_to_array
 
 
-def _crease_surface_corner_normals(vertices, triangles):
-    face_normals = np.cross(
-        vertices[triangles[:, 1]] - vertices[triangles[:, 0]],
-        vertices[triangles[:, 2]] - vertices[triangles[:, 0]],
+# Magnitude beyond which a transform entry marks a pose that blew up, which the drawn node then stops following
+POSE_MAX_ABS = 1e20
+
+# The levels of 'VisOptions.segmentation_level', in the order of the keys of SegmentationKeys
+SEGMENTATION_LEVELS = ("entity", "link", "geom")
+
+
+class _MaterialFactors(NamedTuple):
+    metallic_factor: float = 0.0
+    roughness_factor: float = 1.0
+    base_color_factor: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    transmission_factor: float = 0.0
+    ior: float | None = None
+
+
+def _get_material_factors(surface: "gs.surfaces.Surface | None") -> _MaterialFactors:
+    # A mesh drawn without a surface (a marker, a debug geometry) takes the factors of the default surface
+    if surface is None:
+        return _MaterialFactors()
+    return _MaterialFactors(
+        surface.metallic_factor,
+        surface.roughness_factor,
+        surface.base_color_factor,
+        surface.transmission_factor,
+        surface.ior,
     )
-    lengths = np.linalg.norm(face_normals, axis=1)
-    unit_face_normals = np.zeros_like(face_normals, dtype=np.float32)
-    unit_face_normals[lengths > 0] = face_normals[lengths > 0] / lengths[lengths > 0, None]
-    incident_faces = [[] for _ in range(len(vertices))]
-    for face_index, face in enumerate(triangles):
-        for vertex_index in face:
-            incident_faces[int(vertex_index)].append(face_index)
-    crease_cosine = math.cos(math.radians(PART_SHADED_CREASE_DEGREES))
-    corner_normals = np.empty((len(triangles), 3, 3), dtype=np.float32)
-    for face_index, face in enumerate(triangles):
-        reference = unit_face_normals[face_index]
-        for corner_index, vertex_index in enumerate(face):
-            candidates = np.asarray(incident_faces[int(vertex_index)], dtype=np.int64)
-            smooth_faces = candidates[(unit_face_normals[candidates] @ reference) >= crease_cosine]
-            normal = np.sum(face_normals[smooth_faces], axis=0)
-            normal_length = float(np.linalg.norm(normal))
-            corner_normals[face_index, corner_index] = normal / normal_length if normal_length > 0 else reference
-    return corner_normals
-
-
-def _part_segmentation_wireframe_box_mesh(bounds):
-    bounds = np.asarray(bounds, dtype=np.float32)
-    center = (bounds[0] + bounds[1]) * 0.5
-    size = bounds[1] - bounds[0]
-    edge_meshes = []
-    for axis in range(3):
-        transverse_axes = [index for index in range(3) if index != axis]
-        for side_0 in (0, 1):
-            for side_1 in (0, 1):
-                edge_center = center.copy()
-                edge_center[transverse_axes[0]] = bounds[side_0, transverse_axes[0]]
-                edge_center[transverse_axes[1]] = bounds[side_1, transverse_axes[1]]
-                edge_extents = np.full(3, 2.0 * PART_SEGMENTATION_CONTEXT_EDGE_RADIUS, dtype=np.float32)
-                edge_extents[axis] = max(float(size[axis]), 2.0 * PART_SEGMENTATION_CONTEXT_EDGE_RADIUS)
-                edge = trimesh.creation.box(extents=edge_extents)
-                edge.apply_translation(edge_center)
-                edge_meshes.append(edge)
-    return trimesh.util.concatenate(edge_meshes)
 
 
 class SegmentationColorMap:
@@ -70,80 +64,112 @@ class SegmentationColorMap:
         self.to_torch = to_torch
         self.idxc_map = {0: -1}
         self.key_map = {-1: 0}
-        self._next_idxc = 1
         self.idxc_to_color = None
 
     def seg_key_to_idxc(self, seg_key):
-        seg_idxc = self.key_map.get(seg_key)
-        if seg_idxc is None:
-            seg_idxc = self._next_idxc
-            self._next_idxc += 1
-            self.key_map[seg_key] = seg_idxc
+        seg_idxc = self.key_map.setdefault(seg_key, len(self.key_map))
         self.idxc_map[seg_idxc] = seg_key
-        return seg_idxc
-
-    def remove_seg_key(self, seg_key):
-        seg_idxc = self.key_map.pop(seg_key, None)
-        if seg_idxc is not None:
-            self.idxc_map.pop(seg_idxc, None)
         return seg_idxc
 
     def seg_idxc_to_key(self, seg_idxc):
         return self.idxc_map[seg_idxc]
 
     def colorize_seg_idxc_arr(self, seg_idxc_arr):
+        self.generate_seg_colors()
         return self.idxc_to_color[seg_idxc_arr]
 
     def generate_seg_colors(self):
+        """Generate the colors of the keys registered since the latest generation, keeping the colors generated before.
+
+        The keys of each generation take evenly spaced hues shuffled among them, the background staying black, so that
+        the colors of the keys registered first do not depend on the keys registered after them.
+        """
         # seg_key: same as entity/link/geom's idx
         # seg_idxc: segmentation index of objects
         # seg_idxc_rgb: colorized seg_idxc internally used by renderer
+        n_colored = 0 if self.idxc_to_color is None else len(self.idxc_to_color)
+        num_keys = len(self.key_map) - n_colored
+        if num_keys == 0:
+            return
 
         # Evenly spaced hues
-        num_keys = max(self.idxc_map, default=0) + 1
         hues = np.linspace(0.0, 1.0, num_keys, endpoint=False)
-        rng = np.random.default_rng(seed=self.seed)
+        rng = np.random.default_rng(seed=self.seed + n_colored)
         rng.shuffle(hues)
 
-        # Fixed saturation/value
-        s, v = 0.8, 0.95
-
-        # HSV to RGB conversion
-        rgb = np.zeros((num_keys, 3), dtype=np.float32)
-        i = (hues * 6).astype(np.int32)
-        f = hues * 6 - i
-        p = v * (1 - s)
-        q = v * (1 - f * s)
-        t = v * (1 - (1 - f) * s)
-        for k in range(1, num_keys):  # Skip first color to enforce black background
-            match i[k] % 6:
-                case 0:
-                    rgb[k] = (v, t[k], p)
-                case 1:
-                    rgb[k] = (q[k], v, p)
-                case 2:
-                    rgb[k] = (p, v, t[k])
-                case 3:
-                    rgb[k] = (p, q[k], v)
-                case 4:
-                    rgb[k] = (t[k], p, v)
-                case 5:
-                    rgb[k] = (v, p, q[k])
+        rgb = mu.hsv_to_rgb(hues, saturation=0.8, value=0.95)
+        # The first color of the first generation is the black background
+        if n_colored == 0:
+            rgb[0] = 0.0
         rgb = mu.color_f32_to_u8(rgb)
 
         # Store the generated map
         if self.to_torch:
-            self.idxc_to_color = torch.from_numpy(rgb).to(device=gs.device)
+            rgb = torch.from_numpy(rgb).to(device=gs.device)
+            self.idxc_to_color = rgb if self.idxc_to_color is None else torch.cat((self.idxc_to_color, rgb))
         else:
-            self.idxc_to_color = rgb
+            self.idxc_to_color = rgb if self.idxc_to_color is None else np.concatenate((self.idxc_to_color, rgb))
 
 
-class RasterizerContext:
+class TextureBinding(NamedTuple):
+    """The texture array a dynamic texture of a mesh is drawn from, and the primitives drawing the mesh."""
+
+    texture: TextureVariants
+    texture_array: "pyrender.Texture"
+    """The array holding the image of each variant, then that of the batched variant in each rendered environment."""
+    primitives: list["pyrender.Primitive"]
+    tracker: Tracker
+    """The writes and resets of the texture since its images and layers were last drawn (see 'TextureVariants')."""
+
+
+@dataclass(eq=False)
+class RowsSelection:
+    """The rows of the shapes of some environments holding a rendered environment, and the position of that
+    environment among the rendered ones, which every read of these shapes gathers."""
+
+    rows: "np.ndarray | slice"
+    envs_pos: np.ndarray
+    # Whether the rows are the rendered environments in order
+    is_all_rendered: bool
+    # Whether the shapes hold a single row drawn once where it stands (see 'Shape.is_shared')
+    is_shared: bool = False
+
+
+@dataclass(eq=False)
+class ShapeNodes:
+    """The nodes drawing a shape of the render context, and what updating them reads (see 'RasterizerContext')."""
+
+    nodes: list["pyrender.Node | None"]
+    # Whether the shape is a marker, which the debug views alone draw and which takes no part in segmentation
+    is_marker: bool
+    # The rows of the shape the nodes draw, shared by the shapes of the same environments
+    selection: RowsSelection
+    # The refreshes of the arrays of the shape and the changes of the reads holding its parts, since the nodes were last
+    # synced (see 'RenderContext.track').
+    refreshes_tracker: Tracker
+    reads_tracker: Tracker
+    # Whether its scoped context refreshed the shape since its nodes were last updated, while no view drew it
+    is_refreshed: bool = False
+    # The meshes of a StaticMeshBatch posed per rendered environment: their positions in the batch, their pyrender
+    # meshes and primitives, and the positions among them of the floors.
+    meshes_posed: np.ndarray | None = None
+    meshes: list["pyrender.Mesh"] | None = None
+    primitives: list["pyrender.Primitive"] | None = None
+    floors_idx: list[int] | None = None
+    # The tetrahedra drawing the particles of a Points shape drawn as such
+    tets_mesh: trimesh.Trimesh | None = None
+    # The rows of a DynamicMesh shape drawn, a change of which makes its nodes anew
+    rows_shown: np.ndarray | None = None
+    # The views drawing each node (see 'pyrender.ViewFlags')
+    nodes_views: np.ndarray | None = None
+    # The texture arrays the dynamic textures of the meshes of the shape are drawn from
+    textures: list[TextureBinding] = field(default_factory=list)
+
+
+class RasterizerContext(BuildableMixin):
     def __init__(self, options):
         self.show_world_frame = options.show_world_frame
         self.world_frame_size = options.world_frame_size
-        self.show_link_frame = options.show_link_frame
-        self.link_frame_size = options.link_frame_size
         self.show_cameras = options.show_cameras
         self.shadow = options.shadow
         self.plane_reflection = options.plane_reflection
@@ -151,54 +177,31 @@ class RasterizerContext:
         self.background_color = options.background_color
         self.segmentation_level = options.segmentation_level
         self.lights = options.lights
-        self.visualize_mpm_boundary = options.visualize_mpm_boundary
-        self.visualize_sph_boundary = options.visualize_sph_boundary
-        self.visualize_pbd_boundary = options.visualize_pbd_boundary
         self.particle_size_scale = options.particle_size_scale
-        self.contact_force_scale = options.contact_force_scale
         self.render_particle_as = options.render_particle_as
         self.rendered_envs_idx = list(options.rendered_envs_idx) if options.rendered_envs_idx is not None else None
-        self.env_separate_rigid = options.env_separate_rigid
+        self.split_envs = options.split_envs
+        # The step of the latest sync (see 'update')
+        self._t = -1
 
         # nodes
         self.world_frame_node = None
-        self.link_frame_node = None
-        self.link_frame_nodes = dict()
         self.frustum_nodes = dict()  # nodes camera frustums
-        self.rigid_nodes = dict()
-        # (env_idx, geom.uid) -> per-env pyrender node for kinematic entities currently driven by set_vverts
-        self.vverts_nodes = dict()
-        self._per_env_vverts_entity_uids: set = set()
-        self.static_nodes = dict()  # used across all frames
-        self._fem_surface_vertex_indices = dict()
-        self._fem_surface_triangles = dict()
-        self._part_segmentation_vertex_indices = dict()
-        self._part_shaded_corner_indices = dict()
-        self.part_segmentation_nodes = dict()
-        self.part_shaded_overlay_nodes = set()
-        self.part_segmentation_context_nodes = dict()
-        self._part_segmentation_context_vertex_counts = dict()
-        self._part_segmentation_context_colors = dict()
-        self._part_segmentation_context_seg_keys = dict()
-        self.last_part_segmentation_context_update = {}
-        self.part_segmentation_indexed_counts = dict()
-        self.segmentation_only_nodes = set()
-        self.rgb_only_nodes = set()
-        self.part_segmentation_palette_by_idxc = {}
-        self.last_part_segmentation_update = {}
-        self.last_render_update_stats = {}
-        self.dynamic_nodes = dict()  # nodes that live within single frame
-        self.external_nodes = dict()  # nodes added by external user
+        # The nodes drawing each shape of the render context, and the rows of the shapes of each selection of
+        # environments (see '_sync_shapes').
+        self._shapes_nodes: dict[Shape, ShapeNodes] = {}
+        self._rows_envs: dict[tuple[int, ...], RowsSelection] = {}
+        # Whether each view drawn from the context is a debug view (see 'add_view')
+        self._views: dict[Any, bool] = {}
+        # The nodes drawing the meshes and particles of each part of the scene, by its segmentation keys, and the keys
+        # of each such node.
+        self.nodes_by_seg_keys: dict[SegmentationKeys, list["pyrender.Node"]] = {}
+        self._nodes_seg_keys: dict["pyrender.Node", SegmentationKeys] = {}
         self.seg_node_map = dict()
         self.seg_color_map = SegmentationColorMap()
 
-        self.init_meshes()
-
-    def init_meshes(self):
         self.world_frame_shown = False
-        self.link_frame_shown = False
         self.camera_frustum_shown = False
-
         self.world_frame_mesh = mu.create_frame(
             origin_radius=0.012,
             axis_radius=0.005,
@@ -207,171 +210,86 @@ class RasterizerContext:
             head_length=0.03,
         )
 
-        self.link_frame_mesh = trimesh.creation.axis(origin_size=0.03, axis_radius=0.025, axis_length=1.0)
-        self.link_frame_mesh.visual.face_colors[:, :3] = (0.7 * self.link_frame_mesh.visual.face_colors[:, :3]).astype(
-            int
-        )
-        self.link_frame_mesh.vertices *= self.link_frame_size
-
+    @gs.assert_unbuilt
     def build(self, scene):
         self.scene = scene
         self.sim = scene.sim
         self.visualizer = scene.visualizer
 
         # Update visuals at this point avoids nasty visual artifacts during Scene build
-        self.visualizer.update_visual_states()
+        self.visualizer.update_cameras()
 
         if self.rendered_envs_idx is None:
-            self.rendered_envs_idx = list(range(self.sim._B))
+            self.rendered_envs_idx = list(range(max(self.scene.n_envs, 1)))
+        # The position of each rendered environment among them
+        self._rendered_envs_pos = {i_b: i_r for i_r, i_b in enumerate(self.rendered_envs_idx)}
+        # The rendered environments on the device, which select the images of the dynamic textures they show
+        self._rendered_envs_t = torch.tensor(self.rendered_envs_idx, dtype=gs.tc_int, device=gs.device)
 
         # pyrender scene
         self._scene = pyrender.Scene(
-            ambient_light=self.ambient_light,
-            bg_color=self.background_color,
-            n_envs=len(self.rendered_envs_idx),
+            ambient_light=self.ambient_light, bg_color=self.background_color, n_envs=len(self.rendered_envs_idx)
         )
 
-        self.jit = JITRenderer(self._scene, [], [])
+        self.jit = JITRenderer(self._scene, self.scene.envs_offset[self.rendered_envs_idx])
 
         self.on_lights()
 
         if self.show_world_frame:
             self.on_world_frame()
-        if self.show_link_frame:
-            self.on_link_frame()
         if self.show_cameras:
             self.on_camera_frustum()
 
-        self.on_tool()
-        self.on_rigid()
-        self.on_mpm()
-        self.on_sph()
-        self.on_pbd()
-        self.on_fem()
+        # A change of the render context outside a step, such as a write of the appearance of an entity, shows at the
+        # next sync, which a sync between two steps skips otherwise (see 'update').
+        def on_change(change: StateChange, **indices: IndexType | None) -> None:
+            self._t = -1
 
-        # segmentation mapping
-        self.seg_color_map.generate_seg_colors()
+        self.sim.render_context.subscribe(Subscriber(to=frozenset(StateChange), callback=on_change))
+
+        # The nodes are made at the first update, once the views drawn from the context are known (see 'add_view')
+        self._is_built = True
 
     def destroy(self):
-        self.clear_dynamic_nodes(only_outdated=False)
-
-        for node_registry in (
-            self.link_frame_nodes,
-            self.frustum_nodes,
-            self.rigid_nodes,
-            self.vverts_nodes,
-            self.static_nodes,
-            self.external_nodes,
-            self.part_segmentation_nodes,
-            self.part_segmentation_context_nodes,
-        ):
-            for external_node in node_registry.values():
-                self.remove_node(external_node)
-            node_registry.clear()
-        self._per_env_vverts_entity_uids.clear()
-        self._fem_surface_vertex_indices.clear()
-        self._fem_surface_triangles.clear()
-        self._part_segmentation_vertex_indices.clear()
-        self._part_shaded_corner_indices.clear()
-        self.part_segmentation_nodes.clear()
-        self.part_shaded_overlay_nodes.clear()
-        self.part_segmentation_context_nodes.clear()
-        self._part_segmentation_context_vertex_counts.clear()
-        self._part_segmentation_context_colors.clear()
-        self._part_segmentation_context_seg_keys.clear()
-        self.last_part_segmentation_context_update.clear()
-        self.part_segmentation_indexed_counts.clear()
-        self.segmentation_only_nodes.clear()
-        self.rgb_only_nodes.clear()
-        self.part_segmentation_palette_by_idxc.clear()
+        self._is_built = False
+        for shape in tuple(self._shapes_nodes):
+            self._remove_shape_nodes(shape)
+        for node in self.frustum_nodes.values():
+            self.remove_node(node)
+        self.frustum_nodes.clear()
+        self.nodes_by_seg_keys.clear()
+        self._nodes_seg_keys.clear()
+        self._views.clear()
+        self._rows_envs.clear()
 
     def reset(self):
+        """Sync the nodes at the next update, whatever the step it is called at."""
         self._t = -1
 
+    def add_view(self, view: Any, is_debug: bool) -> None:
+        """Record a view drawn from the context, the camera or the viewer, and whether it is a debug view.
+
+        A debug view draws the markers and the scene as the debug read of the render context holds it, the other views
+        the scene as it looks (see 'RenderContext.get_shapes'). The nodes of the reads and of the markers some view asks
+        for exist from the next sync on, each drawn by the views it is meant for (see 'pyrender.ViewFlags').
+        """
+        self._views[view] = is_debug
+        self.reset()
+
+    def remove_view(self, view: Any) -> None:
+        """Forget a view recorded by 'add_view'."""
+        self._views.pop(view, None)
+
     def add_node(self, obj, **kwargs):
-        with self.scene._visualizer.viewer_lock:
+        with self.scene.visualizer.viewer_lock:
             return self._scene.add(obj, **kwargs)
 
     def remove_node(self, node):
-        if self.scene._visualizer is None:
+        if self.scene.visualizer is None:
             self._scene.remove_node(node)
         else:
-            with self.scene._visualizer.viewer_lock:
+            with self.scene.visualizer.viewer_lock:
                 self._scene.remove_node(node)
-
-    def _get_geom_active_envs_idx(self, geom, rendered_envs_idx):
-        """Get the intersection of geom.active_envs_idx (for heterogeneous sim) and rendered_envs_idx.
-
-        For heterogeneous simulation, each geom is only active in certain environments.
-        This returns the environments where the geom should actually be rendered.
-        """
-        geom_active_envs_idx = geom.active_envs_idx
-        if geom_active_envs_idx is not None:
-            return np.intersect1d(geom_active_envs_idx, rendered_envs_idx)
-        return rendered_envs_idx
-
-    def add_rigid_node(self, geom, obj, **kwargs):
-        rigid_node = self.add_node(obj, **kwargs)
-        self.rigid_nodes[geom.uid] = rigid_node
-
-        # create segemtation id
-        if self.segmentation_level == "geom":
-            seg_key = (geom.entity.idx, geom.link.idx, geom.idx)
-        elif self.segmentation_level == "link":
-            seg_key = (geom.entity.idx, geom.link.idx)
-        elif self.segmentation_level == "entity":
-            seg_key = geom.entity.idx
-        else:
-            gs.raise_exception(f"Unsupported segmentation level: {self.segmentation_level}")
-        self.create_node_seg(seg_key, rigid_node)
-
-    def add_static_node(self, entity, obj, i_b, **kwargs):
-        static_node = self.add_node(obj, **kwargs)
-        self.static_nodes[(i_b, entity.uid)] = static_node
-        self.create_node_seg(entity.idx, static_node)
-
-    def add_dynamic_node(self, entity, obj, **kwargs):
-        if obj:
-            dynamic_node = self.add_node(obj, **kwargs)
-            self.dynamic_nodes.setdefault(self.scene._t, []).append(dynamic_node)
-        else:
-            dynamic_node = None
-        if entity:
-            self.create_node_seg(entity.idx, dynamic_node)
-
-    def add_external_node(self, obj, **kwargs):
-        # Check if the node has a valid name
-        if not hasattr(obj, "name") or not obj.name:
-            gs.raise_exception("Node must have a valid 'name' attribute.")
-
-        # Check if the name is already in use
-        if obj.name in self.external_nodes:
-            gs.raise_exception(f"A node with the name '{obj.name}' already exists.")
-
-        self.external_nodes[obj.name] = self.add_node(obj, **kwargs)
-
-    def mark_part_shaded_overlay(self, obj):
-        self.part_shaded_overlay_nodes.add(self.external_nodes[obj.name])
-
-    def clear_dynamic_nodes(self, only_outdated: bool = True):
-        for t in tuple(self.dynamic_nodes.keys()):
-            if not only_outdated or t < self.scene._t:
-                for dynamic_node in self.dynamic_nodes.pop(t):
-                    self.remove_node_seg(dynamic_node)
-                    self.remove_node(dynamic_node)
-
-    def clear_external_node(self, node):
-        if node.name in self.external_nodes:
-            scene_node = self.external_nodes[node.name]
-            self.part_shaded_overlay_nodes.discard(scene_node)
-            self.remove_node(scene_node)
-            del self.external_nodes[node.name]
-
-    def clear_external_nodes(self):
-        for external_node in self.external_nodes.values():
-            self.remove_node(external_node)
-        self.external_nodes.clear()
-        self.part_shaded_overlay_nodes.clear()
 
     def set_node_pose(self, node, pose):
         self._scene.set_pose(node, pose)
@@ -385,8 +303,7 @@ class RasterizerContext:
             for camera in self.cameras:
                 self.frustum_nodes[camera.uid] = self.add_node(
                     pyrender.Mesh.from_trimesh(
-                        mu.create_camera_frustum(camera, color=(1.0, 1.0, 1.0, 0.3)),
-                        smooth=False,
+                        mu.create_camera_frustum(camera, color=(1.0, 1.0, 1.0, 0.3)), smooth=False
                     )
                 )
             self.camera_frustum_shown = True
@@ -410,96 +327,606 @@ class RasterizerContext:
             self.world_frame_node = None
             self.world_frame_shown = False
 
-    def _link_frame_T(self, solver):
-        """World-space 4x4 transforms for every (env, link) of solver, flattened in env-major, link-minor order."""
-        pos = qd_to_numpy(solver.links_state.pos, self.rendered_envs_idx, transpose=True, copy=True)
-        quat = qd_to_numpy(solver.links_state.quat, self.rendered_envs_idx, transpose=True)
-        pos += self.scene.envs_offset[self.rendered_envs_idx, None]
-        return gu.trans_quat_to_T(pos.reshape(-1, 3), quat.reshape(-1, 4))
+    def _sync_shapes(self) -> None:
+        """Sync the nodes with the shapes and the markers of the render context in the rendered environments (see
+        'RenderContext.get_shapes').
 
-    def on_link_frame(self):
-        if not self.link_frame_shown:
-            if self.env_separate_rigid:
-                for solver in self._rigid_solvers():
-                    all_T = self._link_frame_T(solver)
-                    n_links = len(solver.links)
-                    for i, link in enumerate(solver.links):
-                        mesh = pyrender.Mesh.from_trimesh(
-                            mesh=self.link_frame_mesh,
-                            poses=all_T[i::n_links],
-                            env_shared=False,
-                            is_marker=True,
-                        )
-                        self.link_frame_nodes[link.uid] = self.add_node(mesh)
-            else:
-                all_T_parts = [self._link_frame_T(solver) for solver in self._rigid_solvers()]
-                if all_T_parts:
-                    mesh = pyrender.Mesh.from_trimesh(
-                        mesh=self.link_frame_mesh,
-                        poses=np.concatenate(all_T_parts, axis=0),
-                        is_marker=True,
+        The read of the scene as it looks is made when some view draws it, and the debug read and the markers when some
+        debug view draws them. Without view, the scene as it looks is drawn. A shape returned again keeps its nodes,
+        updated once its scoped context refreshed it or changed the reads holding its parts, a new one gets nodes of its
+        own, and the nodes of a shape the context no longer returns are removed. The nodes of a shape no view draws,
+        such as a debug representation the debug state hides, are made and updated once some view draws it, and kept
+        as it is hidden again.
+        """
+        context = self.sim.render_context
+        views_is_debug = tuple(self._views.values()) or (False,)
+        has_normal_view, has_debug_view = not all(views_is_debug), any(views_is_debug)
+        shapes: dict[Shape, None] = {}
+        markers: tuple[Shape, ...] = ()
+        if has_normal_view:
+            shapes.update(dict.fromkeys(context.get_shapes(self.rendered_envs_idx, debug=False)))
+        if has_debug_view:
+            shapes.update(dict.fromkeys(context.get_shapes(self.rendered_envs_idx, debug=True)))
+            markers = context.get_markers(self.rendered_envs_idx)
+            shapes.update(dict.fromkeys(markers))
+        for shape in tuple(self._shapes_nodes):
+            if shape not in shapes:
+                self._remove_shape_nodes(shape)
+        markers = set(markers)
+        arrays_host: dict[tuple, np.ndarray] = {}
+        for shape in shapes:
+            reads = shape.reads
+            is_drawn = reads is None or has_normal_view and reads.normal.any() or has_debug_view and reads.debug.any()
+            shape_nodes = self._shapes_nodes.get(shape)
+            if shape_nodes is None:
+                if not is_drawn:
+                    continue
+                # The segmentation keys of the debug read alone take colors of their own, after those of the scene as it
+                # looks, whose colors then stay those of a scene without debug view (see 'generate_seg_colors').
+                if shape.reads is not None and not shape.reads.normal.any():
+                    self.seg_color_map.generate_seg_colors()
+                # The shapes of the same environments share their rows, which the reads of a sync are keyed on
+                selection = self._rows_envs.get(None if shape.is_shared else shape.envs)
+                if selection is None and shape.is_shared:
+                    selection = self._rows_envs[None] = RowsSelection(
+                        slice(None), np.zeros(1, dtype=gs.np_int), is_all_rendered=True, is_shared=True
                     )
-                    self.link_frame_node = self.add_node(mesh)
-            self.link_frame_shown = True
+                elif selection is None:
+                    envs_pos = np.array([self._rendered_envs_pos.get(i_b, -1) for i_b in shape.envs], dtype=gs.np_int)
+                    rows = np.flatnonzero(envs_pos >= 0)
+                    envs_pos = envs_pos[rows]
+                    if len(rows) == len(shape.envs):
+                        rows = slice(None)
+                    is_all_rendered = np.array_equal(envs_pos, np.arange(len(self.rendered_envs_idx)))
+                    selection = self._rows_envs[shape.envs] = RowsSelection(rows, envs_pos, is_all_rendered)
+                shape_nodes = ShapeNodes(
+                    nodes=[],
+                    is_marker=shape in markers,
+                    selection=selection,
+                    refreshes_tracker=context.track(shape, StateChange.GEOMETRY),
+                    reads_tracker=context.track(shape, StateChange.VISUAL),
+                )
+                # The nodes are made from the shape as it stands
+                shape_nodes.refreshes_tracker.pull()
+                shape_nodes.reads_tracker.pull()
+                self._sync_shape_nodes(shape, shape_nodes, arrays_host)
+                self._shapes_nodes[shape] = shape_nodes
+                continue
+            # The nodes of a shape no view draws are updated once some view draws it
+            if shape_nodes.refreshes_tracker.pull() is not None:
+                shape_nodes.is_refreshed = True
+            if shape_nodes.is_refreshed and is_drawn:
+                self._sync_shape_nodes(shape, shape_nodes, arrays_host)
+                shape_nodes.is_refreshed = False
+            if shape_nodes.reads_tracker.pull() is not None:
+                self._set_nodes_views(shape, shape_nodes)
+            for binding in shape_nodes.textures:
+                self._update_texture(binding)
 
-    def off_link_frame(self):
-        if self.link_frame_shown:
-            if self.env_separate_rigid:
-                for node in self.link_frame_nodes.values():
-                    self.remove_node(node)
-                self.link_frame_nodes.clear()
-            elif self.link_frame_node is not None:
-                self.remove_node(self.link_frame_node)
-                self.link_frame_node = None
-            self.link_frame_shown = False
+    def _remove_nodes(self, shape_nodes: ShapeNodes) -> None:
+        for node in shape_nodes.nodes:
+            if node is not None:
+                self.remove_node_seg(node)
+                self.remove_node(node)
+                seg_nodes = self.nodes_by_seg_keys.get(self._nodes_seg_keys.pop(node, None))
+                if seg_nodes is not None:
+                    seg_nodes.remove(node)
+        shape_nodes.nodes.clear()
+        shape_nodes.textures.clear()
 
-    def update_link_frame(self):
-        if self.link_frame_shown:
-            if self.env_separate_rigid:
-                for solver in self._rigid_solvers():
-                    all_T = self._link_frame_T(solver)
-                    n_links = len(solver.links)
-                    for i, link in enumerate(solver.links):
-                        link_T = all_T[i::n_links]
-                        node = self.link_frame_nodes[link.uid]
-                        node.mesh.primitives[0].poses = link_T
-                        buf_id = self._scene.get_buffer_id(node, "model")
-                        if buf_id >= 0:
-                            self.jit.update_buffer(buf_id, link_T.transpose((0, 2, 1)))
-            elif self.link_frame_node is not None:
-                all_T = np.concatenate([self._link_frame_T(solver) for solver in self._rigid_solvers()], axis=0)
-                self.link_frame_node.mesh.primitives[0].poses = all_T
-                buf_id = self._scene.get_buffer_id(self.link_frame_node, "model")
-                if buf_id >= 0:
-                    self.jit.update_buffer(buf_id, all_T.transpose((0, 2, 1)))
+    def _remove_shape_nodes(self, shape: Shape) -> None:
+        shape_nodes = self._shapes_nodes.pop(shape)
+        self._remove_nodes(shape_nodes)
 
-    def on_tool(self):
-        if self.sim.tool_solver.is_active:
-            for tool_entity in self.sim.tool_solver.entities:
-                if tool_entity.mesh is not None:
-                    for idx in self.rendered_envs_idx:
-                        mesh = trimesh.Trimesh(
-                            tool_entity.mesh.raw_vertices,
-                            tool_entity.mesh.faces_np.reshape([-1, 3]),
-                            tool_entity.mesh.raw_vertex_normals,
-                            process=False,
+    def _add_node_seg(self, mesh: "pyrender.Mesh", seg_keys: SegmentationKeys | None) -> "pyrender.Node":
+        node = self.add_node(mesh)
+        if seg_keys is not None:
+            self.nodes_by_seg_keys.setdefault(seg_keys, []).append(node)
+            self._nodes_seg_keys[node] = seg_keys
+            self.create_node_seg(seg_keys[SEGMENTATION_LEVELS.index(self.segmentation_level)], node)
+        return node
+
+    @staticmethod
+    def _read(
+        tensor: torch.Tensor, shape_nodes: ShapeNodes, arrays_host: dict[tuple, np.ndarray], dtype=None
+    ) -> np.ndarray:
+        # The rows of the rendered environments of a tensor on the host, read once per sync whatever the shapes viewing
+        # it, by the memory they view.
+        selection = shape_nodes.selection
+        key = (tensor.data_ptr(), tensor.shape, tensor.stride(), selection)
+        array = arrays_host.get(key)
+        if array is None:
+            array = arrays_host[key] = tensor_to_array(tensor[selection.rows], dtype=dtype)
+        return array
+
+    def _pad_envs(self, shape_nodes: ShapeNodes, values_T: np.ndarray) -> np.ndarray:
+        # The transforms of every rendered environment, from those of the rows of a shape, the identity standing for
+        # the environments the shape leaves out.
+        if shape_nodes.selection.is_all_rendered:
+            return values_T
+        n_rendered = len(self.rendered_envs_idx)
+        values_T_padded = np.tile(np.eye(4, dtype=values_T.dtype), (n_rendered, *values_T.shape[1:-2], 1, 1))
+        values_T_padded[shape_nodes.selection.envs_pos] = values_T
+        return values_T_padded
+
+    def _get_envs_mask(self, shape_nodes: ShapeNodes) -> np.ndarray | None:
+        # A shared shape is drawn in every view
+        if shape_nodes.selection.is_shared:
+            return None
+        envs_mask = np.zeros(len(self.rendered_envs_idx), dtype=np.bool_)
+        envs_mask[shape_nodes.selection.envs_pos] = True
+        return envs_mask
+
+    def _sync_shape_nodes(self, shape: Shape, shape_nodes: ShapeNodes, arrays_host: dict[tuple, np.ndarray]) -> None:
+        """Make the nodes drawing a shape when it has none or when what they draw changed, and update them otherwise.
+
+        Each kind of shape reads its arrays once, then makes nodes from them or writes them into the buffers of the
+        existing nodes, None standing for a part no rendered environment holds.
+        """
+        nodes = shape_nodes.nodes
+        is_marker = shape_nodes.is_marker
+        is_new = not nodes
+        selection = shape_nodes.selection
+        # The rendered environment each row of a shape drawn one node per row stands in, None for a shared shape
+        nodes_env = [None] if selection.is_shared else selection.envs_pos.tolist()
+        # The nodes are made drawn by no view, the views drawing each being set once they all exist, see
+        # '_set_nodes_views'.
+        views = 0
+        if isinstance(shape, StaticMeshBatch):
+            # The transforms of the meshes in each rendered environment, a marker hidden in an environment being placed
+            # out of sight there, so that its nodes keep their instances.
+            poses_T = gu.trans_quat_to_T(
+                self._read(shape.pos, shape_nodes, arrays_host), self._read(shape.quat, shape_nodes, arrays_host)
+            )
+            if shape.scale is not None:
+                poses_T[..., :3, :3] = poses_T[..., :3, :3] @ self._read(shape.scale, shape_nodes, arrays_host)
+            if is_marker and shape.is_active is not None:
+                is_active = self._read(shape.is_active, shape_nodes, arrays_host, dtype=np.bool_)
+                poses_T[..., :3, 3] = np.where(is_active[..., None], poses_T[..., :3, 3], gu.nowhere())
+            poses_T = self._pad_envs(shape_nodes, poses_T)
+            # The tints of the meshes in each rendered environment, none in the environments the shape leaves out
+            tints = None
+            if shape.tint is not None:
+                tints = np.zeros((len(self.rendered_envs_idx), len(shape), 4), dtype=np.float32)
+                tints[selection.envs_pos] = self._read(shape.tint, shape_nodes, arrays_host)
+            # A tint gained or lost makes the nodes anew, since the shaders of the meshes take it as an attribute
+            primitives = shape_nodes.primitives
+            if not is_new and primitives and (tints is None) != (primitives[0].inst_tints is None):
+                self._remove_nodes(shape_nodes)
+                is_new = True
+            if is_new:
+                # One node per mesh, holding one instance per rendered environment holding it. A single pyrender
+                # material is reused per genesis surface, and per trimesh material among the textured meshes (see
+                # 'surface_uvs_to_trimesh_visual'), so that meshes sharing either one (e.g. the many textured submeshes
+                # of a GLB, kept separate to preserve baked convex decompositions) expose the same Texture instances, of
+                # which the renderer keeps a single host copy and GPU upload. A surface keys its textured meshes and its
+                # untextured ones (without uvs) apart, since each kind is drawn with a material of its own. A horizontal
+                # plane wider than the environment spacing is one shared floor: one instance where the plane stands, in
+                # place of one copy per environment fighting over the same depth once laid out on the grid, which lies
+                # under every environment in a pass drawing one environment as well.
+                # The pyrender material of each surface and of each trimesh material made so far, found by identity
+                vis_materials: list[tuple[tuple, "pyrender.Material"]] = []
+                envs_mask = self._get_envs_mask(shape_nodes)
+                is_active = None
+                # A marker hides some of its meshes in some environments by their transforms alone, set above
+                if shape.is_active is not None and not is_marker:
+                    is_active = np.zeros((len(self.rendered_envs_idx), len(shape)), dtype=np.bool_)
+                    is_active[shape_nodes.selection.envs_pos] = self._read(
+                        shape.is_active, shape_nodes, arrays_host, dtype=np.bool_
+                    )
+                for i_m, geometry in enumerate(shape.geometries):
+                    envs = envs_mask if is_active is None else is_active[:, i_m]
+                    if envs is not None and not envs.any():
+                        nodes.append(None)
+                        continue
+                    pose_T = poses_T[:, i_m]
+                    mesh_tints = None if tints is None else tints[:, i_m]
+                    floor = geometry.floor
+                    if floor is not None and envs is not None and envs.all():
+                        if (
+                            abs(floor.normal[0]) < gs.EPS
+                            and abs(floor.normal[1]) < gs.EPS
+                            and self.scene.env_spacing[0] < floor.size[0]
+                            and self.scene.env_spacing[1] < floor.size[1]
+                        ):
+                            # A shared floor stands for every environment, so it is drawn as it looks
+                            pose_T = pose_T[:1]
+                            envs = None
+                            mesh_tints = None
+                    verts = tensor_to_array(geometry.verts)
+                    mesh = trimesh.Trimesh(
+                        verts,
+                        tensor_to_array(geometry.faces),
+                        vertex_normals=tensor_to_array(geometry.normals),
+                        process=False,
+                    )
+                    if geometry.visual is None:
+                        mesh.visual = mu.surface_uvs_to_trimesh_visual(
+                            geometry.surface, uvs=geometry.uvs, n_verts=len(verts)
                         )
-                        mesh.visual = mu.surface_uvs_to_trimesh_visual(tool_entity.surface, n_verts=len(mesh.vertices))
-
-                        pose = gu.trans_quat_to_T(tool_entity.init_pos, tool_entity.init_quat)
-                        double_sided = tool_entity.surface.double_sided
-                        self.add_static_node(
-                            tool_entity, pyrender.Mesh.from_trimesh(mesh, double_sided=double_sided), i_b=idx, pose=pose
+                    else:
+                        mesh.visual = geometry.visual
+                    # A marker is drawn with the colors its visual states alone, and a mesh showing a dynamic texture
+                    # binds the texture arrays it is drawn from to a material of its own.
+                    material_keys = []
+                    if geometry.surface is not None and not geometry.textures:
+                        is_textured = isinstance(mesh.visual, trimesh.visual.TextureVisuals)
+                        material_keys.append((geometry.surface, is_textured))
+                        if is_textured:
+                            material_keys.append((mesh.visual.material,))
+                    keys_material = [
+                        next(
+                            (
+                                material
+                                for key_made, material in vis_materials
+                                if key_made[0] is key[0] and key_made == key
+                            ),
+                            None,
                         )
+                        for key in material_keys
+                    ]
+                    materials = [material for material in keys_material if material is not None]
+                    mesh_node = pyrender.Mesh.from_trimesh(
+                        mesh=mesh,
+                        poses=pose_T,
+                        smooth=geometry.is_smooth if geometry.surface is None else geometry.surface.smooth,
+                        double_sided=geometry.surface is not None and geometry.surface.double_sided,
+                        is_floor=floor is not None,
+                        envs=envs,
+                        material=materials[0] if materials else None,
+                        is_marker=is_marker,
+                        views=0,
+                        inst_tints=mesh_tints,
+                        **_get_material_factors(geometry.surface)._asdict(),
+                    )
+                    vis_materials += [
+                        (key, mesh_node.primitives[0].material)
+                        for key, material in zip(material_keys, keys_material)
+                        if material is None
+                    ]
+                    nodes.append(self._add_node_seg(mesh_node, seg_keys=None if is_marker else geometry.seg_keys))
+                    if geometry.textures:
+                        self._bind_textures(shape_nodes, geometry.textures, mesh_node.primitives[:1])
+                    if floor is not None:
+                        self.set_reflection_mat(pose_T)
+                n_instances = len(poses_T)
+                meshes_posed = [
+                    i_m
+                    for i_m, node in enumerate(nodes)
+                    if node is not None and len(node.mesh.primitives[0].poses) == n_instances
+                ]
+                shape_nodes.meshes_posed = np.array(meshes_posed, dtype=gs.np_int)
+                shape_nodes.meshes = [nodes[i_m].mesh for i_m in meshes_posed]
+                shape_nodes.primitives = [nodes[i_m].mesh.primitives[0] for i_m in meshes_posed]
+                shape_nodes.floors_idx = [
+                    i for i, i_m in enumerate(meshes_posed) if shape.geometries[i_m].floor is not None
+                ]
+            else:
+                meshes, primitives = shape_nodes.meshes, shape_nodes.primitives
+                if not meshes:
+                    return
+                poses_T = poses_T.swapaxes(0, 1)
+                if len(meshes) < len(shape):
+                    poses_T = poses_T[shape_nodes.meshes_posed]
+                # A part whose pose blew up keeps the transform it was last drawn with, rather than vanishing and
+                # dragging the scene bounds, and the shadow map fitted to them, along.
+                is_pose_valid = (np.abs(poses_T) < POSE_MAX_ABS).all(axis=(-2, -1))
+                if not is_pose_valid.all():
+                    for primitive, pose_T, is_valid in zip(primitives, poses_T, is_pose_valid):
+                        pose_T[~is_valid] = primitive.poses[~is_valid]
+                # Each primitive takes a view of the poses laid out contiguously
+                poses_T = np.ascontiguousarray(poses_T, dtype=np.float32)
+                for mesh, primitive, pose_T in zip(meshes, primitives, poses_T):
+                    mesh._bounds = None
+                    primitive.poses = pose_T
+                self.jit.update_poses(primitives, poses_T)
+                for i in shape_nodes.floors_idx:
+                    self.set_reflection_mat(poses_T[i])
+                if tints is not None:
+                    tints = tints.swapaxes(0, 1)
+                    if len(meshes) < len(shape):
+                        tints = tints[shape_nodes.meshes_posed]
+                    for primitive, mesh_tints in zip(primitives, tints):
+                        primitive.inst_tints = mesh_tints
+                    self.jit.update_buffer(primitives, "inst_tint", tints)
+        elif isinstance(shape, DynamicMesh):
+            if shape.verts_idx is None:
+                verts = self._read(shape.verts, shape_nodes, arrays_host)
+            else:
+                # The vertices meshes share are gathered on the device, which reads them faster than the host does,
+                # those of every drawn mesh viewing the same array at once with one read of the device (see
+                # 'DynamicMesh.verts_idx').
+                key = ("gathered", shape)
+                verts = arrays_host.get(key)
+                if verts is None:
+                    meshes = [
+                        mesh
+                        for mesh, mesh_nodes in self._shapes_nodes.items()
+                        if isinstance(mesh, DynamicMesh)
+                        and mesh.verts_idx is not None
+                        and mesh.verts is shape.verts
+                        and mesh_nodes.selection is selection
+                    ]
+                    if shape not in meshes:
+                        meshes.append(shape)
+                    meshes_verts_idx = torch.cat([mesh.verts_idx for mesh in meshes])
+                    meshes_verts = tensor_to_array(torch.index_select(shape.verts[selection.rows], 1, meshes_verts_idx))
+                    vert_start = 0
+                    for mesh in meshes:
+                        vert_end = vert_start + len(mesh.verts_idx)
+                        arrays_host[("gathered", mesh)] = meshes_verts[:, vert_start:vert_end]
+                        vert_start = vert_end
+                    verts = arrays_host[key]
+            rows_shown = np.ones(len(verts), dtype=np.bool_)
+            if shape.is_active is not None:
+                rows_shown = self._read(shape.is_active, shape_nodes, arrays_host, dtype=np.bool_)
+            tints = None if shape.tint is None else self._read(shape.tint, shape_nodes, arrays_host)
+            # A row shown or hidden makes the nodes anew, and so does a tint gained or lost (see StaticMeshBatch above)
+            is_tint_changed = any(
+                (tints is None) != (node.mesh.primitives[0].inst_tints is None) for node in nodes if node is not None
+            )
+            if not is_new and ((rows_shown != shape_nodes.rows_shown).any() or is_tint_changed):
+                self._remove_nodes(shape_nodes)
+                is_new = True
+            if is_new:
+                # A copy, the host read of a tensor on the host viewing it in place
+                shape_nodes.rows_shown = rows_shown.copy()
+                faces = tensor_to_array(shape.faces)
+                colors = None if shape.colors is None else self._read(shape.colors, shape_nodes, arrays_host)
+                for i_r, (env_i, vverts) in enumerate(zip(nodes_env, verts)):
+                    if not rows_shown[i_r]:
+                        nodes.append(None)
+                        continue
+                    if colors is None:
+                        visual = mu.surface_uvs_to_trimesh_visual(shape.surface, uvs=shape.uvs, n_verts=len(vverts))
+                    else:
+                        visual = trimesh.visual.ColorVisuals(vertex_colors=mu.color_f32_to_u8(colors[i_r]))
+                    mesh_node = pyrender.Mesh.from_trimesh(
+                        trimesh.Trimesh(vverts, faces, visual=visual, process=False),
+                        smooth=shape.surface is not None and shape.surface.smooth,
+                        double_sided=shape.surface is not None and shape.surface.double_sided,
+                        envs=env_i,
+                        is_marker=is_marker,
+                        views=views,
+                        inst_tints=None if tints is None else tints[i_r, None],
+                        **_get_material_factors(shape.surface)._asdict(),
+                    )
+                    nodes.append(self._add_node_seg(mesh_node, seg_keys=None if is_marker else shape.seg_keys))
+                if shape.textures:
+                    primitives = [node.mesh.primitives[0] for node in nodes if node is not None]
+                    self._bind_textures(shape_nodes, shape.textures, primitives)
+            else:
+                for i_r, (node, vverts) in enumerate(zip(nodes, verts)):
+                    if node is not None:
+                        self._update_vertices(node, vverts)
+                        if tints is not None:
+                            node.mesh.primitives[0].inst_tints = tints[i_r, None]
+                            self.jit.update_buffer(node.mesh.primitives, "inst_tint", (tints[i_r, None],))
+        elif isinstance(shape, Points):
+            # An inactive point is placed out of sight, so that the nodes keep one instance per point
+            poss = self._read(shape.pos, shape_nodes, arrays_host)
+            if shape.is_active is not None:
+                # The flags are integers on Metal (see 'gs.qd_bool'), which masks read as indices
+                is_active = self._read(shape.is_active, shape_nodes, arrays_host, dtype=np.bool_)
+                poss = np.where(is_active[..., None], poss, gu.nowhere())
+            # Points drawn as pixels hold their positions in their vertices, which only new nodes take
+            if not is_new and shape.radius == 0.0:
+                self._remove_nodes(shape_nodes)
+                is_new = True
+            if is_new:
+                if poss.shape[1] == 0:
+                    return
+                # The particles of an entity are drawn at the scale of the visualization options
+                radius = shape.radius if shape.seg_keys is None else shape.radius * self.particle_size_scale
+                colors = None if not isinstance(shape.color, torch.Tensor) else tensor_to_array(shape.color)
+                if radius == 0.0:
+                    sphere = None
+                elif shape.surface is None:
+                    sphere = mu.create_sphere(radius=radius, color=shape.color)
+                else:
+                    sphere = mu.create_sphere(radius, subdivisions=1)
+                    sphere.visual = mu.surface_uvs_to_trimesh_visual(shape.surface, n_verts=len(sphere.vertices))
+                is_tets = not is_marker and self.render_particle_as == "tet"
+                if is_tets:
+                    shape_nodes.tets_mesh = mu.create_tets_mesh(poss.shape[1], radius)
+                    shape_nodes.tets_mesh.visual = mu.surface_uvs_to_trimesh_visual(
+                        shape.surface, n_verts=len(shape_nodes.tets_mesh.vertices)
+                    )
+                    vels = self._read(shape.vel, shape_nodes, arrays_host)
+                material_factors = _get_material_factors(shape.surface)._asdict()
+                for i_r, (env_i, pos) in enumerate(zip(nodes_env, poss)):
+                    if sphere is None:
+                        mesh_node = pyrender.Mesh.from_points(
+                            pos, colors=colors, is_marker=is_marker, envs=env_i, views=views
+                        )
+                    elif is_tets:
+                        tets_mesh = shape_nodes.tets_mesh.copy()
+                        tets_mesh.vertices = mu.transform_tets_mesh_verts(
+                            tets_mesh.vertices, positions=pos, zs=vels[i_r]
+                        )
+                        mesh_node = pyrender.Mesh.from_trimesh(
+                            tets_mesh,
+                            smooth=False,
+                            envs=env_i,
+                            views=views,
+                            **material_factors,
+                        )
+                    else:
+                        mesh_node = pyrender.Mesh.from_trimesh(
+                            sphere,
+                            smooth=True,
+                            poses=gu.trans_to_T(pos),
+                            envs=env_i,
+                            is_marker=is_marker,
+                            views=views,
+                            **material_factors,
+                        )
+                    nodes.append(self._add_node_seg(mesh_node, seg_keys=None if is_marker else shape.seg_keys))
+            elif shape_nodes.tets_mesh is not None:
+                vels = self._read(shape.vel, shape_nodes, arrays_host)
+                for node, pos, vel in zip(nodes, poss, vels):
+                    tets_verts = mu.transform_tets_mesh_verts(shape_nodes.tets_mesh.vertices, positions=pos, zs=vel)
+                    self._update_vertices(node, tets_verts)
+            else:
+                for node, pos in zip(nodes, poss):
+                    primitive = node.mesh.primitives[0]
+                    primitive.poses = gu.trans_to_T(pos)
+                    self.jit.update_poses((primitive,), primitive.poses[np.newaxis])
+        elif isinstance(shape, (Frames, Arrows, Lines)):
+            if isinstance(shape, Frames):
+                # The transforms of the instances of each node drawing the frames: one node per frame holding one
+                # instance per rendered environment when they are drawn apart, a single node holding every frame of
+                # every environment placed at its offset otherwise. They scale the frame of unit length, so that a frame
+                # resized keeps its nodes.
+                nodes_T = gu.trans_quat_to_T(
+                    self._read(shape.pos, shape_nodes, arrays_host), self._read(shape.quat, shape_nodes, arrays_host)
+                )
+                nodes_T[..., :3, :3] *= shape.length
+            else:
+                # The transform placing the unit mesh of each element in each rendered environment: the unit mesh
+                # stretched along its z axis by the length of the element and across by its radius gives the mesh of
+                # the element, an element of zero length collapsing to a point.
+                if isinstance(shape, Arrows):
+                    starts = self._read(shape.pos, shape_nodes, arrays_host)
+                    vecs = self._read(shape.vec, shape_nodes, arrays_host)
+                else:
+                    starts = self._read(shape.start, shape_nodes, arrays_host)
+                    vecs = self._read(shape.end, shape_nodes, arrays_host) - starts
+                radius = shape.radius
+                if isinstance(radius, torch.Tensor):
+                    radius = tensor_to_array(x=radius[selection.rows] if radius.ndim == 2 else radius)
+                R = gu.z_up_to_R(vecs.astype(np.float32))
+                R[..., :, :2] *= np.broadcast_to(radius, vecs.shape[:2])[..., None, None]
+                R[..., :, 2] *= np.linalg.norm(vecs, axis=-1)[..., None]
+                nodes_T = gu.trans_R_to_T(starts.astype(np.float32), R)
+            # An inactive element is placed out of sight, so that its node keeps its instances
+            if shape.is_active is not None:
+                is_active = self._read(shape.is_active, shape_nodes, arrays_host, dtype=np.bool_)
+                nodes_T[..., :3, 3] = np.where(is_active[..., None], nodes_T[..., :3, 3], gu.nowhere())
+            if isinstance(shape, Frames) and not (self.split_envs or selection.is_shared):
+                envs_idx = np.array(self.rendered_envs_idx)[selection.envs_pos]
+                nodes_T[..., :3, 3] += self.scene.envs_offset[envs_idx, np.newaxis]
+                nodes_T = nodes_T.reshape((1, -1, 4, 4))
+            else:
+                nodes_T = self._pad_envs(shape_nodes, nodes_T).swapaxes(0, 1)
+            if is_new and isinstance(shape, Frames):
+                mesh = trimesh.creation.axis(origin_size=0.03, axis_radius=0.025, axis_length=1.0)
+                mesh.visual.face_colors[:, :3] = (0.7 * mesh.visual.face_colors[:, :3]).astype(int)
+                envs_mask = self._get_envs_mask(shape_nodes) if self.split_envs else None
+                for frame_T in nodes_T:
+                    nodes.append(
+                        self.add_node(pyrender.Mesh.from_trimesh(mesh, poses=frame_T, is_marker=True, envs=envs_mask))
+                    )
+            elif is_new:
+                # One node per element, holding one instance per rendered environment of the unit mesh it stretches
+                colors = None if isinstance(shape.color, tuple) else tensor_to_array(shape.color).tolist()
+                envs_mask = self._get_envs_mask(shape_nodes)
+                for i_e, element_T in enumerate(nodes_T):
+                    color = shape.color if colors is None else tuple(colors[i_e])
+                    if isinstance(shape, Arrows):
+                        mesh = mu.create_arrow(length=1.0, radius=1.0, body_color=color, head_color=color)
+                    else:
+                        mesh = mu.create_cylinder(radius=1.0, height=1.0, sections=12, color=color)
+                        mesh.apply_translation((0.0, 0.0, 0.5))
+                    mesh_node = pyrender.Mesh.from_trimesh(mesh, poses=element_T, is_marker=True, envs=envs_mask)
+                    nodes.append(self.add_node(mesh_node))
+            else:
+                for node, node_T in zip(nodes, nodes_T):
+                    primitive = node.mesh.primitives[0]
+                    primitive.poses = node_T
+                    self.jit.update_poses((primitive,), node_T[np.newaxis])
+        if is_new:
+            shape_nodes.nodes_views = None
+            self._set_nodes_views(shape, shape_nodes)
 
-    def update_tool(self):
-        if self.sim.tool_solver.is_active:
-            for tool_entity in self.sim.tool_solver.entities:
-                poss = qd_to_numpy(tool_entity.pos)[self.sim.cur_substep_local] + self.scene.envs_offset
-                quats = qd_to_numpy(tool_entity.quat)[self.sim.cur_substep_local]
-                for idx in self.rendered_envs_idx:
-                    pose = gu.trans_quat_to_T(poss[idx], quats[idx])
-                    self.set_node_pose(self.static_nodes[(idx, tool_entity.uid)], pose=pose)
+    def _bind_textures(
+        self, shape_nodes: ShapeNodes, textures: tuple[TextureVariants, ...], primitives: list["pyrender.Primitive"]
+    ) -> None:
+        for texture in textures:
+            # A dynamic texture is the base color of the material when the surface draws it as its color, and its
+            # emissive texture otherwise (see 'surface_uvs_to_trimesh_visual').
+            images = texture.variants
+            if texture.batched is not None:
+                images = torch.cat((images, texture.batched[self._rendered_envs_t]))
+            # The arrays hold the images in the format of their map, which the shaders read from the type of the array
+            texture_array = pyrender.Texture(
+                source=tensor_to_array(images),
+                source_channels=pyrender.TexChannels.RGBA if texture.is_base_color else pyrender.TexChannels.RGB,
+                tex_type=GL_TEXTURE_2D_ARRAY,
+                data_format=GL_UNSIGNED_BYTE if texture.map_type == TEXTURE_MAP_TYPE.DIFFUSE else GL_HALF_FLOAT,
+            )
+            for primitive in primitives:
+                if texture.is_base_color:
+                    primitive.material.base_color_texture = texture_array
+                else:
+                    primitive.material.emissive_texture = texture_array
+                if primitive.texture_layers is None:
+                    primitive.texture_layers = np.zeros((len(self.rendered_envs_idx), 2), dtype=np.float32)
+            binding = TextureBinding(texture, texture_array, primitives, texture.changelog.track(StateChange.VISUAL))
+            shape_nodes.textures.append(binding)
+            self._update_texture(binding)
+
+    def _update_texture(self, binding: TextureBinding) -> None:
+        """Upload the batched images a write or a reset shows in the rendered environments, and set their layers.
+
+        A texture just bound counts as written in every environment.
+        """
+        record = binding.tracker.pull()
+        if record is None:
+            return
+        texture = binding.texture
+        n_variants = len(texture.variants)
+        # The layers are set on the host, which reads the variant of each rendered environment once
+        variants_idx = tensor_to_array(texture.variants_idx[self._rendered_envs_t])
+        is_batched = variants_idx < 0
+        envs_is_reached = True if record.envs is None else tensor_to_array(record.envs[self._rendered_envs_t])
+        envs_pos_written = np.flatnonzero(is_batched & envs_is_reached)
+        if envs_pos_written.size > 0:
+            images = tensor_to_array(texture.batched[self._rendered_envs_t[envs_pos_written]])
+            binding.texture_array.set_layers(n_variants + envs_pos_written, images)
+            self._scene.updated_textures.add(binding.texture_array)
+        envs_layer = np.where(is_batched, n_variants + np.arange(len(variants_idx)), variants_idx)
+        binding.texture_array.layers_shown = envs_layer
+        column = 0 if texture.is_base_color else 1
+        for primitive in binding.primitives:
+            # A primitive standing in one environment samples its layer whichever row a pass reads
+            env_idx = primitive.env_idx
+            primitive.texture_layers[:, column] = envs_layer if env_idx is None else envs_layer[env_idx]
+        self.jit.update_texture_layers(binding.primitives)
+
+    def _set_nodes_views(self, shape: Shape, shape_nodes: ShapeNodes) -> None:
+        # The debug views draw the markers and the parts of the shapes the debug read holds, the other views the parts
+        # the read of the scene as it looks holds, each node of a StaticMeshBatch drawing one of its meshes and the
+        # nodes of another shape drawing it whole (see 'Shape.reads').
+        n_nodes = len(shape_nodes.nodes)
+        if shape_nodes.is_marker:
+            views = np.full(n_nodes, pyrender.ViewFlags.DEBUG)
+        elif shape.reads is None:
+            views = np.full(n_nodes, pyrender.ViewFlags.NORMAL | pyrender.ViewFlags.DEBUG)
+        else:
+            reads = shape.reads
+            views = reads.normal * pyrender.ViewFlags.NORMAL | reads.debug * pyrender.ViewFlags.DEBUG
+            views = np.broadcast_to(views, n_nodes)
+        nodes_changed = (
+            range(len(views)) if shape_nodes.nodes_views is None else np.flatnonzero(views != shape_nodes.nodes_views)
+        )
+        for i_n in nodes_changed:
+            node = shape_nodes.nodes[i_n]
+            if node is not None:
+                node.mesh.views = int(views[i_n])
+                self._scene.has_meshes_changed = True
+                # What the views draw changed, which the shadow maps follow (see 'pyrender.Scene.revision')
+                self._scene.bump_revision()
+        shape_nodes.nodes_views = views
+
+    def _update_vertices(self, node: "pyrender.Node", vverts: np.ndarray) -> None:
+        (primitive,) = node.mesh.primitives
+        update_data = vverts.astype(np.float32, copy=False)
+        if primitive.vertex_mapping is not None:
+            update_data = update_data[primitive.vertex_mapping]
+        self.jit.update_buffer(node.mesh.primitives, "pos", (update_data,))
+        if primitive.normals is not None:
+            self.jit.update_buffer(node.mesh.primitives, "normal", (primitive.compute_normals(update_data),))
 
     def set_reflection_mat(self, geom_T):
         height = geom_T[0, 2, 3]
@@ -513,1011 +940,40 @@ class RasterizerContext:
             dtype=np.float32,
         )
 
-    def _rigid_solvers(self):
-        """Yield active solvers that manage KinematicEntity-based entities (rigid + kinematic)."""
-        if self.sim.rigid_solver.is_active:
-            yield self.sim.rigid_solver
-        if self.sim.kinematic_solver.is_active:
-            yield self.sim.kinematic_solver
-
-    def on_rigid(self):
-        # Reuse a single pyrender material per genesis surface so that geoms sharing one surface (e.g. the many
-        # textured submeshes of a GLB, which are kept separate to preserve baked convex decompositions) expose the
-        # same Texture instances. The renderer then keeps a single host copy and GPU upload instead of one per geom.
-        vis_materials = {}
-        for solver in self._rigid_solvers():
-            # TODO: support dynamic switching in GUI later
-            for entity in solver.entities:
-                if entity.surface.vis_mode == "visual":
-                    geoms = entity.vgeoms
-                    geoms_T = solver._vgeoms_render_T
-                else:
-                    geoms = entity.geoms
-                    geoms_T = solver._geoms_render_T
-
-                for geom in geoms:
-                    # For heterogeneous simulation, filter envs based on geom's assigned environments
-                    geom_envs_idx = self._get_geom_active_envs_idx(geom, self.rendered_envs_idx)
-                    if len(geom_envs_idx) == 0:
-                        continue
-
-                    if "sdf" in entity.surface.vis_mode:
-                        mesh = geom.get_sdf_trimesh()
-                    else:
-                        mesh = geom.get_trimesh()
-                    # A heterogeneous variant is present in only a subset of environments. Render its full per-env pose
-                    # set with a per-env visibility mask, so the per-env draw places the variant in its own environment
-                    # instead of collapsing the subset of poses onto the wrong environments.
-                    active_envs = None
-                    if len(geom_envs_idx) < len(self.rendered_envs_idx):
-                        geom_T = geoms_T[geom.idx][self.rendered_envs_idx]
-                        active_envs = np.isin(self.rendered_envs_idx, geom_envs_idx)
-                    else:
-                        geom_T = geoms_T[geom.idx][geom_envs_idx]
-
-                    # For z-axis normal planes, render a single instance shared across all envs to avoid z-fighting,
-                    # unless they do not overlap. Env-masked variants always take the per-env path.
-                    env_shared = active_envs is None and not self.env_separate_rigid
-                    if not env_shared and active_envs is None and isinstance(entity.main_morph, gs.morphs.Plane):
-                        plane_normal, plane_size = entity.main_morph.normal, entity.main_morph.plane_size
-                        if (
-                            abs(plane_normal[0]) < gs.EPS
-                            and abs(plane_normal[1]) < gs.EPS
-                            and self.scene.env_spacing[0] < plane_size[0]
-                            and self.scene.env_spacing[1] < plane_size[1]
-                        ):
-                            geom_T = geom_T[:1]
-                            env_shared = True
-
-                    surface_key = id(geom.surface)
-                    mesh_node = pyrender.Mesh.from_trimesh(
-                        mesh=mesh,
-                        poses=geom_T,
-                        smooth=geom.surface.smooth if "collision" not in entity.surface.vis_mode else False,
-                        double_sided=(
-                            geom.surface.double_sided if "collision" not in entity.surface.vis_mode else False
-                        ),
-                        is_floor=isinstance(entity._morph, gs.morphs.Plane),
-                        env_shared=env_shared,
-                        active_envs=active_envs,
-                        material=vis_materials.get(surface_key),
-                    )
-                    vis_materials.setdefault(surface_key, mesh_node.primitives[0].material)
-                    self.add_rigid_node(geom, mesh_node)
-                    if isinstance(entity._morph, gs.morphs.Plane):
-                        self.set_reflection_mat(geom_T)
-
-    def update_rigid(self):
-        for solver in self._rigid_solvers():
-            for entity in solver.entities:
-                if entity.surface.vis_mode == "visual":
-                    geoms = entity.vgeoms
-                    geoms_T = solver._vgeoms_render_T
-                    if entity._morph.enable_custom_vverts:
-                        if entity.uid not in self._per_env_vverts_entity_uids:
-                            # The per-env node's GL buffers are only allocated during the upcoming render pass, so any
-                            # queued update_buffer call resolving its id right now would hit -1 and be silently
-                            # dropped. Seed primitive.positions with the current world-space vverts directly so the
-                            # first frame is already correct.
-                            vverts = qd_to_numpy(solver.vverts_state.pos, self.rendered_envs_idx, transpose=True)
-                            envs_offset = self.scene.envs_offset
-                            custom_offset = entity._custom_vvert_start - entity._vvert_start
-                            n_rendered_envs = len(self.rendered_envs_idx)
-                            identity_poses = np.tile(np.eye(4, dtype=np.float32), (n_rendered_envs, 1, 1))
-                            for geom in entity.vgeoms:
-                                old_node = self.rigid_nodes.pop(geom.uid, None)
-                                if old_node is not None:
-                                    self.remove_node_seg(old_node)
-                                    self.remove_node(old_node)
-
-                                geom_envs_idx = self._get_geom_active_envs_idx(geom, self.rendered_envs_idx)
-                                if len(geom_envs_idx) == 0:
-                                    continue
-
-                                mesh = geom.get_trimesh()
-                                v_start = geom.vvert_start + custom_offset
-                                v_end = geom.vvert_end + custom_offset
-                                for i_b in geom_envs_idx:
-                                    env_i = self.rendered_envs_idx.index(i_b)
-                                    active_envs = np.zeros(n_rendered_envs, dtype=bool)
-                                    active_envs[env_i] = True
-                                    node = self.add_node(
-                                        pyrender.Mesh.from_trimesh(
-                                            mesh=mesh,
-                                            poses=identity_poses,
-                                            smooth=geom.surface.smooth,
-                                            double_sided=geom.surface.double_sided,
-                                            env_shared=False,
-                                            active_envs=active_envs,
-                                        ),
-                                    )
-                                    geom_vverts = vverts[env_i, v_start:v_end, :] + envs_offset[i_b]
-                                    node.mesh.primitives[0].positions = self._scene.reorder_vertices(
-                                        node, geom_vverts.astype(np.float32)
-                                    )
-                                    self.vverts_nodes[(i_b, geom.uid)] = node
-                                    if self.segmentation_level == "geom":
-                                        seg_key = (geom.entity.idx, geom.link.idx, geom.idx)
-                                    elif self.segmentation_level == "link":
-                                        seg_key = (geom.entity.idx, geom.link.idx)
-                                    elif self.segmentation_level == "entity":
-                                        seg_key = geom.entity.idx
-                                    else:
-                                        gs.raise_exception(f"Unsupported segmentation level: {self.segmentation_level}")
-                                    self.create_node_seg(seg_key, node)
-                            self._per_env_vverts_entity_uids.add(entity.uid)
-
-                        vverts = qd_to_numpy(solver.vverts_state.pos, self.rendered_envs_idx, transpose=True)
-                        envs_offset = self.scene.envs_offset
-                        custom_offset = entity._custom_vvert_start - entity._vvert_start
-                        for geom in entity.vgeoms:
-                            geom_envs_idx = self._get_geom_active_envs_idx(geom, self.rendered_envs_idx)
-                            if len(geom_envs_idx) == 0:
-                                continue
-                            v_start = geom.vvert_start + custom_offset
-                            v_end = geom.vvert_end + custom_offset
-                            for env_i, i_b in enumerate(self.rendered_envs_idx):
-                                if i_b not in geom_envs_idx:
-                                    continue
-                                node = self.vverts_nodes[(i_b, geom.uid)]
-                                geom_vverts = vverts[env_i, v_start:v_end, :] + envs_offset[i_b]
-                                update_data = self._scene.reorder_vertices(node, geom_vverts.astype(np.float32))
-                                self.jit.update_buffer(self._scene.get_buffer_id(node, "pos"), update_data)
-                                normal_data = self.jit.update_normal(node, update_data)
-                                if normal_data is not None:
-                                    self.jit.update_buffer(self._scene.get_buffer_id(node, "normal"), normal_data)
-                        continue
-                else:
-                    geoms = entity.geoms
-                    geoms_T = solver._geoms_render_T
-
-                for geom in geoms:
-                    # Skip geoms that weren't added - in heterogeneous simulation, some geoms
-                    # may not be rendered in any of the requested environments
-                    if geom.uid not in self.rigid_nodes:
-                        continue
-
-                    # For heterogeneous simulation, filter envs based on geom's assigned environments
-                    geom_envs_idx = self._get_geom_active_envs_idx(geom, self.rendered_envs_idx)
-                    if len(geom_envs_idx) == 0:
-                        continue
-
-                    # Mirror on_rigid: full per-env poses for env-masked variants, compacted otherwise.
-                    if len(geom_envs_idx) < len(self.rendered_envs_idx):
-                        geom_T = geoms_T[geom.idx][self.rendered_envs_idx]
-                    else:
-                        geom_T = geoms_T[geom.idx][geom_envs_idx]
-
-                    # Keep single-instance for z-axis normal planes (see on_rigid)
-                    if isinstance(entity.main_morph, gs.morphs.Plane):
-                        plane_normal, plane_size = entity.main_morph.normal, entity.main_morph.plane_size
-                        if (
-                            abs(plane_normal[0]) < gs.EPS
-                            and abs(plane_normal[1]) < gs.EPS
-                            and self.scene.env_spacing[0] < plane_size[0]
-                            and self.scene.env_spacing[1] < plane_size[1]
-                        ):
-                            geom_T = geom_T[:1]
-
-                    node = self.rigid_nodes[geom.uid]
-                    node.mesh._bounds = None
-                    node.mesh.primitives[0].poses = geom_T
-                    self.jit.update_buffer(self._scene.get_buffer_id(node, "model"), geom_T.transpose((0, 2, 1)))
-                    if isinstance(entity._morph, gs.morphs.Plane):
-                        self.set_reflection_mat(geom_T)
-
-    def update_contact(self):
-        if self.sim.rigid_solver.is_active and any(link.visualize_contact for link in self.sim.rigid_solver.links):
-            # Extract all contact information at once
-            contacts_info_all = self.sim.rigid_solver.collider.get_contacts(as_tensor=False, to_torch=False)
-            geoms_aabb = qd_to_numpy(self.sim.rigid_solver.geoms_init_AABB)
-
-            for env_i, batch_idx in enumerate(self.rendered_envs_idx):
-                if self.sim.rigid_solver.n_envs > 0:
-                    contacts_info = {key: value[batch_idx] for key, value in contacts_info_all.items()}
-                else:
-                    contacts_info = contacts_info_all
-
-                n_contacts = len(contacts_info["geom_a"])
-                if n_contacts == 0:
-                    continue
-
-                ga_aabb = geoms_aabb[contacts_info["geom_a"]]
-                gb_aabb = geoms_aabb[contacts_info["geom_b"]]
-                ga_aabb_size = np.linalg.norm(ga_aabb[:, -1] - ga_aabb[:, 0], axis=1)
-                gb_aabb_size = np.linalg.norm(gb_aabb[:, -1] - gb_aabb[:, 0], axis=1)
-                arrow_scale = np.minimum(ga_aabb_size, gb_aabb_size)
-                radius = np.minimum(arrow_scale * 0.04, 0.005)
-                contact_pos = contacts_info["position"] + self.scene.envs_offset[batch_idx]
-                contact_normal_scaled = contacts_info["normal"] * arrow_scale[:, None]
-                contact_force = contacts_info["force"]
-
-                for i_c in range(n_contacts):
-                    for link_idx, sign in ((contacts_info["link_a"][i_c], -1), (contacts_info["link_b"][i_c], 1)):
-                        if self.sim.rigid_solver.links[link_idx].visualize_contact:
-                            self.draw_contact_arrow(
-                                pos=contact_pos[i_c],
-                                radius=radius[i_c],
-                                force=sign * contact_force[i_c],
-                                env_idx=env_i,
-                            )
-                            self.draw_debug_arrow(
-                                pos=contact_pos[i_c],
-                                radius=radius[i_c],
-                                vec=-sign * contact_normal_scaled[i_c],
-                                color=(0.9, 0.0, 0.8, 1.0),
-                                persistent=False,
-                                env_idx=env_i,
-                            )
-
-    def on_mpm(self):
-        if self.sim.mpm_solver.is_active:
-            for mpm_entity in self.sim.mpm_solver.entities:
-                if mpm_entity.surface.vis_mode in ("recon", "visual"):
-                    self.add_dynamic_node(mpm_entity, None)
-                elif mpm_entity.surface.vis_mode == "particle":
-                    for idx in self.rendered_envs_idx:
-                        mesh = mu.create_sphere(
-                            self.sim.mpm_solver.particle_radius * self.particle_size_scale, subdivisions=1
-                        )
-                        mesh.visual = mu.surface_uvs_to_trimesh_visual(mpm_entity.surface, n_verts=len(mesh.vertices))
-
-                        tfs = np.tile(np.eye(4), (mpm_entity.n_particles, 1, 1))
-                        tfs[:, :3, 3] = mpm_entity.init_particles
-                        self.add_static_node(
-                            mpm_entity, pyrender.Mesh.from_trimesh(mesh, smooth=True, poses=tfs), i_b=idx
-                        )
-
-            # boundary
-            if self.visualize_mpm_boundary:
-                for idx in self.rendered_envs_idx:
-                    offset = self.scene.envs_offset[idx]
-                    lower = self.sim.mpm_solver.boundary.lower + offset
-                    upper = self.sim.mpm_solver.boundary.upper + offset
-                    self.add_node(
-                        pyrender.Mesh.from_trimesh(
-                            mu.create_box(
-                                bounds=np.array([lower, upper], dtype=np.float32),
-                                wireframe=True,
-                                color=(1.0, 1.0, 0.0, 1.0),
-                            ),
-                            smooth=True,
-                        )
-                    )
-
-    def update_mpm(self):
-        if self.sim.mpm_solver.is_active:
-            particles_all = qd_to_numpy(self.sim.mpm_solver.particles_render.pos) + self.scene.envs_offset
-            active_all = qd_to_numpy(self.sim.mpm_solver.particles_render.active).astype(dtype=np.bool_, copy=False)
-            vverts_all = qd_to_numpy(self.sim.mpm_solver.vverts_render.pos) + self.scene.envs_offset
-            for mpm_entity in self.sim.mpm_solver.entities:
-                for idx in self.rendered_envs_idx:
-                    if mpm_entity.surface.vis_mode == "recon":
-                        mesh = pu.particles_to_mesh(
-                            positions=particles_all[mpm_entity.particle_start : mpm_entity.particle_end, idx][
-                                active_all[mpm_entity.particle_start : mpm_entity.particle_end, idx]
-                            ],
-                            radius=self.sim.mpm_solver.particle_radius,
-                            backend=mpm_entity.surface.recon_backend,
-                        )
-                        mesh.visual = mu.surface_uvs_to_trimesh_visual(mpm_entity.surface, n_verts=len(mesh.vertices))
-                        self.add_dynamic_node(mpm_entity, pyrender.Mesh.from_trimesh(mesh, smooth=True))
-                    elif mpm_entity.surface.vis_mode == "particle":
-                        tfs = np.tile(np.eye(4), (mpm_entity.n_particles, 1, 1))
-                        tfs[:, :3, 3] = particles_all[mpm_entity.particle_start : mpm_entity.particle_end, idx]
-
-                        buf_id = self._scene.get_buffer_id(self.static_nodes[(idx, mpm_entity.uid)], "model")
-                        self.jit.update_buffer(buf_id, tfs.transpose((0, 2, 1)))
-
-                    elif mpm_entity.surface.vis_mode == "visual":
-                        mpm_entity._vmesh.trimesh.vertices = vverts_all[
-                            mpm_entity.vvert_start : mpm_entity.vvert_end, idx
-                        ]
-                        self.add_dynamic_node(
-                            mpm_entity,
-                            pyrender.Mesh.from_trimesh(mpm_entity.vmesh.trimesh, smooth=mpm_entity.surface.smooth),
-                        )
-
-    def on_sph(self):
-        if self.sim.sph_solver.is_active:
-            for sph_entity in self.sim.sph_solver.entities:
-                if sph_entity.surface.vis_mode == "recon":
-                    self.add_dynamic_node(sph_entity, None)
-                elif sph_entity.surface.vis_mode == "particle":
-                    for idx in self.rendered_envs_idx:
-                        mesh = mu.create_sphere(
-                            self.sim.sph_solver.particle_radius * self.particle_size_scale, subdivisions=1
-                        )
-                        mesh.visual = mu.surface_uvs_to_trimesh_visual(sph_entity.surface, n_verts=len(mesh.vertices))
-
-                        tfs = np.tile(np.eye(4), (sph_entity.n_particles, 1, 1))
-                        tfs[:, :3, 3] = sph_entity.init_particles
-                        self.add_static_node(
-                            sph_entity, pyrender.Mesh.from_trimesh(mesh, smooth=True, poses=tfs), i_b=idx
-                        )
-
-            # boundary
-            if self.visualize_sph_boundary:
-                for idx in self.rendered_envs_idx:
-                    offset = self.scene.envs_offset[idx]
-                    lower = self.sim.sph_solver.boundary.lower + offset
-                    upper = self.sim.sph_solver.boundary.upper + offset
-                    self.add_node(
-                        pyrender.Mesh.from_trimesh(
-                            mu.create_box(
-                                bounds=np.array([lower, upper], dtype=np.float32),
-                                wireframe=True,
-                                color=(0.0, 1.0, 1.0, 1.0),
-                            ),
-                            smooth=True,
-                        )
-                    )
-
-    def update_sph(self):
-        if self.sim.sph_solver.is_active:
-            particles_all = qd_to_numpy(self.sim.sph_solver.particles_render.pos) + self.scene.envs_offset
-            active_all = qd_to_numpy(self.sim.sph_solver.particles_render.active).astype(dtype=np.bool_, copy=False)
-
-            for sph_entity in self.sim.sph_solver.entities:
-                for idx in self.rendered_envs_idx:
-                    if sph_entity.surface.vis_mode == "recon":
-                        mesh = pu.particles_to_mesh(
-                            positions=particles_all[sph_entity.particle_start : sph_entity.particle_end, idx][
-                                active_all[sph_entity.particle_start : sph_entity.particle_end, idx]
-                            ],
-                            radius=self.sim.sph_solver.particle_radius,
-                            backend=sph_entity.surface.recon_backend,
-                        )
-                        mesh.visual = mu.surface_uvs_to_trimesh_visual(sph_entity.surface, n_verts=len(mesh.vertices))
-                        self.add_dynamic_node(sph_entity, pyrender.Mesh.from_trimesh(mesh, smooth=True))
-                    elif sph_entity.surface.vis_mode == "particle":
-                        tfs = np.tile(np.eye(4), (sph_entity.n_particles, 1, 1))
-                        tfs[:, :3, 3] = particles_all[sph_entity.particle_start : sph_entity.particle_end, idx]
-
-                        buf_id = self._scene.get_buffer_id(self.static_nodes[(idx, sph_entity.uid)], "model")
-                        self.jit.update_buffer(buf_id, tfs.transpose((0, 2, 1)))
-
-    def on_pbd(self):
-        if self.sim.pbd_solver.is_active:
-            for pbd_entity in self.sim.pbd_solver.entities:
-                if pbd_entity.surface.vis_mode == "visual":
-                    # Apply surface visual with UVs to the trimesh
-                    pbd_entity.vmesh.trimesh.visual = mu.surface_uvs_to_trimesh_visual(
-                        pbd_entity.surface, uvs=pbd_entity.vmesh.uvs, n_verts=len(pbd_entity.vmesh.trimesh.vertices)
-                    )
-                for idx in self.rendered_envs_idx:
-                    if pbd_entity.surface.vis_mode == "recon":
-                        self.add_dynamic_node(pbd_entity, None)
-                    elif pbd_entity.surface.vis_mode == "particle":
-                        if self.render_particle_as == "sphere":
-                            mesh = mu.create_sphere(
-                                self.sim.pbd_solver.particle_radius * self.particle_size_scale, subdivisions=1
-                            )
-                            mesh.visual = mu.surface_uvs_to_trimesh_visual(
-                                pbd_entity.surface, n_verts=len(mesh.vertices)
-                            )
-                            tfs = np.tile(np.eye(4), (pbd_entity.n_particles, 1, 1))
-                            tfs[:, :3, 3] = pbd_entity.init_particles
-                            self.add_static_node(
-                                pbd_entity, pyrender.Mesh.from_trimesh(mesh, smooth=True, poses=tfs), i_b=idx
-                            )
-                        elif self.render_particle_as == "tet":
-                            mesh = mu.create_tets_mesh(
-                                pbd_entity.n_particles, self.sim.pbd_solver.particle_radius * self.particle_size_scale
-                            )
-                            mesh.visual = mu.surface_uvs_to_trimesh_visual(
-                                pbd_entity.surface, n_verts=len(mesh.vertices)
-                            )
-                            pbd_entity._tets_mesh = mesh
-                            self.add_static_node(pbd_entity, pyrender.Mesh.from_trimesh(mesh, smooth=False), i_b=idx)
-                    elif pbd_entity.surface.vis_mode == "visual":
-                        self.add_static_node(
-                            pbd_entity,
-                            pyrender.Mesh.from_trimesh(
-                                pbd_entity.vmesh.trimesh,
-                                smooth=pbd_entity.surface.smooth,
-                                double_sided=pbd_entity._surface.double_sided,
-                            ),
-                            i_b=idx,
-                        )
-
-            # boundary
-            if self.visualize_pbd_boundary:
-                self.add_node(
-                    pyrender.Mesh.from_trimesh(
-                        mu.create_box(
-                            bounds=np.array(
-                                [self.sim.pbd_solver.boundary.lower, self.sim.pbd_solver.boundary.upper],
-                                dtype=np.float32,
-                            ),
-                            wireframe=True,
-                            color=(0.0, 1.0, 1.0, 1.0),
-                        ),
-                        smooth=True,
-                    )
-                )
-
-    def update_pbd(self):
-        if self.sim.pbd_solver.is_active:
-            particles_all = qd_to_numpy(self.sim.pbd_solver.particles_render.pos) + self.scene.envs_offset
-            particles_vel_all = qd_to_numpy(self.sim.pbd_solver.particles_render.vel)
-            active_all = qd_to_numpy(self.sim.pbd_solver.particles_render.active).astype(dtype=np.bool_, copy=False)
-            vverts_all = qd_to_numpy(self.sim.pbd_solver.vverts_render.pos) + self.scene.envs_offset
-            for pbd_entity in self.sim.pbd_solver.entities:
-                for idx in self.rendered_envs_idx:
-                    particles_env = particles_all[:, idx]
-                    particles_vel_env = particles_vel_all[:, idx]
-                    active_env = active_all[:, idx]
-                    vverts_env = vverts_all[:, idx]
-
-                    if pbd_entity.surface.vis_mode == "recon":
-                        positions = particles_env[pbd_entity.particle_start : pbd_entity.particle_end][
-                            active_env[pbd_entity.particle_start : pbd_entity.particle_end]
-                        ]
-                        mesh = pu.particles_to_mesh(
-                            positions=positions,
-                            radius=self.sim.mpm_solver.particle_radius,
-                            backend=pbd_entity.surface.recon_backend,
-                        )
-                        mesh.visual = mu.surface_uvs_to_trimesh_visual(pbd_entity.surface, n_verts=len(mesh.vertices))
-                        self.add_dynamic_node(pbd_entity, pyrender.Mesh.from_trimesh(mesh, smooth=True))
-
-                    # TODO: need to support multi-env visulaization for tet mode (it's using static node)
-                    elif pbd_entity.surface.vis_mode == "particle":
-                        if self.render_particle_as == "sphere":
-                            tfs = np.tile(np.eye(4), (pbd_entity.n_particles, 1, 1))
-                            tfs[:, :3, 3] = particles_env[pbd_entity.particle_start : pbd_entity.particle_end]
-
-                            buf_id = self._scene.get_buffer_id(self.static_nodes[(idx, pbd_entity.uid)], "model")
-                            self.jit.update_buffer(buf_id, tfs.transpose((0, 2, 1)))
-
-                        elif self.render_particle_as == "tet":
-                            new_verts = mu.transform_tets_mesh_verts(
-                                pbd_entity._tets_mesh.vertices,
-                                positions=particles_env[pbd_entity.particle_start : pbd_entity.particle_end],
-                                zs=particles_vel_env[pbd_entity.particle_start : pbd_entity.particle_end],
-                            )
-                            node = self.static_nodes[(idx, pbd_entity.uid)]
-                            update_data = self._scene.reorder_vertices(node, new_verts.astype(np.float32))
-                            self.jit.update_buffer(
-                                self._scene.get_buffer_id(node, "pos"),
-                                update_data,
-                                node=node,
-                                buffer_name="pos",
-                            )
-                            normal_data = self.jit.update_normal(node, update_data)
-                            if normal_data is not None:
-                                self.jit.update_buffer(self._scene.get_buffer_id(node, "normal"), normal_data)
-                    elif pbd_entity.surface.vis_mode == "visual":
-                        vverts = vverts_env[pbd_entity.vvert_start : pbd_entity.vvert_end]
-                        node = self.static_nodes[(idx, pbd_entity.uid)]
-                        update_data = self._scene.reorder_vertices(node, vverts.astype(np.float32))
-                        self.jit.update_buffer(
-                            self._scene.get_buffer_id(node, "pos"),
-                            update_data,
-                            node=node,
-                            buffer_name="pos",
-                        )
-                        normal_data = self.jit.update_normal(node, update_data)
-                        if normal_data is not None:
-                            self.jit.update_buffer(
-                                self._scene.get_buffer_id(node, "normal"),
-                                normal_data,
-                                node=node,
-                                buffer_name="normal",
-                            )
-
-    def on_fem(self):
-        if self.sim.fem_solver.is_active:
-            vertices_qd, triangles_qd, uvs_qd = self.sim.fem_solver.get_state_render(self.sim.cur_substep_local)
-            vertices_all = qd_to_numpy(vertices_qd)
-            triangles_all = qd_to_numpy(triangles_qd).reshape((-1, 3))
-            uvs_all = qd_to_numpy(uvs_qd)
-
-            for fem_entity in self.sim.fem_solver.entities:
-                if fem_entity.surface.vis_mode == "visual":
-                    triangles = (
-                        triangles_all[fem_entity.s_start : (fem_entity.s_start + fem_entity.n_surfaces)]
-                        - fem_entity.v_start
-                    )
-                    surf_idx, inv = np.unique(triangles.flat, return_inverse=True)
-                    if surf_idx.shape[0] != fem_entity.n_surface_vertices:
-                        gs.raise_exception(
-                            f"FEM entity {fem_entity.uid} surface vertex map has {surf_idx.shape[0]} vertices, "
-                            f"expected {fem_entity.n_surface_vertices}."
-                        )
-                    surf_idx = np.ascontiguousarray(surf_idx)
-                    triangles_reindexed = inv.reshape(triangles.shape)
-                    self._fem_surface_triangles[fem_entity.uid] = np.ascontiguousarray(triangles, dtype=np.int64)
-                    for idx in self.rendered_envs_idx:
-                        entity_vertices = vertices_all[
-                            fem_entity.v_start : fem_entity.v_start + fem_entity.n_vertices, idx
-                        ]
-                        node_key = (idx, fem_entity.uid)
-                        rgb_node = None
-                        if not bool(getattr(fem_entity, "_rgb_visualization_disabled", False)):
-                            self._fem_surface_vertex_indices[node_key] = surf_idx.copy()
-                            vertices = entity_vertices[surf_idx]
-                            uvs = uvs_all[fem_entity.v_start : fem_entity.v_start + fem_entity.n_vertices][surf_idx]
-                            mesh = trimesh.Trimesh(vertices, triangles_reindexed, process=False)
-                            mesh.visual = mu.surface_uvs_to_trimesh_visual(
-                                fem_entity.surface, uvs=uvs, n_verts=fem_entity.n_surface_vertices
-                            )
-                            self.add_static_node(
-                                fem_entity,
-                                pyrender.Mesh.from_trimesh(
-                                    mesh,
-                                    smooth=fem_entity.surface.smooth,
-                                    double_sided=fem_entity.surface.double_sided,
-                                ),
-                                i_b=idx,
-                            )
-                            rgb_node = self.static_nodes[node_key]
-
-                        part_config = getattr(fem_entity, "_part_segmentation_config", None)
-                        if part_config is not None:
-                            if rgb_node is not None:
-                                self.remove_node_seg(rgb_node)
-                                self.rgb_only_nodes.add(rgb_node)
-                            labels = np.asarray(fem_entity.surface_primitive_part_labels, dtype=np.int64)
-                            if labels.shape != (triangles.shape[0],):
-                                gs.raise_exception(
-                                    f"FEM entity {fem_entity.uid} has {labels.shape} surface part labels, "
-                                    f"expected {(triangles.shape[0],)}."
-                                )
-                            parts = {int(part["part_id"]): part for part in part_config["parts"]}
-                            unknown = sorted(set(int(value) for value in np.unique(labels)) - set(parts))
-                            if unknown:
-                                gs.raise_exception(
-                                    f"FEM entity {fem_entity.uid} surface labels reference unknown part ids {unknown}."
-                                )
-                            corner_normals = _crease_surface_corner_normals(entity_vertices, triangles)
-                            for part_id in sorted(parts):
-                                part_face_indices = np.flatnonzero(labels == part_id)
-                                part_triangles = triangles[part_face_indices]
-                                if part_triangles.shape[0] == 0:
-                                    continue
-                                part_vertices = np.ascontiguousarray(part_triangles.reshape(-1), dtype=np.int64)
-                                part_faces = np.arange(len(part_vertices), dtype=np.int64).reshape((-1, 3))
-                                part_corner_indices = np.ascontiguousarray(
-                                    (part_face_indices[:, None] * 3 + np.arange(3)[None, :]).reshape(-1),
-                                    dtype=np.int64,
-                                )
-                                mesh = trimesh.Trimesh(
-                                    entity_vertices[part_vertices],
-                                    part_faces,
-                                    vertex_normals=corner_normals.reshape((-1, 3))[part_corner_indices],
-                                    process=False,
-                                )
-                                color = np.asarray(parts[part_id]["part_color_rgb"], dtype=np.float32) / 255.0
-                                material = pyrender.MetallicRoughnessMaterial(
-                                    alphaMode="OPAQUE",
-                                    baseColorFactor=(*color.tolist(), 1.0),
-                                    metallicFactor=PART_SHADED_METALLIC,
-                                    roughnessFactor=PART_SHADED_ROUGHNESS,
-                                )
-                                part_mesh = pyrender.Mesh.from_trimesh(
-                                    mesh,
-                                    smooth=True,
-                                    double_sided=fem_entity.surface.double_sided,
-                                    material=material,
-                                )
-                                primitive = part_mesh.primitives[0]
-                                if primitive.indices is None or primitive.vertex_mapping is not None:
-                                    gs.raise_exception(
-                                        f"FEM entity {fem_entity.uid} part {part_id} segmentation mesh is not indexed."
-                                    )
-                                if primitive.positions.shape[0] != part_vertices.shape[0] or primitive.indices.shape != part_faces.shape:
-                                    gs.raise_exception(
-                                        f"FEM entity {fem_entity.uid} part {part_id} indexed mesh changed vertex/face counts."
-                                    )
-                                part_node = self.add_node(part_mesh)
-                                part_key = (idx, fem_entity.uid, part_id)
-                                self.part_segmentation_nodes[part_key] = part_node
-                                self._part_segmentation_vertex_indices[part_key] = part_vertices
-                                self._part_shaded_corner_indices[part_key] = part_corner_indices
-                                self.segmentation_only_nodes.add(part_node)
-                                self.part_segmentation_indexed_counts[part_key] = {
-                                    "vertex_count": int(primitive.positions.shape[0]),
-                                    "face_count": int(primitive.indices.shape[0]),
-                                    "index_count": int(primitive.indices.size),
-                                    "expanded_vertex_count": int(primitive.positions.shape[0]),
-                                }
-                                seg_key = ("hag4r_part", fem_entity.uid, part_id)
-                                self.create_node_seg(seg_key, part_node)
-                                seg_idxc = self.seg_color_map.key_map[seg_key]
-                                self.part_segmentation_palette_by_idxc[seg_idxc] = np.asarray(
-                                    parts[part_id]["part_color_rgb"], dtype=np.uint8
-                                )
-
-    def update_fem(self, render_pass="rgb"):
-        if self.sim.fem_solver.is_active:
-            vertices_all, _, _ = self.sim.fem_solver.get_state_render(self.sim.cur_substep_local)
-            vertices_all = vertices_all.to_numpy(dtype=gs.np_float)
-
-            if render_pass in {"part_segmentation", "part_shaded"}:
-                uploaded_bytes = 0
-                normal_upload_bytes = 0
-                active_nodes = 0
-                for fem_entity in self.sim.fem_solver.entities:
-                    if fem_entity.surface.vis_mode != "visual":
-                        continue
-                    if getattr(fem_entity, "_part_segmentation_config", None) is None:
-                        gs.raise_exception(
-                            f"FEM entity {fem_entity.uid} does not define a part segmentation contract."
-                        )
-                    for idx in self.rendered_envs_idx:
-                        entity_vertices = vertices_all[
-                            fem_entity.v_start : fem_entity.v_start + fem_entity.n_vertices, idx
-                        ]
-                        corner_normals = (
-                            _crease_surface_corner_normals(
-                                entity_vertices, self._fem_surface_triangles[fem_entity.uid]
-                            ).reshape((-1, 3))
-                            if render_pass == "part_shaded"
-                            else None
-                        )
-                        part_ids = sorted(
-                            key[2]
-                            for key in self.part_segmentation_nodes
-                            if key[0] == idx and key[1] == fem_entity.uid
-                        )
-                        for part_id in part_ids:
-                            part_key = (idx, fem_entity.uid, part_id)
-                            node = self.part_segmentation_nodes[part_key]
-                            vertices = entity_vertices[self._part_segmentation_vertex_indices[part_key]]
-                            update_data = self._scene.reorder_vertices(node, vertices)
-                            self.jit.update_buffer(
-                                self._scene.get_buffer_id(node, "pos"),
-                                update_data,
-                                node=node,
-                                buffer_name="pos",
-                            )
-                            uploaded_bytes += int(update_data.nbytes)
-                            if corner_normals is not None:
-                                normal_data = corner_normals[self._part_shaded_corner_indices[part_key]]
-                                self.jit.update_buffer(
-                                    self._scene.get_buffer_id(node, "normal"),
-                                    normal_data,
-                                    node=node,
-                                    buffer_name="normal",
-                                )
-                                normal_upload_bytes += int(normal_data.nbytes)
-                            active_nodes += 1
-                self.last_part_segmentation_update = {
-                    "fem_state_fetch_count": 1,
-                    "active_part_node_count": active_nodes,
-                    "position_upload_bytes": uploaded_bytes,
-                    "normal_upload_bytes": normal_upload_bytes,
-                    "rgb_fem_state_fetch_count": int(render_pass == "part_shaded"),
-                    "rgb_position_upload_bytes": uploaded_bytes if render_pass == "part_shaded" else 0,
-                    "rgb_normal_upload_bytes": normal_upload_bytes,
-                    "rgb_update_node_count": active_nodes if render_pass == "part_shaded" else 0,
-                }
-                self.last_render_update_stats = dict(self.last_part_segmentation_update)
-                return
-
-            uploaded_bytes = 0
-            active_nodes = 0
-            for fem_entity in self.sim.fem_solver.entities:
-                if bool(getattr(fem_entity, "_rgb_visualization_disabled", False)):
-                    continue
-                if fem_entity.surface.vis_mode == "visual":
-                    for idx in self.rendered_envs_idx:
-                        node_key = (idx, fem_entity.uid)
-                        surf_idx = self._fem_surface_vertex_indices[node_key]
-                        vertices = vertices_all[fem_entity.v_start : fem_entity.v_start + fem_entity.n_vertices, idx]
-                        vertices = vertices[surf_idx]
-
-                        node = self.static_nodes[node_key]
-                        primitive = node.mesh.primitives[0]
-                        if primitive.vertex_mapping is None:
-                            expected_logical_n = primitive.positions.shape[0]
-                        else:
-                            expected_logical_n = (
-                                int(primitive.vertex_mapping.max()) + 1 if primitive.vertex_mapping.size else 0
-                            )
-                        if vertices.shape[0] != expected_logical_n:
-                            gs.raise_exception(
-                                f"FEM entity {fem_entity.uid} update has {vertices.shape[0]} logical vertices, "
-                                f"expected {expected_logical_n} for rasterizer node {node_key}."
-                            )
-                        update_data = self._scene.reorder_vertices(node, vertices)
-                        if update_data.shape != primitive.positions.shape:
-                            gs.raise_exception(
-                                f"FEM entity {fem_entity.uid} update buffer shape {update_data.shape} does not match "
-                                f"rasterizer primitive positions shape {primitive.positions.shape} for node {node_key}."
-                            )
-                        self.jit.update_buffer(
-                            self._scene.get_buffer_id(node, "pos"),
-                            update_data,
-                            node=node,
-                            buffer_name="pos",
-                        )
-                        uploaded_bytes += int(update_data.nbytes)
-                        active_nodes += 1
-                        normal_data = self.jit.update_normal(node, update_data)
-                        if normal_data is not None:
-                            self.jit.update_buffer(
-                                self._scene.get_buffer_id(node, "normal"),
-                                normal_data,
-                                node=node,
-                                buffer_name="normal",
-                            )
-            self.last_render_update_stats = {
-                "fem_state_fetch_count": 1,
-                "active_rgb_node_count": active_nodes,
-                "position_upload_bytes": uploaded_bytes,
-                "rgb_fem_state_fetch_count": 1,
-                "rgb_position_upload_bytes": uploaded_bytes,
-                "rgb_update_node_count": active_nodes,
-            }
-
-    def update_sensors(self):
-        self.sim._sensor_manager.draw_debug(self)
-
     def on_lights(self):
         for light in self.lights:
             self.add_light(light)
 
-    def draw_debug_line(self, start, end, radius=0.002, color=(1.0, 0.0, 0.0, 1.0)):
-        mesh = mu.create_line(
-            tensor_to_array(start, dtype=np.float32), tensor_to_array(end, dtype=np.float32), radius, color
-        )
-        node = pyrender.Mesh.from_trimesh(mesh, name=f"debug_line_{gs.UID()}", is_marker=True)
-        self.add_external_node(node)
-        return node
-
-    def draw_debug_arrow(
-        self, pos, vec=(0.0, 0.0, 1.0), radius=0.006, color=(1.0, 0.0, 0.0, 0.5), persistent=True, env_idx=None
-    ):
-        vec = tensor_to_array(vec, dtype=np.float32)
-        length = np.linalg.norm(vec)
-        if length > gs.EPS:
-            mesh = mu.create_arrow(length=length, radius=radius, body_color=color, head_color=color)
-
-            # Build per-env poses when env_idx is specified for env_separate rendering
-            pos = tensor_to_array(pos)
-            if env_idx is not None and self.env_separate_rigid:
-                poses = np.zeros((len(self.rendered_envs_idx), 4, 4), dtype=np.float32)
-                gu.trans_R_to_T(pos, gu.z_up_to_R(vec), out=poses[env_idx])
-                env_shared = False
-            else:
-                poses = np.zeros((1, 4, 4), dtype=np.float32)
-                gu.trans_R_to_T(pos, gu.z_up_to_R(vec), out=poses[0])
-                env_shared = True
-
-            node = pyrender.Mesh.from_trimesh(
-                mesh, name=f"debug_arrow_{gs.UID()}", poses=poses, env_shared=env_shared, is_marker=True
-            )
-            if persistent:
-                self.add_external_node(node)
-            else:
-                self.add_dynamic_node(None, node)
-            return node
-
-    def draw_debug_frame(self, T, axis_length=1.0, origin_size=0.015, axis_radius=0.01, color=None):
-        mesh = trimesh.creation.axis(origin_size=origin_size, axis_radius=axis_radius, axis_length=axis_length)
-        if color is not None:
-            visual = trimesh.visual.ColorVisuals()
-            visual._data["vertex_colors"] = np.tile(mu.color_f32_to_u8(color), (len(mesh.vertices), 1))
-            mesh.visual = visual
-
-        n_envs = len(self.rendered_envs_idx)
-        poses = tensor_to_array(T)
-        if poses.ndim != 3:
-            poses = np.tile(poses[np.newaxis], (n_envs, 1, 1))
-        assert len(poses) == n_envs, "Inconsistent batch size."
-
-        node = pyrender.Mesh.from_trimesh(mesh, name=f"debug_frame_{gs.UID()}", poses=poses, is_marker=True)
-        self.add_external_node(node)
-        return node
-
-    def draw_debug_frames(self, poses, axis_length=1.0, origin_size=0.015, axis_radius=0.01, color=None):
-        mesh = trimesh.creation.axis(origin_size=origin_size, axis_radius=axis_radius, axis_length=axis_length)
-        if color is not None:
-            visual = trimesh.visual.ColorVisuals()
-            visual._data["vertex_colors"] = np.tile(mu.color_f32_to_u8(color), (len(mesh.vertices), 1))
-            mesh.visual = visual
-        node = pyrender.Mesh.from_trimesh(mesh, name=f"debug_frame_{gs.UID()}", poses=poses, is_marker=True)
-        self.add_external_node(node)
-        return node
-
-    def draw_debug_mesh(self, mesh, pos=np.zeros(3), T=None):
-        n_envs = len(self.rendered_envs_idx)
-        if T is None:
-            T = gu.trans_to_T(pos)
-        poses = tensor_to_array(T)
-        if poses.ndim != 3:
-            poses = np.tile(poses[np.newaxis], (n_envs, 1, 1))
-        assert len(poses) == n_envs, "Inconsistent batch size."
-
-        node = pyrender.Mesh.from_trimesh(mesh, name=f"debug_mesh_{gs.UID()}", poses=poses, is_marker=True)
-        self.add_external_node(node)
-        return node
-
-    def draw_contact_arrow(self, pos, radius=0.005, force=(0, 0, 1), color=(0.0, 0.9, 0.8, 1.0), env_idx=None):
-        length = (tensor_to_array(force) * self.contact_force_scale,)
-        self.draw_debug_arrow(pos, length, radius, color=color, persistent=False, env_idx=env_idx)
-
-    def draw_debug_sphere(self, pos, radius=0.01, color=(1.0, 0.0, 0.0, 0.5), persistent=True):
-        mesh = mu.create_sphere(radius=radius, color=color)
-
-        n_envs = len(self.rendered_envs_idx)
-        poses = gu.trans_to_T(tensor_to_array(pos))
-        if poses.ndim != 3:
-            poses = np.tile(poses[np.newaxis], (n_envs, 1, 1))
-        assert len(poses) == n_envs, "Inconsistent batch size."
-
-        node = pyrender.Mesh.from_trimesh(
-            mesh, name=f"debug_sphere_{gs.UID()}", smooth=True, poses=poses, is_marker=True
-        )
-        if persistent:
-            self.add_external_node(node)
-        else:
-            self.add_dynamic_node(None, node)
-        return node
-
-    def draw_debug_pyramid(self, T, base_width=0.05, base_height=0.05, height=0.05, color=(1.0, 1.0, 1.0, 0.5)):
+    def update(self):
         """
-        Draw a debug pyramid representing a camera frustum.
-        Parameters
-        ----------
-        T: array-like, shape (4, 4), optional
-            The transformation matrix.
-        base_width: float
-            The width of the pyramid base.
-        base_height: float
-            The height of the pyramid base.
-        height: float
-            The height of the pyramid (distance from apex to base).
-        color: RGBA color tuple
+        Sync the nodes with the state of the scene.
+
+        The nodes of a shape are updated once the render context refreshed it, after a change of state of its solver.
         """
-        T = tensor_to_array(T, dtype=np.float32)
-        right = T[:3, 0]
-        up = T[:3, 1]
-        forward = -T[:3, 2]
-
-        base_center = forward * height
-        half_width = base_width / 2
-        half_height = base_height / 2
-        vertices = np.array(
-            [
-                [0, 0, 0],  # apex
-                base_center + half_width * right + half_height * up,  # top-right
-                base_center - half_width * right + half_height * up,  # top-left
-                base_center - half_width * right - half_height * up,  # bottom-left
-                base_center + half_width * right - half_height * up,  # bottom-right
-            ]
-        )
-        faces = np.array(
-            [
-                # Base (2 triangles) - facing away from apex
-                [1, 2, 3],
-                [1, 3, 4],
-                # Sides (4 triangles from apex to base edges)
-                [0, 2, 1],  # left side
-                [0, 3, 2],  # back side
-                [0, 4, 3],  # right side
-                [0, 1, 4],  # front side
-            ]
-        )
-
-        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-        mesh.visual.face_colors = np.tile(mu.color_f32_to_u8(color), (len(faces), 1))
-
-        node = pyrender.Mesh.from_trimesh(mesh, name=f"debug_pyramid_{gs.UID()}", smooth=False, is_marker=True)
-        self.add_external_node(node)
-        return node
-
-    def draw_debug_spheres(self, poss, radius=0.01, color=(1.0, 0.0, 0.0, 0.5), persistent=True):
-        mesh = mu.create_sphere(radius=radius, color=color)
-        poses = gu.trans_to_T(tensor_to_array(poss))
-        node = pyrender.Mesh.from_trimesh(
-            mesh, name=f"debug_spheres_{gs.UID()}", smooth=True, poses=poses, is_marker=True
-        )
-        if persistent:
-            self.add_external_node(node)
-        else:
-            self.add_dynamic_node(None, node)
-        return node
-
-    def draw_debug_box(self, bounds, color=(1.0, 0.0, 0.0, 1.0), wireframe=True, wireframe_radius=0.002):
-        bounds = tensor_to_array(bounds)
-        mesh = mu.create_box(
-            bounds=bounds,
-            wireframe=wireframe,
-            wireframe_radius=wireframe_radius,
-            color=color,
-        )
-        node = pyrender.Mesh.from_trimesh(mesh, name=f"debug_box_{gs.UID()}", is_marker=True)
-        self.add_external_node(node)
-        return node
-
-    def draw_debug_points(self, poss, colors=(1.0, 0.0, 0.0, 0.5)):
-        poss = tensor_to_array(poss)
-        colors = tensor_to_array(colors)
-        if len(colors.shape) == 1:
-            colors = np.tile(colors, [len(poss), 1])
-        elif len(colors.shape) == 2:
-            assert colors.shape[0] == len(poss)
-
-        node = pyrender.Mesh.from_points(poss, name=f"debug_box_{gs.UID()}", colors=colors, is_marker=True)
-        self.add_external_node(node)
-        return node
-
-    def update_debug_objects(self, objs, poses):
-        n_envs = len(self.rendered_envs_idx)
-        for obj, pose in zip(objs, poses):
-            if not any(
-                obj.name.startswith(prefix)
-                for prefix in ("debug_sphere_", "debug_frame_", "debug_mesh_", "debug_arrow_")
-            ):
-                gs.raise_exception("This method is only supported by individual spheres, frames, meshes, and arrows.")
-            pose = tensor_to_array(pose)
-            if pose.ndim != 3:
-                pose = np.tile(pose[np.newaxis], (n_envs, 1, 1))
-            assert len(pose) == n_envs, "Inconsistent batch size."
-            obj.primitives[0].poses = pose
-            node = self.external_nodes[obj.name]
-            self.jit.update_buffer(self._scene.get_buffer_id(node, "model"), pose.transpose((0, 2, 1)))
-
-    def clear_debug_object(self, obj):
-        self.clear_external_node(obj)
-
-    def clear_debug_objects(self):
-        self.clear_external_nodes()
-
-    def update(self, force_render: bool = False, render_pass: str = "rgb"):
-        if render_pass == "part_segmentation_current":
-            return
-
         # Early return if already updated previously
-        if not force_render and self._t >= self.scene._t and getattr(self, "_last_render_pass", None) == render_pass:
+        if self._t >= self.scene.sim.cur_step_global:
             return
 
-        update_started = time.perf_counter()
+        # The interactive viewer draws from its own thread whatever is uploaded here
+        with self.scene.visualizer.viewer_lock:
+            # Update current time right away
+            self._t = self.scene.sim.cur_step_global
 
-        # Update current time right away
-        self._t = self.scene._t
-        self._last_render_pass = render_pass
-        self.jit.reset_buffer_upload_stats(render_pass)
+            # Force updating rendering-only quantities that are not updated automatically during simulation
+            self.visualizer.update_cameras()
 
-        if render_pass in {"part_segmentation", "part_shaded"}:
-            # The Live diagnostic segmentation pass owns a deliberately tiny visual scene:
-            # fixed part/context topology plus current FEM positions. Camera pose is updated
-            # by Rasterizer.render_camera; unrelated solver and RGB debug branches stay cold.
-            self.update_fem(render_pass=render_pass)
-            if render_pass == "part_shaded":
-                self._scene._bounds = None
-            self.last_render_update_stats["scene_update_seconds"] = time.perf_counter() - update_started
-            return
+            # Reset scene bounds to trigger recomputation. They are involved in shadow map.
+            self._scene._bounds = None
 
-        # Remove up old dynamic nodes
-        self.clear_dynamic_nodes(only_outdated=True)
+            self._sync_shapes()
 
-        # Force updating rendering-only quantities that are not updated automatically during simulation
-        self.visualizer.update_visual_states(force_render)
-
-        # Reset scene bounds to trigger recomputation. They are involved in shadow map.
-        self._scene._bounds = None
-
-        self.update_link_frame()
-        self.update_tool()
-        self.update_rigid()
-        self.update_contact()
-        self.update_mpm()
-        self.update_sph()
-        self.update_pbd()
-        self.update_fem(render_pass=render_pass)
-        self.update_sensors()
-
-        # Update camera fructum
-        for camera in self.visualizer.cameras:
-            self.update_camera_frustum(camera)
-        self.last_render_update_stats["scene_update_seconds"] = time.perf_counter() - update_started
+            # Update camera fructum
+            for camera in self.visualizer.cameras:
+                self.update_camera_frustum(camera)
 
     def add_light(self, light):
+        if len(self._scene.light_nodes) >= MAX_N_LIGHTS:
+            gs.raise_exception(f"The rasterizer renders at most {MAX_N_LIGHTS} lights.")
         # light direction is light pose's -z frame
         if isinstance(light, gs.options.vis.DirectionalLight):
             pose = np.eye(4, dtype=np.float32)
@@ -1527,7 +983,12 @@ class RasterizerContext:
             pose = gu.trans_to_T(np.array(light.pos, dtype=np.float32))
             self.add_node(pyrender.PointLight(color=light.color, intensity=light.intensity), pose=pose)
         else:
-            gs.raise_exception(f"Unsupported light: {light}")
+            pose = gu.trans_to_T(np.array(light.pos, dtype=np.float32))
+            gu.z_up_to_R(-np.array(light.dir, dtype=np.float32), out=pose[:3, :3])
+            spot_light = pyrender.SpotLight(
+                color=light.color, intensity=light.intensity, cone_angle=np.deg2rad(light.cutoff)
+            )
+            self.add_node(spot_light, pose=pose)
 
     def create_node_seg(self, seg_key, seg_node):
         seg_idxc = self.seg_color_map.seg_key_to_idxc(seg_key)
@@ -1536,100 +997,6 @@ class RasterizerContext:
 
     def remove_node_seg(self, seg_node):
         self.seg_node_map.pop(seg_node, None)
-
-    def register_part_segmentation_context_entity(self, entity, *, kind, color):
-        color = np.asarray(color, dtype=np.uint8)
-        if color.shape != (3,):
-            gs.raise_exception(f"Part segmentation context color for {kind!r} must have shape (3,).")
-        for geom in entity.vgeoms:
-            node = self.rigid_nodes.get(geom.uid)
-            if node is None:
-                continue
-            self.remove_node_seg(node)
-            seg_key = ("hag4r_context", kind, geom.uid)
-            self.create_node_seg(seg_key, node)
-            seg_idxc = self.seg_color_map.key_map[seg_key]
-            self.part_segmentation_palette_by_idxc[seg_idxc] = color
-            self.segmentation_only_nodes.add(node)
-
-    def replace_part_segmentation_context_boxes(self, records):
-        requested = {}
-        for index, record in enumerate(records):
-            bounds = np.asarray(record["bounds"], dtype=np.float32)
-            color = np.asarray(record["color"], dtype=np.uint8)
-            if bounds.shape != (2, 3) or np.any(bounds[0] > bounds[1]):
-                gs.raise_exception("Part segmentation context box bounds must have shape (2, 3) and be ordered.")
-            key = (str(record["kind"]), str(record.get("controller_id") or index))
-            if key in requested:
-                gs.raise_exception(f"Duplicate part segmentation context box key: {key}.")
-            requested[key] = (bounds, color)
-
-        removed = 0
-        for key in set(self.part_segmentation_context_nodes) - set(requested):
-            node = self.part_segmentation_context_nodes.pop(key)
-            seg_key = self._part_segmentation_context_seg_keys.pop(key)
-            seg_idxc = self.seg_color_map.remove_seg_key(seg_key)
-            if seg_idxc is not None:
-                self.part_segmentation_palette_by_idxc.pop(seg_idxc, None)
-            self._part_segmentation_context_vertex_counts.pop(key, None)
-            self._part_segmentation_context_colors.pop(key, None)
-            self.jit.discard_buffer_updates_for_node(node)
-            self.remove_node_seg(node)
-            self.segmentation_only_nodes.discard(node)
-            self.remove_node(node)
-            removed += 1
-
-        created = 0
-        reused = 0
-        position_upload_bytes = 0
-        for key, (bounds, color) in requested.items():
-            node = self.part_segmentation_context_nodes.get(key)
-            if node is None:
-                wireframe_mesh = _part_segmentation_wireframe_box_mesh(bounds)
-                render_mesh = pyrender.Mesh.from_trimesh(wireframe_mesh, smooth=True, double_sided=True)
-                primitive = render_mesh.primitives[0]
-                if primitive.indices is None:
-                    gs.raise_exception("Part segmentation wireframe context box must remain indexed.")
-                node = self.add_node(render_mesh)
-                self.part_segmentation_context_nodes[key] = node
-                self._part_segmentation_context_vertex_counts[key] = int(primitive.positions.shape[0])
-                self._part_segmentation_context_colors[key] = color.copy()
-                self.segmentation_only_nodes.add(node)
-                seg_key = ("hag4r_context_box", *key)
-                self._part_segmentation_context_seg_keys[key] = seg_key
-                self.create_node_seg(seg_key, node)
-                seg_idxc = self.seg_color_map.key_map[seg_key]
-                self.part_segmentation_palette_by_idxc[seg_idxc] = color.copy()
-                created += 1
-                continue
-
-            if not np.array_equal(color, self._part_segmentation_context_colors[key]):
-                gs.raise_exception(f"Part segmentation context box {key} changed its fixed palette color.")
-            primitive = node.mesh.primitives[0]
-            positions = np.asarray(_part_segmentation_wireframe_box_mesh(bounds).vertices, dtype=np.float32)
-            if positions.shape != primitive.positions.shape:
-                gs.raise_exception(f"Part segmentation context box {key} changed its fixed wireframe topology.")
-            primitive.positions = positions
-            self.jit.update_buffer(
-                self._scene.get_buffer_id(node, "pos"),
-                positions,
-                node=node,
-                buffer_name="pos",
-            )
-            position_upload_bytes += int(positions.nbytes)
-            reused += 1
-
-        self.last_part_segmentation_context_update = {
-            "context_node_create_count": created,
-            "context_node_reuse_count": reused,
-            "context_node_remove_count": removed,
-            "context_position_upload_bytes": position_upload_bytes,
-            "context_wireframe_vertex_count": sum(self._part_segmentation_context_vertex_counts.values()),
-            "context_wireframe_triangle_count": sum(
-                int(node.mesh.primitives[0].indices.shape[0])
-                for node in self.part_segmentation_context_nodes.values()
-            ),
-        }
 
     def seg_idxc_to_idxc_rgb(self, seg_idxc):
         seg_idxc_rgb = np.array(

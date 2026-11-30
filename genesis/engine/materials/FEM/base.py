@@ -1,11 +1,9 @@
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, ClassVar
 
-import quadrants as qd
-from pydantic import Field, PrivateAttr, StrictBool
+from pydantic import Field
 
-import genesis as gs
-from genesis.typing import NonNegativeFloat, PositiveFloat, StrictInt, ValidFloat
-from genesis.utils.heterogeneous_materials import HeterogeneousMaterial
+from genesis.constants import STRUCTURE
+from genesis.typing import NonNegativeFloat, PositiveFloat, ValidFloat
 
 from ..base import Material
 
@@ -13,7 +11,6 @@ if TYPE_CHECKING:
     from genesis.engine.entities.fem_entity import FEMEntity
 
 
-@qd.data_oriented
 class Base(Material["FEMEntity"]):
     """
     The base class of FEM materials.
@@ -29,7 +26,7 @@ class Base(Material["FEMEntity"]):
     nu : float, optional
         Poisson ratio, describing the material's volume change under stress. Default is 0.2.
     rho : float, optional
-        Material density (kg/m³). Default is 1000.
+        Material density (kg/m^3). Default is 1000.
     hydroelastic_modulus : float, optional
         Hydroelastic modulus for hydroelastic contact. Default is 1e7.
     friction_mu : float, optional
@@ -37,9 +34,9 @@ class Base(Material["FEMEntity"]):
     contact_resistance : float | None, optional
         IPC contact resistance/stiffness override for this material. ``None`` means
         use the IPC coupler global default (``IPCCouplerOptions.contact_resistance``).
-    hessian_invariant : bool, optional
-        If True, Hessian is computed only once. Default is False.
     """
+
+    structure: ClassVar[STRUCTURE] = STRUCTURE.DEFORMABLE
 
     E: PositiveFloat = 1e6
     nu: Annotated[ValidFloat, Field(gt=-1.0, lt=0.5)] = 0.2
@@ -47,62 +44,13 @@ class Base(Material["FEMEntity"]):
     hydroelastic_modulus: PositiveFloat = 1e7
     friction_mu: NonNegativeFloat = 0.1
     contact_resistance: PositiveFloat | None = None
-    hessian_invariant: StrictBool = False
-    heterogeneous: HeterogeneousMaterial | None = None
 
-    # Dispatch fields — set by subclass model_post_init, not user-specified.
-    build: Any = Field(default=None, exclude=True, repr=False)
-    pre_compute: Any = Field(default=None, exclude=True, repr=False)
-    update_stress: Any = Field(default=None, exclude=True, repr=False)
-    compute_energy_gradient_hessian: Any = Field(default=None, exclude=True, repr=False)
-    compute_energy_gradient: Any = Field(default=None, exclude=True, repr=False)
-    compute_energy: Any = Field(default=None, exclude=True, repr=False)
+    @property
+    def mu(self) -> float:
+        """The second Lame parameter, derived from the Young's modulus and the Poisson ratio."""
+        return self.E / (2.0 * (1.0 + self.nu))
 
-    # Auto-generated fields — computed in model_post_init, not user-specified.
-    mu: ValidFloat = Field(default=0.0, exclude=True)
-    lam: ValidFloat = Field(default=0.0, exclude=True)
-    idx: StrictInt | None = Field(default=None, exclude=True)
-
-    # Internal solver state — does not belong in an options class, kept pending larger refactor.
-    _hessian_ready: bool = PrivateAttr(default=False)
-
-    def model_post_init(self, context: Any) -> None:
-        self.mu = self.E / (2.0 * (1.0 + self.nu))
-        self.lam = self.E * self.nu / ((1.0 + self.nu) * (1.0 - 2.0 * self.nu))
-
-        # Set dispatch defaults
-        if self.build is None:
-            self.build = self._build_noop
-        if self.pre_compute is None:
-            self.pre_compute = self._pre_compute_noop
-        if self.update_stress is None:
-            self.update_stress = self._update_stress_noop
-        if self.compute_energy_gradient_hessian is None:
-            self.compute_energy_gradient_hessian = self._compute_energy_gradient_hessian_noop
-        if self.compute_energy_gradient is None:
-            self.compute_energy_gradient = self._compute_energy_gradient_noop
-        if self.compute_energy is None:
-            self.compute_energy = self._compute_energy_noop
-
-    def _build_noop(self, fem_solver):
-        pass
-
-    @qd.func
-    def _pre_compute_noop(self, J, F, i_e, i_b):
-        pass
-
-    @qd.func
-    def _update_stress_noop(self, mu, lam, J, F, actu, m_dir):
-        raise NotImplementedError
-
-    @qd.func
-    def _compute_energy_gradient_hessian_noop(self, mu, lam, J, F, actu, m_dir, i_e, i_b, hessian_field):
-        raise NotImplementedError
-
-    @qd.func
-    def _compute_energy_gradient_noop(self, mu, lam, J, F, actu, m_dir, i_e, i_b):
-        raise NotImplementedError
-
-    @qd.func
-    def _compute_energy_noop(self, mu, lam, J, F, actu, m_dir, i_e, i_b):
-        raise NotImplementedError
+    @property
+    def lam(self) -> float:
+        """The first Lame parameter, derived from the Young's modulus and the Poisson ratio."""
+        return self.E * self.nu / ((1.0 + self.nu) * (1.0 - 2.0 * self.nu))

@@ -119,6 +119,7 @@ class GenesisLiveSession:
         self.scene = None
         self.entities = {}
         self.context_entities = {}
+        self.part_segmentation_configs = {}
         self.visual_overlays: dict[str, VisualOverlayRecord] = {}
         self._visual_overlay_last_sync_step: int | None = None
         self._visual_overlay_last_sync_seconds: float | None = None
@@ -466,10 +467,11 @@ class GenesisLiveSession:
         self.anchor_by_id.clear()
         self.active_measurement_by_controller.clear()
 
-        sim_options = self._scene_config.get("sim_options", {})
-        fem_options = {"enable_vertex_constraints": True}
-        fem_options.update(self._scene_config.get("fem_options", {}))
-        fem_options["enable_floor"] = False
+        sim_options = dict(self._scene_config.get("sim_options", {}))
+        sim_options.pop("floor_height", None)
+        fem_options = dict(self._scene_config.get("fem_options", {}))
+        fem_options.pop("enable_vertex_constraints", None)
+        fem_options.pop("enable_floor", None)
         scene_kwargs = {
             "show_viewer": False,
             "sim_options": gs.options.SimOptions(**sim_options),
@@ -485,6 +487,7 @@ class GenesisLiveSession:
 
         self.entities = {}
         self.context_entities = {}
+        self.part_segmentation_configs = {}
         pending_anchors = []
         for index, entity_cfg in enumerate(self._scene_config.get("entities", [])):
             if not isinstance(entity_cfg, dict):
@@ -494,24 +497,23 @@ class GenesisLiveSession:
             material_cfg = dict(entity_cfg.get("material", {}))
             morph = self._build_morph(morph_cfg)
             material = self._build_material(material_cfg)
-            entity = self.scene.add_entity(morph=morph, material=material, name=name)
-            if entity_cfg.get("part_segmentation") is not None:
-                entity._part_segmentation_config = dict(entity_cfg["part_segmentation"])
-            self.entities[name] = entity
-            pending_anchors.append((entity, entity_cfg.get("anchors", [])))
             overlay_spec = self._validated_visual_overlay_specs.get(index)
             if overlay_spec is not None:
+                morph = morph.model_copy(update={"visualization": False})
+            entity = self.scene.add_entity(morph=morph, material=material, name=name)
+            if entity_cfg.get("part_segmentation") is not None:
+                self.part_segmentation_configs[name] = dict(entity_cfg["part_segmentation"])
+            self.entities[name] = entity
+            pending_anchors.append((entity, entity_cfg.get("anchors", [])))
+            if overlay_spec is not None:
                 assets = load_visual_overlay_assets(overlay_spec)
-                entity._rgb_visualization_disabled = True
                 try:
                     visual_entity = self.scene.add_entity(
-                        morph=gs.morphs.MeshSet(
-                            files=(assets.mesh,),
-                            fixed=True,
-                            enable_custom_vverts=True,
+                        spec=gs.entities.Kinematic(
+                            morph=gs.morphs.MeshSet(files=(assets.mesh,), fixed=True),
+                            dynamic_vertices=gs.surfaces.DynamicVertices(is_batched=True),
+                            name=f"{name}__visual_overlay",
                         ),
-                        material=gs.materials.Kinematic(use_visual_raycasting=False),
-                        name=f"{name}__visual_overlay",
                     )
                 except (gs.GenesisException, TypeError, ValueError) as exc:
                     raise GenesisLiveError(
@@ -996,10 +998,7 @@ class GenesisLiveSession:
     def _entity_positions_for_validation(self, entity_name: str, entity, *, checked_at: str) -> np.ndarray:
         from genesis.utils.misc import tensor_to_array
 
-        if getattr(entity, "active", False):
-            positions = tensor_to_array(entity.get_state().pos)
-        else:
-            positions = tensor_to_array(entity.init_positions)
+        positions = tensor_to_array(entity.get_verts_pos() if entity._is_built else entity.init_positions)
 
         positions = np.asarray(positions, dtype=np.float32)
         if positions.ndim == 3:
@@ -1145,7 +1144,7 @@ class GenesisLiveSession:
         }:
             raise GenesisLiveError("unsupported_visual_mode", f"unsupported diagnostic visual mode: {mode}")
         if mode in {"part_segmentation_triptych", "part_shaded_triptych"} and any(
-            getattr(entity, "_part_segmentation_config", None) is None for entity in self.entities.values()
+            name not in self.part_segmentation_configs for name in self.entities
         ):
             raise GenesisLiveError(
                 "invalid_visual_request",

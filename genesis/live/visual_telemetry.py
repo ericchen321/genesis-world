@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import torch
 from PIL import Image
 
 import genesis as gs
+from genesis.utils.misc import tensor_to_array
 
 from .overlay_state import anchor_overlay_records, controller_overlay_records
 from .triptych import HAG4R_LABELS, PANEL_ORDER, png_record, stitch_triptych
@@ -37,12 +39,7 @@ DEBUG_BOX_WIREFRAME_RADIUS = 0.004
 
 
 def _entity_positions(entity) -> np.ndarray:
-    from genesis.utils.misc import tensor_to_array
-
-    if getattr(entity, "active", False):
-        positions = tensor_to_array(entity.get_state(track_grad=False).pos)
-    else:
-        positions = tensor_to_array(entity.init_positions)
+    positions = tensor_to_array(entity.get_verts_pos() if entity._is_built else entity.init_positions)
 
     positions = np.asarray(positions, dtype=np.float32)
     if positions.ndim == 3:
@@ -221,8 +218,6 @@ def _overlay_debug_color(record: dict[str, Any]) -> tuple[float, float, float, f
 
 
 def _normalize_camera_rgb(rgb: Any, *, label: str, camera: Any) -> np.ndarray:
-    from genesis.utils.misc import tensor_to_array
-
     array = np.asarray(tensor_to_array(rgb))
     if array.ndim == 4 and array.shape[0] == 1:
         array = array[0]
@@ -248,16 +243,12 @@ def _normalize_camera_rgb(rgb: Any, *, label: str, camera: Any) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
-def _render_camera_rgb(
-    camera: Any, *, label: str, force_render: bool, render_pass: str = "rgb"
-) -> np.ndarray:
+def _render_camera_rgb(camera: Any, *, label: str) -> np.ndarray:
     rgb, _depth, _seg, _normal = camera.render(
         rgb=True,
         depth=False,
         segmentation=False,
         normal=False,
-        force_render=force_render,
-        render_pass=render_pass,
     )
     if rgb is None:
         raise ValueError(f"Genesis debug camera {label!r} did not return RGB data")
@@ -265,8 +256,6 @@ def _render_camera_rgb(
 
 
 def _camera_scalar_array(value: Any, *, label: str, camera: Any) -> np.ndarray:
-    from genesis.utils.misc import tensor_to_array
-
     array = np.asarray(tensor_to_array(value), dtype=np.float32)
     if array.ndim == 3 and array.shape[0] == 1:
         array = array[0]
@@ -279,14 +268,12 @@ def _camera_scalar_array(value: Any, *, label: str, camera: Any) -> np.ndarray:
     return array
 
 
-def _render_camera_depth(camera: Any, *, label: str, force_render: bool) -> np.ndarray:
+def _render_camera_depth(camera: Any, *, label: str) -> np.ndarray:
     _rgb, depth, _seg, _normal = camera.render(
         rgb=False,
         depth=True,
         segmentation=False,
         normal=False,
-        force_render=force_render,
-        render_pass="rgb",
     )
     if depth is None:
         raise ValueError(f"Genesis debug camera {label!r} did not return depth data")
@@ -305,16 +292,12 @@ def _render_camera_depth(camera: Any, *, label: str, force_render: bool) -> np.n
     return image
 
 
-def _render_camera_normal(camera: Any, *, label: str, force_render: bool) -> np.ndarray:
-    from genesis.utils.misc import tensor_to_array
-
+def _render_camera_normal(camera: Any, *, label: str) -> np.ndarray:
     _rgb, depth, _seg, normal = camera.render(
         rgb=False,
         depth=True,
         segmentation=False,
         normal=True,
-        force_render=force_render,
-        render_pass="rgb",
     )
     if depth is None or normal is None:
         raise ValueError(f"Genesis debug camera {label!r} did not return depth/normal data")
@@ -344,51 +327,133 @@ def _render_camera_normal(camera: Any, *, label: str, force_render: bool) -> np.
     return np.ascontiguousarray(image)
 
 
-def _render_camera_part_segmentation(
-    camera: Any,
-    *,
-    label: str,
-    force_render: bool,
-    context: Any,
-    render_pass: str = "part_segmentation",
-    return_indices: bool = False,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    _rgb, _depth, segmentation, _normal = camera.render(
-        rgb=False,
-        depth=False,
-        segmentation=True,
-        colorize_seg=False,
-        normal=False,
-        force_render=force_render,
-        render_pass=render_pass,
-    )
-    if segmentation is None:
-        raise ValueError(f"Genesis debug camera {label!r} did not return segmentation data")
-    from genesis.utils.misc import tensor_to_array
+class _PartDiagnosticCapture:
+    """Render a snapshot of the live FEM surfaces with their diagnostic colors and overlays."""
 
-    indices = np.asarray(tensor_to_array(segmentation))
-    if indices.ndim == 3 and indices.shape[0] == 1:
-        indices = indices[0]
-    expected_width, expected_height = camera.res
-    if indices.shape != (expected_height, expected_width):
-        raise ValueError(
-            f"Genesis debug camera {label!r} returned segmentation shape {indices.shape}, "
-            f"expected {(expected_height, expected_width)}"
+    def __init__(self, entities, contracts, overlays, markers, shaded, stack):
+        from .static_diagnostic_renderer import (
+            NativeDiagnosticRenderer,
+            _add_overlay_nodes,
+            _add_part_nodes,
+            _part_segmentation_wireframe_box_mesh,
+            _z_up_rotation,
+            pyrender,
         )
-    image = np.zeros((*indices.shape, 3), dtype=np.uint8)
-    known = np.zeros(indices.shape, dtype=bool)
-    known[indices == 0] = True
-    for seg_idxc, color in context.part_segmentation_palette_by_idxc.items():
-        mask = indices == int(seg_idxc)
-        image[mask] = np.asarray(color, dtype=np.uint8)
-        known |= mask
-    if not np.all(known):
-        unknown = sorted(int(value) for value in np.unique(indices[~known]))
-        raise ValueError(f"Part segmentation render returned unmapped indices: {unknown}")
-    image = np.ascontiguousarray(image)
-    if return_indices:
-        return image, indices
-    return image
+
+        started = time.perf_counter()
+        self._pyrender = pyrender
+        self._scene = pyrender.Scene(
+            bg_color=(*PART_SHADED_BACKGROUND_RGB, 1.0),
+            ambient_light=PART_SHADED_AMBIENT_RGB,
+        )
+        light_pose = np.eye(4, dtype=np.float32)
+        light_pose[:3, :3] = _z_up_rotation(-np.array(PART_SHADED_LIGHT_DIRECTION, dtype=np.float32))
+        self._scene.add(
+            pyrender.DirectionalLight(PART_SHADED_LIGHT_COLOR, PART_SHADED_LIGHT_INTENSITY),
+            pose=light_pose,
+        )
+        self._camera_nodes = {}
+        self._palette = [(0, 0, 0)]
+        self.part_indices = {}
+        self.indexed_parts = []
+        segmentation_colors = {}
+        surface = {"metallic": PART_SHADED_METALLIC, "roughness": PART_SHADED_ROUGHNESS}
+        position_upload_bytes = 0
+        normal_upload_bytes = 0
+
+        for entity, contract in zip(entities, contracts):
+            positions = _entity_positions(entity)
+            labels = entity.surface_primitive_part_labels
+            parts = [part for part in contract["parts"] if np.any(labels == part["part_id"])]
+            nodes, _ = _add_part_nodes(self._scene, positions, entity.surface_triangles, labels, parts, surface)
+            for node, part in zip(nodes, parts):
+                part_id = part["part_id"]
+                self.part_indices.setdefault(part_id, []).append(len(self._palette))
+                self._add_segmentation_color(segmentation_colors, node, part["part_color_rgb"])
+                (primitive,) = node.mesh.primitives
+                position_upload_bytes += primitive.positions.nbytes
+                normal_upload_bytes += primitive.normals.nbytes
+                self.indexed_parts.append({
+                    "env_index": 0,
+                    "entity_uid": str(entity.uid),
+                    "part_id": part_id,
+                    "vertex_count": len(primitive.positions),
+                    "face_count": len(primitive.indices),
+                    "index_count": primitive.indices.size,
+                    "expanded_vertex_count": len(primitive.positions),
+                })
+
+        context_palette = contracts[0]["context_palette"]
+        context_positions_nbytes = 0
+        context_n_vertices = 0
+        context_n_faces = 0
+        for overlay in overlays:
+            mesh = _part_segmentation_wireframe_box_mesh(_overlay_box_bounds(overlay))
+            render_mesh = pyrender.Mesh.from_trimesh(
+                mesh, smooth=True, double_sided=True, views=pyrender.ViewFlags.NORMAL,
+            )
+            node = self._scene.add(render_mesh)
+            (primitive,) = render_mesh.primitives
+            context_positions_nbytes += primitive.positions.nbytes
+            context_n_vertices += len(primitive.positions)
+            context_n_faces += len(primitive.indices)
+            kind = "fixture" if overlay["kind"] == "static_anchor" else "probe"
+            self._add_segmentation_color(segmentation_colors, node, context_palette[kind])
+        if shaded:
+            _add_overlay_nodes(self._scene, [
+                {
+                    "box": np.array(record["bounds"]).reshape(6),
+                    "color_rgb": [round(channel * 255) for channel in record["color"][:3]],
+                    "motion_axis": record["motion_axis"],
+                }
+                for record in markers
+            ])
+
+        self._renderer = stack.enter_context(NativeDiagnosticRenderer(self._scene, segmentation_colors))
+        self.update_stats = {
+            "fem_state_fetch_count": len(entities),
+            "active_part_node_count": len(self.indexed_parts),
+            "position_upload_bytes": position_upload_bytes,
+            "normal_upload_bytes": normal_upload_bytes,
+            "rgb_fem_state_fetch_count": len(entities) if shaded else 0,
+            "rgb_position_upload_bytes": position_upload_bytes if shaded else 0,
+            "rgb_normal_upload_bytes": normal_upload_bytes if shaded else 0,
+            "rgb_update_node_count": len(self.indexed_parts) if shaded else 0,
+            "context_node_create_count": len(overlays),
+            "context_node_reuse_count": 0,
+            "context_node_remove_count": 0,
+            "context_position_upload_bytes": context_positions_nbytes,
+            "context_wireframe_vertex_count": context_n_vertices,
+            "context_wireframe_triangle_count": context_n_faces,
+            "active_context_node_count": len(overlays),
+            "total_active_draw_update_node_count": len(self.indexed_parts) + len(overlays),
+            "scene_update_seconds": time.perf_counter() - started,
+        }
+
+    def _add_segmentation_color(self, segmentation_colors, node, color):
+        index = len(self._palette)
+        segmentation_colors[node] = np.array([index >> 16, (index >> 8) & 255, index & 255], dtype=np.uint8)
+        self._palette.append(color)
+
+    def render(self, camera, *, segmentation):
+        width, height = camera.res
+        camera_node = self._camera_nodes.get(camera.uid)
+        if camera_node is None:
+            camera_node = self._camera_nodes[camera.uid] = self._scene.add(
+                self._pyrender.PerspectiveCamera(
+                    yfov=np.deg2rad(camera.fov),
+                    aspect_ratio=width / height,
+                    znear=camera.near,
+                    zfar=camera.far,
+                ),
+                pose=tensor_to_array(camera.transform),
+            )
+        pixels = self._renderer.render(camera_node, (width, height), segmentation=segmentation)
+        if segmentation:
+            channels = pixels.astype(np.int32)
+            indices = (channels[..., 0] << 16) | (channels[..., 1] << 8) | channels[..., 2]
+            return np.array(self._palette, dtype=np.uint8)[indices], indices
+        return pixels, None
 
 
 def _json_vec3(value: Any) -> list[float]:
@@ -648,7 +713,8 @@ class VisualTelemetry:
             handle = self._triptych_debug_marker_handles.pop()
             session.scene.clear_debug_object(handle)
 
-    def _draw_triptych_debug_markers(self, session, overlays: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _draw_triptych_debug_markers(self, session, overlays, *, draw_native):
+        """Describe the probe overlays and draw them in ordinary debug cameras when requested."""
         if session.scene is None:
             raise ValueError("Cannot draw RGB triptych debug markers before the Genesis scene exists")
         self._clear_triptych_debug_markers(session)
@@ -656,16 +722,20 @@ class VisualTelemetry:
         for index, record in enumerate(overlays):
             bounds = _overlay_box_bounds(record)
             color = _overlay_debug_color(record)
-            handle = session.scene.draw_debug_box(
-                bounds,
-                color=color,
-                wireframe=True,
-                wireframe_radius=DEBUG_BOX_WIREFRAME_RADIUS,
-            )
-            session.scene.visualizer._context.mark_part_shaded_overlay(handle)
-            self._triptych_debug_marker_handles.append(handle)
+            if draw_native:
+                handle = session.scene.draw_debug_box(
+                    bounds,
+                    color=color,
+                    wireframe=True,
+                    wireframe_radius=DEBUG_BOX_WIREFRAME_RADIUS,
+                )
+                self._triptych_debug_marker_handles.append(handle)
             motion_axis = record.get("motion_axis")
-            if record.get("kind") == "live_box_controller" and motion_axis in {"+X", "-X", "+Y", "-Y", "+Z", "-Z"}:
+            if (
+                draw_native
+                and record.get("kind") == "live_box_controller"
+                and motion_axis in {"+X", "-X", "+Y", "-Y", "+Z", "-Z"}
+            ):
                 axis_vectors = {
                     "+X": (1.0, 0.0, 0.0),
                     "-X": (-1.0, 0.0, 0.0),
@@ -682,7 +752,6 @@ class VisualTelemetry:
                     radius=DEBUG_BOX_WIREFRAME_RADIUS,
                     color=CONTROLLER_DEBUG_AXIS_COLOR,
                 )
-                session.scene.visualizer._context.mark_part_shaded_overlay(axis_handle)
                 self._triptych_debug_marker_handles.append(axis_handle)
             marker_records.append(
                 {
@@ -732,24 +801,8 @@ class VisualTelemetry:
         if self.triptych_bounds is None:
             raise ValueError("RGB triptych cameras have no frozen episode bounds")
         bbox_min, bbox_max = self.triptych_bounds
-        context = session.scene.visualizer._context
         part_mode = mode in {"part_segmentation_triptych", "part_shaded_triptych"}
-        if part_mode:
-            contracts = [entity._part_segmentation_config for entity in session.entities.values()]
-            palette = contracts[0]["context_palette"]
-            context.replace_part_segmentation_context_boxes(
-                [
-                    {
-                        "kind": "fixture" if record["kind"] == "static_anchor" else "probe",
-                        "controller_id": record.get("controller_id") or record.get("anchor_id") or index,
-                        "bounds": _overlay_box_bounds(record),
-                        "color": palette["fixture" if record["kind"] == "static_anchor" else "probe"],
-                    }
-                    for index, record in enumerate(overlays)
-                ]
-            )
-        else:
-            contracts = []
+        contracts = [session.part_segmentation_configs[name] for name in session.entities] if part_mode else []
 
         marker_records = []
         panel_records = []
@@ -799,31 +852,31 @@ class VisualTelemetry:
         cuda_memory_available = bool(torch.cuda.is_available() and gs.backend == gs.cuda)
         if cuda_memory_available:
             torch.cuda.reset_peak_memory_stats()
+        resources = ExitStack()
         try:
             if mode in {"rgb_triptych", "part_shaded_triptych"}:
-                marker_records = self._draw_triptych_debug_markers(session, overlays)
-            for panel_index, label in enumerate(PANEL_ORDER):
+                marker_records = self._draw_triptych_debug_markers(session, overlays, draw_native=not part_mode)
+            part_capture = (
+                _PartDiagnosticCapture(
+                    session.entities.values(), contracts, overlays, marker_records,
+                    shaded=mode == "part_shaded_triptych", stack=resources,
+                )
+                if part_mode
+                else None
+            )
+            for label in PANEL_ORDER:
                 camera = self.triptych_camera(label)
                 pose = self.triptych_camera_poses[label]
                 camera.set_pose(pos=pose["pos"], lookat=pose["lookat"], up=pose["up"])
                 render_started = time.perf_counter()
                 if mode == "rgb_triptych":
-                    image = _render_camera_rgb(camera, label=label, force_render=panel_index == 0)
+                    image = _render_camera_rgb(camera, label=label)
                 elif mode == "depth_triptych":
-                    image = _render_camera_depth(camera, label=label, force_render=panel_index == 0)
+                    image = _render_camera_depth(camera, label=label)
                 elif mode == "normal_triptych":
-                    image = _render_camera_normal(camera, label=label, force_render=panel_index == 0)
-                elif mode == "part_segmentation_triptych":
-                    image = _render_camera_part_segmentation(
-                        camera, label=label, force_render=panel_index == 0, context=context
-                    )
+                    image = _render_camera_normal(camera, label=label)
                 else:
-                    image = _render_camera_rgb(
-                        camera,
-                        label=label,
-                        force_render=panel_index == 0,
-                        render_pass="part_shaded",
-                    )
+                    image, _ = part_capture.render(camera, segmentation=mode == "part_segmentation_triptych")
                 panel_render_seconds.append(time.perf_counter() - render_started)
                 path, record = write_panel(
                     image,
@@ -837,8 +890,7 @@ class VisualTelemetry:
                 panel_paths.append(path)
                 panel_records.append(record)
 
-            update_stats = dict(context.last_render_update_stats)
-            actual_upload_stats = dict(context.jit.last_buffer_upload_stats)
+            update_stats = {} if part_capture is None else part_capture.update_stats
 
             part_id_views = []
             part_id_panel_paths = {}
@@ -846,25 +898,12 @@ class VisualTelemetry:
             target_visible_pixels = {}
             if mode == "part_shaded_triptych" and request["part_id_pass"]:
                 target_part_id = request.get("target_part_id")
-                target_segmentation_indices = sorted(
-                    {
-                        int(context.seg_color_map.key_map[("hag4r_part", entity_uid, part_id)])
-                        for _env_index, entity_uid, part_id in context.part_segmentation_nodes
-                        if part_id == target_part_id
-                    }
-                )
+                target_segmentation_indices = part_capture.part_indices.get(target_part_id, ())
                 id_paths = []
                 for label in PANEL_ORDER:
                     camera = self.triptych_camera(label)
                     pose = self.triptych_camera_poses[label]
-                    image, indices = _render_camera_part_segmentation(
-                        camera,
-                        label=label,
-                        force_render=False,
-                        context=context,
-                        render_pass="part_segmentation_current",
-                        return_indices=True,
-                    )
+                    image, indices = part_capture.render(camera, segmentation=True)
                     target_visible_pixels[label] = int(
                         np.count_nonzero(np.isin(indices, target_segmentation_indices))
                     )
@@ -914,12 +953,7 @@ class VisualTelemetry:
                 self.roi_camera._far = roi_pose["far"]
                 self.roi_camera.set_pose(pos=roi_pose["pos"], lookat=roi_pose["lookat"], up=roi_pose["up"])
                 render_started = time.perf_counter()
-                roi_image = _render_camera_rgb(
-                    self.roi_camera,
-                    label="roi",
-                    force_render=False,
-                    render_pass="part_shaded",
-                )
+                roi_image, _ = part_capture.render(self.roi_camera, segmentation=False)
                 panel_render_seconds.append(time.perf_counter() - render_started)
                 roi_path_obj, roi_view = write_panel(
                     roi_image,
@@ -966,10 +1000,7 @@ class VisualTelemetry:
                 }
             )
 
-            indexed_parts = [
-                {"env_index": int(key[0]), "entity_uid": str(key[1]), "part_id": int(key[2]), **counts}
-                for key, counts in sorted(context.part_segmentation_indexed_counts.items())
-            ]
+            indexed_parts = [] if part_capture is None else part_capture.indexed_parts
             if cuda_memory_available:
                 torch.cuda.synchronize()
                 peak_gpu_memory_bytes = int(torch.cuda.max_memory_allocated())
@@ -1025,14 +1056,6 @@ class VisualTelemetry:
                 "indexed_part_nodes": indexed_parts,
                 "performance": {
                     **update_stats,
-                    **actual_upload_stats,
-                    **context.last_part_segmentation_context_update,
-                    "active_context_node_count": len(context.part_segmentation_context_nodes) if part_mode else 0,
-                    "total_active_draw_update_node_count": (
-                        len(context.part_segmentation_nodes) + len(context.part_segmentation_context_nodes)
-                        if part_mode
-                        else 0
-                    ),
                     "rgb_render_count": (
                         0
                         if mode == "part_segmentation_triptych"
@@ -1061,7 +1084,10 @@ class VisualTelemetry:
             metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             return metadata
         finally:
-            self._clear_triptych_debug_markers(session)
+            try:
+                resources.close()
+            finally:
+                self._clear_triptych_debug_markers(session)
 
     def capture_rgb_triptych(
         self, session, *, frame_index: int | None = None, visual: dict[str, Any] | None = None
@@ -1107,7 +1133,7 @@ class VisualTelemetry:
         panel_render_seconds = []
         png_encode_write_seconds = 0.0
         capture_started = time.perf_counter()
-        for index, spec in enumerate(request["views"]):
+        for spec in request["views"]:
             label = spec["name"]
             camera = self.fixed_rgb_cameras[label]
             if bool(camera.debug):
@@ -1119,7 +1145,7 @@ class VisualTelemetry:
             }
             camera.set_pose(pos=pose["pos"], lookat=pose["lookat"], up=pose["up"])
             render_started = time.perf_counter()
-            image = _render_camera_rgb(camera, label=label, force_render=index == 0)
+            image = _render_camera_rgb(camera, label=label)
             panel_render_seconds.append(time.perf_counter() - render_started)
             path = self.output_dir / "png_fixed_rgb_views" / label / f"frame_{frame_index:06d}.png"
             path.parent.mkdir(parents=True, exist_ok=True)

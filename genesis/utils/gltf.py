@@ -1,16 +1,49 @@
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from io import BytesIO
 from urllib import request
+from urllib.parse import unquote
+
+import numpy as np
 
 import DracoPy
-import numpy as np
 import pygltflib
 import trimesh
 from PIL import Image
 
 import genesis as gs
 
-from . import mesh as mu
 from . import geom as gu
+from . import mesh as mu
+from .cache import OwnedCache
+
+# Images of the glTF files, decoded once for all the meshes built from them, and kept as long as any of them lives
+_GLB_IMAGES_CACHE = OwnedCache()
+
+
+# An owner of an 'OwnedCache' entry must support weak references, which a plain object does not
+class _GlbImagesOwner:
+    pass
+
+
+# The object owning the images decoded inside a 'glb_images_context' block
+_ACTIVE_IMAGES_OWNER: ContextVar["_GlbImagesOwner | None"] = ContextVar("glb_images_owner", default=None)
+
+
+@contextmanager
+def glb_images_context() -> Iterator[None]:
+    """Keep the images decoded by every glTF parse made inside the block until the block exits.
+
+    The meshes built from a glTF file own its images (see 'parse_mesh_glb'). A caller that drops these meshes before
+    parsing the next file decodes the images the files share once inside this block.
+    """
+    token = _ACTIVE_IMAGES_OWNER.set(_GlbImagesOwner())
+    try:
+        yield
+    finally:
+        _ACTIVE_IMAGES_OWNER.reset(token)
 
 
 ctype_to_numpy = {
@@ -38,12 +71,6 @@ alpha_modes = {
     "MASK": 1,
     "BLEND": 2,
 }
-
-
-def uri_to_PIL(data_uri):
-    with request.urlopen(data_uri) as response:
-        data = response.read()
-    return BytesIO(data)
 
 
 def get_glb_bufferview_data(glb, buffer_view):
@@ -79,28 +106,71 @@ def get_glb_data_from_accessor(glb, accessor_index):
             data_slice = buffer_data[start:end]
             array[i] = np.frombuffer(data_slice, dtype=dtype, count=num_components)
 
-    return array.reshape((count, *type_to_count[data_type][1]))
+    array = array.reshape((count, *type_to_count[data_type][1]))
+    if accessor.normalized:
+        # glTF stores normalized integer components as [0, 1] (unsigned) or [-1, 1] (signed) fixed point
+        array = np.maximum(array / np.iinfo(dtype).max, -1.0, dtype=np.float32)
+    return array
 
 
-def get_glb_image(glb, image_index, image_type=None):
-    if image_index is not None:
-        image = Image.open(uri_to_PIL(glb.images[image_index].uri))
-        if image_type is not None:
-            image = image.convert(image_type)
-        return np.array(image)
-    return None
+def get_glb_image(glb, image_index, images, image_type=None):
+    """Return an image of a glTF file as an array, or None if no image is given.
+
+    'images' collects the images a parse of the file reads, by their key in the cache of the decoded images, for the
+    meshes it builds to own them (see 'parse_mesh_glb'). An image collected this way is decoded unless the meshes of a
+    former parse or an enclosing 'glb_images_context' block still own it, and is read-only because every owner shares
+    it. With no 'images', the image is decoded anew. 'image_type' is the mode of PIL the image is converted to, if any.
+    """
+    if image_index is None:
+        return None
+    # An image is stored in a buffer view of the binary chunk, inline as a data URL, or in a file next to the asset
+    glb_image = glb.images[image_index]
+    image_path = None
+    if glb_image.bufferView is None and not glb_image.uri.startswith("data:"):
+        image_path = os.path.realpath(os.path.join(os.path.dirname(glb.path), unquote(glb_image.uri)))
+    if images is None:
+        return _decode_glb_image(glb, glb_image, image_path, image_type)
+    # An image stored in a file of its own is keyed on that file alone, so that the glTF files sharing it decode it once
+    if image_path is None:
+        key = (glb.path, os.path.getmtime(glb.path), image_index, image_type)
+    else:
+        key = (image_path, os.path.getmtime(image_path), image_type)
+    image_array = _GLB_IMAGES_CACHE.find(key)
+    if image_array is None:
+        image_array = _decode_glb_image(glb, glb_image, image_path, image_type)
+        image_array.flags.writeable = False
+    images[key] = image_array
+    return image_array
 
 
-def parse_glb_material(glb, material_index, surface):
+def _decode_glb_image(glb, glb_image, image_path, image_type):
+    """Decode an image of a glTF file, read from 'image_path' if given, converted to a mode of PIL if one is given."""
+    if image_path is not None:
+        image_file = image_path
+    elif glb_image.bufferView is not None:
+        buffer_view = glb.bufferViews[glb_image.bufferView]
+        byte_offset = buffer_view.byteOffset or 0
+        buffer_data = get_glb_bufferview_data(glb, buffer_view)
+        image_file = BytesIO(buffer_data[byte_offset : byte_offset + buffer_view.byteLength])
+    else:
+        with request.urlopen(glb_image.uri) as response:
+            image_file = BytesIO(response.read())
+    image = Image.open(image_file)
+    if image_type is not None:
+        image = image.convert(image_type)
+    return mu.PIL_to_array(image)
+
+
+def parse_glb_material(glb, material_index, surface, images=None):
     # parse images
     color_texture = None
     opacity_texture = None
     roughness_texture = None
     metallic_texture = None
     normal_texture = None
+    occlusion_texture = None
     emissive_texture = None
 
-    alpha_cutoff = None
     double_sided = None
     ior = None
     uvs_used = 0
@@ -113,21 +183,26 @@ def parse_glb_material(glb, material_index, surface):
         texture = glb.textures[material.normalTexture.index]
         if material.normalTexture.texCoord is not None:
             uvs_used = material.normalTexture.texCoord
-        normal_image = get_glb_image(glb, texture.source)
+        normal_image = get_glb_image(glb, texture.source, images)
         if normal_image is not None:
             normal_texture = mu.create_texture(normal_image, None, "linear")
 
-    # TODO: Parse occlusion
+    # parse occlusion map, read from its red channel and blended with no occlusion by its strength
     if material.occlusionTexture is not None:
         texture = glb.textures[material.occlusionTexture.index]
         if material.occlusionTexture.texCoord is not None:
             uvs_used = material.occlusionTexture.texCoord
-        occlusion_image = get_glb_image(glb, texture.source)
+        occlusion_image = get_glb_image(glb, texture.source, images)
         if occlusion_image is not None:
+            if occlusion_image.ndim == 3:
+                occlusion_image = occlusion_image[..., 0]
+            strength = material.occlusionTexture.strength
+            if strength is not None and abs(strength - 1.0) > gs.EPS:
+                occlusion_image = np.round(255.0 - strength * (255.0 - occlusion_image)).astype(np.uint8)
             occlusion_texture = mu.create_texture(occlusion_image, None, "linear")
 
     # parse alpha mode
-    alpha_cutoff = mu.adjust_alpha_cutoff(alpha_cutoff, alpha_modes[material.alphaMode])
+    alpha_cutoff = mu.adjust_alpha_cutoff(material.alphaCutoff, alpha_modes[material.alphaMode])
 
     # parse pbr roughness and metallic
     if material.pbrMetallicRoughness is not None:
@@ -141,7 +216,7 @@ def parse_glb_material(glb, material_index, surface):
             if pbr_texture.metallicRoughnessTexture.texCoord is not None:
                 uvs_used = pbr_texture.metallicRoughnessTexture.texCoord
 
-            combined_image = get_glb_image(glb, texture.source)
+            combined_image = get_glb_image(glb, texture.source, images)
             if combined_image is not None:
                 if combined_image.ndim == 2:
                     roughness_image = combined_image
@@ -172,7 +247,7 @@ def parse_glb_material(glb, material_index, surface):
                     f"Mesh file `{glb.path}` uses 'KHR_texture_basisu' extension for supercompression of texture "
                     "images, which is unsupported. Ignoring texture."
                 )
-            color_image = get_glb_image(glb, texture.source, "RGBA")
+            color_image = get_glb_image(glb, texture.source, images, image_type="RGBA")
 
         # parse color
         color_factor = None
@@ -188,7 +263,7 @@ def parse_glb_material(glb, material_index, surface):
             texture = extension_material["diffuseTexture"]
             if texture.get("texCoord") is not None:
                 uvs_used = texture["texCoord"]
-            color_image = get_glb_image(glb, texture.get("index"), "RGBA")
+            color_image = get_glb_image(glb, texture.get("index"), images, image_type="RGBA")
 
         color_factor = None
         if "diffuseFactor" in extension_material:
@@ -203,19 +278,25 @@ def parse_glb_material(glb, material_index, surface):
             opacity_texture.apply_cutoff(alpha_cutoff)
 
     if "KHR_materials_unlit" in material.extensions:
-        # No unlit material implemented in renderers. Use emissive texture.
+        # No unlit material implemented in renderers, so surface the base color through emissive and give the base a
+        # black factor. get_rgba then falls back to that emissive as the albedo, instead of the white base that
+        # update_texture installs for an absent color, which would otherwise hide the unlit imagery.
         if color_texture is not None:
             emissive_texture = color_texture
-            color_texture = None
+            color_texture = mu.create_texture(None, (0.0, 0.0, 0.0), "srgb")
         material.extensions.pop("KHR_materials_unlit")
     else:
         # parse emissive
         emissive_image = None
         if material.emissiveTexture is not None:
             texture = glb.textures[material.emissiveTexture.index]
-            if material.emissiveTexture.texCoord is not None:
+            # The single baked UV set follows whichever texture actually samples it. The base color owns it only
+            # when it is an atlas that requires UVs and is not black; otherwise (absent, black, or a flat factor) the
+            # emissive atlas owns it, so its texCoord is not silently replaced by the base's unused one.
+            base_owns_uvs = color_texture is not None and not color_texture.is_black and color_texture.requires_uv
+            if material.emissiveTexture.texCoord is not None and not base_owns_uvs:
                 uvs_used = material.emissiveTexture.texCoord
-            emissive_image = get_glb_image(glb, texture.source, "RGB")
+            emissive_image = get_glb_image(glb, texture.source, images, image_type="RGB")
 
         emissive_factor = None
         if material.emissiveFactor is not None:
@@ -252,12 +333,14 @@ def parse_glb_material(glb, material_index, surface):
         roughness_texture=roughness_texture,
         metallic_texture=metallic_texture,
         normal_texture=normal_texture,
+        occlusion_texture=occlusion_texture,
         emissive_texture=emissive_texture,
         ior=ior,
         double_sided=double_sided,
     )
 
-    return material_surface, uvs_used, material.name
+    asset_textures = mu.AssetTextures(color=color_texture, emission=emissive_texture, opacity=opacity_texture)
+    return material_surface, uvs_used, material.name, asset_textures
 
 
 def parse_glb_tree(glb, node_index):
@@ -296,7 +379,6 @@ def parse_glb_tree(glb, node_index):
 def parse_mesh_glb(path, group_by_material, scale, is_mesh_zup, surface):
     glb = pygltflib.GLTF2().load(path)
     assert glb is not None
-    glb.convert_images(pygltflib.ImageFormat.DATAURI)
     glb.path = path
 
     glb_scene = glb.scene or 0
@@ -308,21 +390,24 @@ def parse_mesh_glb(path, group_by_material, scale, is_mesh_zup, surface):
 
     mesh_infos = mu.MeshInfoGroup()
     materials = {}
+    # The images each material reads, by their key in the cache of the decoded images (see 'get_glb_image')
+    materials_images = {}
     is_visual_overwritten = surface.texture is not None
 
-    for i, (mesh_index, mesh_transform) in enumerate(mesh_list):
+    for i_node, (mesh_index, mesh_transform) in enumerate(mesh_list):
         mesh_glb = glb.meshes[mesh_index]
         mesh_name = mesh_glb.name
 
         for primitive in mesh_glb.primitives:
             if primitive.material is not None:
-                material, uv_used, material_name = materials.get(primitive.material, (None, 0, ""))
-                if material is None:
-                    material, uv_used, material_name = materials.setdefault(
-                        primitive.material, parse_glb_material(glb, primitive.material, surface)
+                if primitive.material not in materials:
+                    material_images = materials_images.setdefault(primitive.material, {})
+                    materials[primitive.material] = parse_glb_material(
+                        glb, primitive.material, surface, material_images
                     )
+                material, uv_used, material_name, asset_textures = materials[primitive.material]
             else:
-                material, uv_used, material_name = surface.model_copy(), 0, ""
+                material, uv_used, material_name, asset_textures = surface.model_copy(), 0, "", None
 
             uvs = None
             if "KHR_draco_mesh_compression" in primitive.extensions:
@@ -372,17 +457,17 @@ def parse_mesh_glb(path, group_by_material, scale, is_mesh_zup, surface):
                     continue  # Skip unsupported modes
 
                 # parse normals
-                if primitive.attributes.NORMAL:
+                if primitive.attributes.NORMAL is not None:
                     normals = get_glb_data_from_accessor(glb, primitive.attributes.NORMAL).astype(np.float32)
                 else:
                     normals = None
 
                 # parse uvs
                 if uv_used == 0:
-                    if primitive.attributes.TEXCOORD_0:
+                    if primitive.attributes.TEXCOORD_0 is not None:
                         uvs = get_glb_data_from_accessor(glb, primitive.attributes.TEXCOORD_0).astype(np.float32)
                 elif uv_used == 1:
-                    if primitive.attributes.TEXCOORD_1:
+                    if primitive.attributes.TEXCOORD_1 is not None:
                         uvs = get_glb_data_from_accessor(glb, primitive.attributes.TEXCOORD_1).astype(np.float32)
 
             points, normals = mu.apply_transform(mesh_transform, points, normals)
@@ -392,17 +477,26 @@ def parse_mesh_glb(path, group_by_material, scale, is_mesh_zup, surface):
             # A single glTF mesh may hold several primitives with distinct materials. When not grouping by material,
             # primitives must still be separated by material so each keeps its own surface and texture; otherwise
             # primitives sharing a mesh would be merged under the first primitive's material and the rest lost.
-            group_idx = primitive.material if group_by_material else (i, primitive.material)
+            group_idx = primitive.material if group_by_material else (i_node, primitive.material)
             mesh_info, first_created = mesh_infos.get(group_idx)
             if first_created:
                 metadata = {"mesh_path": path, "name": material_name if group_by_material else mesh_name}
                 if not group_by_material:
                     # Record the source mesh node so per-material submeshes can be regrouped into one physical body
                     # (e.g. merged into a single collision geom) while still rendering with their own textures.
-                    metadata["node_index"] = i
-                mesh_info.set_property(surface=material, metadata=metadata)
+                    metadata["node_index"] = i_node
+                mesh_info.set_property(surface=material, metadata=metadata, asset_textures=asset_textures)
             mesh_info.append(points, triangles, normals, uvs)
     meshes = mesh_infos.export_meshes(scale=scale, is_mesh_zup=is_mesh_zup)
-    for mesh in meshes:
+    # The meshes come in the order of their groups, each mesh owning the images of its material alone
+    for group_idx, mesh in zip(mesh_infos.infos, meshes):
         mesh.metadata["is_visual_overwritten"] = is_visual_overwritten
+        material_idx = group_idx if group_by_material else group_idx[1]
+        for key, image_array in materials_images.get(material_idx, {}).items():
+            _GLB_IMAGES_CACHE.own(mesh, key, image_array)
+    images_owner = _ACTIVE_IMAGES_OWNER.get()
+    if images_owner is not None:
+        for material_images in materials_images.values():
+            for key, image_array in material_images.items():
+                _GLB_IMAGES_CACHE.own(images_owner, key, image_array)
     return meshes

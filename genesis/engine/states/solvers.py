@@ -1,62 +1,82 @@
-from dataclasses import dataclass
+import dataclasses
+from typing import TYPE_CHECKING
 
-import genesis as gs
+import numpy as np
+import torch
+
 from genesis.repr_base import RBC
+from genesis.utils.data import DataKind
+
+if TYPE_CHECKING:
+    from genesis.engine.scene import Scene
+
+
+@dataclasses.dataclass
+class SolverCheckpoint:
+    """The arrays of one solver of the given kinds (see 'DataKind'), for 'Solver.__setstate__' to write back.
+
+    A checkpoint '__getstate__' reads holds every kind a step reads from one step to the next (see 'CHECKPOINT_KINDS'),
+    so stepping on from it lands where the original went. A trajectory frame may hold the state alone, and writing it
+    back recomputes what it leaves out. Each array stands under the name 'Solver.data' gives it, copied where it lives:
+    on the device as a torch tensor when zero-copy views exist, as a numpy array otherwise. The static configs come
+    along as provenance and are never written back.
+    """
+
+    arrays: dict[str, np.ndarray | torch.Tensor]
+    configs: dict[str, object]
+    kinds: frozenset[DataKind]
+
+
+@dataclasses.dataclass
+class SimulatorCheckpoint:
+    """The state a simulation stands in.
+
+    How many steps each environment has run, what every active solver reads from one step to the next, and whether each
+    one changed since it last computed the quantities deriving from its state, all under the name of its class.
+    """
+
+    steps: np.ndarray | torch.Tensor
+    solvers: dict[str, SolverCheckpoint]
+    solvers_is_modified: dict[str, bool]
 
 
 class SimState(RBC):
     """
-    Dynamic state queried from a Scene's Simulator.
+    The state a simulation stands in between two steps, which 'Scene.reset' restores.
+
+    It holds the state of every active solver under the name of its class (see 'Solver.get_state'), and the number of
+    steps the scene ran when it was taken.
     """
 
-    def __init__(
-        self,
-        scene,
-        s_global,
-        f_local,
-        solvers,
-    ):
+    def __init__(self, scene: "Scene", s_global: int, solvers: dict[str, SolverCheckpoint]) -> None:
         self._scene = scene
         self._s_global = s_global
-        self._solvers_state = list()
-        for solver in solvers:
-            self._solvers_state.append(solver.get_state(f_local))
-
-    def serializable(self):
-        self.scene = None
-
-        for solver_state in self._solvers_state:
-            if solver_state is not None:
-                solver_state.serializable()
+        self._solvers = solvers
 
     @property
-    def scene(self):
+    def scene(self) -> "Scene":
         return self._scene
 
     @property
-    def s_global(self):
+    def s_global(self) -> int:
         return self._s_global
 
     @property
-    def solvers_state(self):
-        return self._solvers_state
-
-    def __iter__(self):
-        return iter(self._solvers_state)
+    def solvers(self) -> dict[str, SolverCheckpoint]:
+        """The state of every active solver, under the name of its class."""
+        return self._solvers
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class WholeBatchSnapshot:
     """Opaque, full-control-step state for deterministic batched replay.
 
-    ``native_state`` is intentionally private: product code restores this token
-    only through :meth:`Scene.restore_whole_batch_snapshot`, rather than
-    reaching into solver or SAP-coupler fields.  SAP reinitializes its
-    per-substep scratch/contact solve from the restored physical state; it has
-    no cross-control-step warm-start payload in this contract.
+    Restore the token with :meth:`Scene.restore_whole_batch_snapshot` on the scene that created it.
+    On continuation, SAP rebuilds its contact scratch from the restored physical state.
     """
 
     _native_state: SimState
+    _steps: torch.Tensor
     scene_step_index: int
     global_substep_index: int
     simulation_time_s: float
@@ -65,301 +85,17 @@ class WholeBatchSnapshot:
     snapshot_identity_sha256: str
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class CompletedPhysicalSubstepGeometryTrace:
-    """One successful control step's completed physical-frame geometry.
+    """The positions and orientations after each physical substep of one successful scene step.
 
-    This deliberately is a last-step value, rather than simulator history.
-    The tensor payloads stay on the simulator device until the public caller
-    elects to read them back once after ``Scene.step``.
+    The tensors hold copies of the geometry on the simulator device.
     """
 
     scene_step_index: int
     first_global_substep_index: int
     batch_size: int
     substeps: int
-    fem_vertices: object  # [B,S,V,3]
-    rigid_link_pos: object  # [B,S,L,3]
-    rigid_link_quat: object  # [B,S,L,4]
-
-
-class KinematicSolverState:
-    """
-    Dynamic state queried from a KinematicSolver.
-
-    Only stores position-related fields (qpos, link poses). Physics fields
-    (velocity, acceleration, mass, friction) are omitted since kinematic entities have no dynamics.
-    """
-
-    def __init__(self, scene, s_global):
-        self.scene = scene
-        self._s_global = s_global
-
-        _B = scene.sim.kinematic_solver._B
-        args = {
-            "dtype": gs.tc_float,
-            "requires_grad": scene.requires_grad,
-            "scene": self.scene,
-        }
-        self.qpos = gs.zeros((_B, scene.sim.kinematic_solver.n_qs), **args)
-        self.dofs_vel = gs.zeros((_B, scene.sim.kinematic_solver.n_dofs), **args)
-        self.links_pos = gs.zeros((_B, scene.sim.kinematic_solver.n_links, 3), **args)
-        self.links_quat = gs.zeros((_B, scene.sim.kinematic_solver.n_links, 4), **args)
-        self.i_pos_shift = gs.zeros((_B, scene.sim.kinematic_solver.n_links, 3), **args)
-
-    def serializable(self):
-        self.scene = None
-        self.qpos = self.qpos.detach()
-        self.dofs_vel = self.dofs_vel.detach()
-        self.links_pos = self.links_pos.detach()
-        self.links_quat = self.links_quat.detach()
-        self.i_pos_shift = self.i_pos_shift.detach()
-
-    @property
-    def s_global(self):
-        return self._s_global
-
-
-class RigidSolverState:
-    """
-    Dynamic state queried from a RigidSolver.
-    """
-
-    def __init__(self, scene, s_global):
-        self.scene = scene
-
-        self._s_global = s_global
-
-        _B = scene.sim.rigid_solver._B
-        args = {
-            "dtype": gs.tc_float,
-            "requires_grad": scene.requires_grad,
-            "scene": self.scene,
-        }
-        self.qpos = gs.zeros((_B, scene.sim.rigid_solver.n_qs), **args)
-        self.dofs_vel = gs.zeros((_B, scene.sim.rigid_solver.n_dofs), **args)
-        self.dofs_acc = gs.zeros((_B, scene.sim.rigid_solver.n_dofs), **args)
-        self.ctrl_pos = gs.zeros((_B, scene.sim.rigid_solver.n_dofs), **args)
-        self.ctrl_vel = gs.zeros((_B, scene.sim.rigid_solver.n_dofs), **args)
-        self.ctrl_force = gs.zeros((_B, scene.sim.rigid_solver.n_dofs), **args)
-        args["dtype"] = gs.tc_int
-        self.ctrl_mode = gs.zeros((_B, scene.sim.rigid_solver.n_dofs), **args)
-        args["dtype"] = gs.tc_float
-        self.links_pos = gs.zeros((_B, scene.sim.rigid_solver.n_links, 3), **args)
-        self.links_quat = gs.zeros((_B, scene.sim.rigid_solver.n_links, 4), **args)
-        self.i_pos_shift = gs.zeros((_B, scene.sim.rigid_solver.n_links, 3), **args)
-        self.mass_shift = gs.zeros((_B, scene.sim.rigid_solver.n_links), **args)
-        self.friction_ratio = gs.ones((_B, scene.sim.rigid_solver.n_geoms), **args)
-
-    def serializable(self):
-        self.scene = None
-        self.qpos = self.qpos.detach()
-        self.dofs_vel = self.dofs_vel.detach()
-        self.dofs_acc = self.dofs_acc.detach()
-        self.ctrl_pos = self.ctrl_pos.detach()
-        self.ctrl_vel = self.ctrl_vel.detach()
-        self.ctrl_force = self.ctrl_force.detach()
-        self.ctrl_mode = self.ctrl_mode.detach()
-        self.links_pos = self.links_pos.detach()
-        self.links_quat = self.links_quat.detach()
-        self.i_pos_shift = self.i_pos_shift.detach()
-        self.mass_shift = self.mass_shift.detach()
-        self.friction_ratio = self.friction_ratio.detach()
-
-    @property
-    def s_global(self):
-        return self._s_global
-
-
-class ToolSolverState:
-    """
-    Dynamic state queried from a RigidSolver.
-    """
-
-    def __init__(self, scene):
-        self.scene = scene
-        self.entities = []
-
-    def serializable(self):
-        self.scene = None
-
-        for entity_state in self.entities:
-            entity_state.serializable()
-
-    def __len__(self):
-        return len(self.entities)
-
-    def __getitem__(self, index):
-        return self.entities[index]
-
-    # def __repr__(self):
-    #     return f'{_repr(self)}\n' \
-    #            f'entities : {_repr(self.entities)}'
-
-
-class MPMSolverState(RBC):
-    """
-    Dynamic state queried from a MPMSolver.
-    """
-
-    def __init__(self, scene):
-        self._scene = scene
-        args = {
-            "dtype": gs.tc_float,
-            "requires_grad": scene.requires_grad,
-            "scene": self._scene,
-        }
-        self._pos = gs.zeros((scene.sim._B, scene.sim.mpm_solver.n_particles, 3), **args)
-        self._vel = gs.zeros((scene.sim._B, scene.sim.mpm_solver.n_particles, 3), **args)
-        self._C = gs.zeros((scene.sim._B, scene.sim.mpm_solver.n_particles, 3, 3), **args)
-        self._F = gs.zeros((scene.sim._B, scene.sim.mpm_solver.n_particles, 3, 3), **args)
-        self._Jp = gs.zeros((scene.sim._B, scene.sim.mpm_solver.n_particles), **args)
-        args["dtype"] = gs.tc_bool
-        args["requires_grad"] = False
-        self._active = gs.zeros((scene.sim._B, scene.sim.mpm_solver.n_particles), **args)
-
-    def serializable(self):
-        self._scene = None
-
-        self._pos = self._pos.detach()
-        self._vel = self._vel.detach()
-        self._C = self._C.detach()
-        self._F = self._F.detach()
-        self._Jp = self._Jp.detach()
-        self._active = self._active.detach()
-
-    @property
-    def scene(self):
-        return self._scene
-
-    @property
-    def pos(self):
-        return self._pos
-
-    @property
-    def vel(self):
-        return self._vel
-
-    @property
-    def C(self):
-        return self._C
-
-    @property
-    def F(self):
-        return self._F
-
-    @property
-    def Jp(self):
-        return self._Jp
-
-    @property
-    def active(self):
-        return self._active
-
-
-class SPHSolverState:
-    """
-    Dynamic state queried from a SPHSolver.
-    """
-
-    def __init__(self, scene):
-        self._scene = scene
-        args = {
-            "dtype": gs.tc_float,
-            "requires_grad": scene.requires_grad,
-            "scene": self._scene,
-        }
-        self._pos = gs.zeros((scene.sim._B, scene.sim.sph_solver.n_particles, 3), **args)
-        self._vel = gs.zeros((self._scene.sim._B, scene.sim.sph_solver.n_particles, 3), **args)
-        args["dtype"] = gs.tc_bool
-        args["requires_grad"] = False
-        self._active = gs.zeros((self._scene.sim._B, scene.sim.sph_solver.n_particles), **args)
-
-    @property
-    def scene(self):
-        return self._scene
-
-    @property
-    def pos(self):
-        return self._pos
-
-    @property
-    def vel(self):
-        return self._vel
-
-    @property
-    def active(self):
-        return self._active
-
-
-class PBDSolverState:
-    """
-    Dynamic state queried from a PBDSolver.
-    """
-
-    def __init__(self, scene):
-        self._scene = scene
-        args = {
-            "dtype": gs.tc_float,
-            "requires_grad": scene.requires_grad,
-            "scene": self._scene,
-        }
-        self._pos = gs.zeros((scene.sim._B, scene.sim.pbd_solver.n_particles, 3), **args)
-        self._vel = gs.zeros((self._scene.sim._B, scene.sim.pbd_solver.n_particles, 3), **args)
-        args["dtype"] = gs.tc_bool
-        args["requires_grad"] = False
-        self._free = gs.zeros((self._scene.sim._B, scene.sim.pbd_solver.n_particles), **args)
-
-    @property
-    def scene(self):
-        return self._scene
-
-    @property
-    def pos(self):
-        return self._pos
-
-    @property
-    def vel(self):
-        return self._vel
-
-    @property
-    def free(self):
-        return self._free
-
-
-class FEMSolverState:
-    def __init__(self, scene):
-        self._scene = scene
-        args = {
-            "dtype": gs.tc_float,
-            "requires_grad": scene.requires_grad,
-            "scene": self._scene,
-        }
-        self._pos = gs.zeros((scene.sim._B, scene.sim.fem_solver.n_vertices, 3), **args)
-        self._vel = gs.zeros((scene.sim._B, scene.sim.fem_solver.n_vertices, 3), **args)
-        args["dtype"] = gs.tc_bool
-        args["requires_grad"] = False
-        self._active = gs.zeros((scene.sim._B, scene.sim.fem_solver.n_elements), **args)
-
-    def serializable(self):
-        self._scene = None
-
-        self._pos = self._pos.detach()
-        self._vel = self._vel.detach()
-        self._active = self._active.detach()
-
-    @property
-    def scene(self):
-        return self._scene
-
-    @property
-    def pos(self):
-        return self._pos
-
-    @property
-    def vel(self):
-        return self._vel
-
-    @property
-    def active(self):
-        return self._active
+    fem_vertices: torch.Tensor  # [B,S,V,3]
+    rigid_link_pos: torch.Tensor  # [B,S,L,3]
+    rigid_link_quat: torch.Tensor  # [B,S,L,4]

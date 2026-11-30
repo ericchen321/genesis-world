@@ -1,21 +1,23 @@
+import os
+
 import numpy as np
 
 import genesis as gs
 
-########################## init ##########################
+# The benchmark measures throughput at 30000 parallel environments, which needs a GPU.
 gs.init(backend=gs.gpu, performance_mode=True)
 
-########################## create a scene ##########################
 
 scene = gs.Scene(
-    show_viewer=False,
-    rigid_options=gs.options.RigidOptions(
+    sim_options=gs.options.SimOptions(
         dt=0.01,
+    ),
+    rigid_options=gs.options.RigidOptions(
         constraint_solver=gs.constraint_solver.Newton,
     ),
+    show_viewer=False,
 )
 
-########################## entities ##########################
 scene.add_entity(
     gs.morphs.Plane(),
 )
@@ -25,8 +27,7 @@ robot = scene.add_entity(
         pos=(0, 0, 0.8),
     ),
 )
-########################## build ##########################
-n_envs = 30000
+n_envs = 30000 if "PYTEST_VERSION" not in os.environ else 2
 scene.build(n_envs=n_envs)
 
 joints_name = (
@@ -49,5 +50,5 @@ robot.set_dofs_kp(np.full(12, 1000), motors_dof_idx)
 robot.control_dofs_position(np.zeros((n_envs, 12)), motors_dof_idx)
 
 # Speed: 14.4M FPS
-for i in range(1000):
+for i in range(1000 if "PYTEST_VERSION" not in os.environ else 5):
     scene.step()

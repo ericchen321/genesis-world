@@ -1,49 +1,382 @@
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
+from typing import TYPE_CHECKING, Self
+from weakref import ReferenceType, ref
 
-import igl
 import numpy as np
-import quadrants as qd
 import torch
+
+import trimesh
 
 import genesis as gs
 import genesis.utils.element as eu
 import genesis.utils.geom as gu
 import genesis.utils.heterogeneous_materials as hmu
 import genesis.utils.mesh as mu
-import genesis.utils.volumetric_mesh as vu
 from genesis.engine.entities.rigid_entity import RigidLink
-from genesis.engine.couplers import SAPCoupler
-from genesis.engine.states.cache import QueriedStates
-from genesis.engine.states.entities import FEMEntityState
-from genesis.utils.misc import to_gs_tensor, tensor_to_array, broadcast_tensor
+from genesis.engine.render_context import DynamicTextureMixin, MeshKey, SegmentationKeys
+from genesis.options.patches import resolve_patch_parts
+from genesis.options.surfaces import Surface
+from genesis.repr_base import RBC
+from genesis.utils.misc import broadcast_tensor, unique_rows
+from genesis.utils.volumetric_mesh import load_tet_mesh
 
-from .base_entity import Entity
+from .base_entity import Entity, EntityDescription
+
+if TYPE_CHECKING:
+    from genesis.engine.couplers import IPCCoupler
+    from genesis.engine.scene import Scene
+    from genesis.engine.solvers.fem_solver import FEMSolver
 
 
-def _stats_np(array: np.ndarray) -> dict[str, float]:
-    return {
-        "min": float(np.min(array)),
-        "max": float(np.max(array)),
-        "mean": float(np.mean(array)),
-    }
+class FEMVisGeom(DynamicTextureMixin, RBC):
+    """A visual geom of a FEM entity, the deformable counterpart of `RigidVisGeom`.
+
+    It carries the render mesh drawn by the visualizer, decoupled from the simulation mesh, and 'sim_verts_idx',
+    the map from each render-mesh vertex to the simulated vertex standing for it (vertices co-located across visual
+    geoms or duplicated by texture seams share a single simulated vertex).
+    """
+
+    def __init__(self, entity, vmesh, sim_verts_idx):
+        self._uid = gs.UID()
+        self._entity = entity
+        self._vmesh = vmesh
+        self._sim_verts_idx = sim_verts_idx
+
+    def get_trimesh(self):
+        """The underlying `trimesh.Trimesh` of the render mesh."""
+        return self._vmesh.trimesh
+
+    # A visual geom is built with its entity, whose built state guards the texture accessors
+    @property
+    def _is_built(self) -> bool:
+        return self._entity._is_built
+
+    @property
+    def solver(self) -> "FEMSolver":
+        """The solver of the entity of the visual geom."""
+        return self._entity.solver
+
+    @property
+    def uid(self):
+        """Unique ID of the vgeom."""
+        return self._uid
+
+    @property
+    def entity(self):
+        """The FEM entity the vgeom belongs to."""
+        return self._entity
+
+    @property
+    def seg_keys(self) -> SegmentationKeys:
+        """The keys identifying the visual geom in segmentation maps."""
+        entity_idx = self._entity.idx
+        return SegmentationKeys(entity_idx, entity_idx, MeshKey(entity_idx, self._entity.vgeoms.index(self)))
+
+    @property
+    def vmesh(self):
+        """The render mesh."""
+        return self._vmesh
+
+    @property
+    def sim_verts_idx(self):
+        """Map from render-mesh vertex index to the entity's simulated vertex index."""
+        return self._sim_verts_idx
+
+    @property
+    def surface(self):
+        """Surface object of the vgeom."""
+        return self._vmesh.surface
+
+    @property
+    def uvs(self):
+        """UV coordinates of the vgeom."""
+        return self._vmesh.uvs
+
+    @property
+    def metadata(self):
+        """Metadata of the render mesh."""
+        return self._vmesh.metadata
+
+    @property
+    def n_vverts(self):
+        """Number of render vertices of the vgeom."""
+        return len(self._vmesh.verts)
+
+    @property
+    def n_vfaces(self):
+        """Number of render faces of the vgeom."""
+        return len(self._vmesh.faces)
 
 
-def _compute_pressure_field_from_signed_distances(
-    signed_distances: np.ndarray,
-    hydroelastic_modulus: float,
-) -> tuple[np.ndarray, float]:
-    """Compute the ordinary FEM hydroelastic pressure field."""
+@dataclass
+class FEMVisGeomDescription:
+    """Describe one visual geom of a FEM entity: its render mesh, and the simulated vertex of each render vertex."""
 
-    distances = np.ascontiguousarray(np.asarray(signed_distances, dtype=np.float64))
-    if distances.ndim != 1 or not np.isfinite(distances).all():
-        gs.raise_exception("FEM signed distances must be a finite one-dimensional array")
-    if not np.isfinite(hydroelastic_modulus) or hydroelastic_modulus <= 0.0:
-        gs.raise_exception("FEM hydroelastic modulus must be finite and positive")
-    d_max = float(np.max(np.abs(distances)))
-    if d_max <= np.finfo(np.float64).eps:
-        gs.raise_exception("Pressure field max distance is too small")
-    return np.ascontiguousarray(np.abs(distances) / d_max * hydroelastic_modulus), d_max
+    vmesh: "gs.Mesh"
+    sim_verts_idx: np.ndarray
+
+
+@dataclass
+class FEMVolumetricSurface:
+    """Hold the authored boundary triangles and their tetrahedron indices."""
+
+    triangles: np.ndarray
+    triangle_tet_indices: np.ndarray
+    metadata: dict[str, object]
+
+
+@dataclass
+class FEMEntityDescription(EntityDescription):
+    """Describe one FEM entity as its resolution left it: its simulation mesh and the visual geoms drawn over it.
+
+    The simulation mesh comes from a TetMesh asset, the tetrahedralization of the welded morph sub-meshes, or the
+    welded triangles of a cloth. The resolved mesh and material coefficients are embedded in exported scenes.
+    'init_positions_COM' is the point that the initial offset of each vertex is taken from (see
+    'FEMEntity.set_position'), and 'fixed_verts_idx' lists the vertices the patches of the spec fix.
+    """
+
+    vgeoms: list[FEMVisGeomDescription]
+    init_positions: np.ndarray
+    init_positions_COM: np.ndarray
+    elems: np.ndarray
+    fixed_verts_idx: np.ndarray
+    volumetric_surface: FEMVolumetricSurface | None = None
+    heterogeneous_material: hmu.HeterogeneousMaterialData | None = None
+    surface_heterogeneous_material: hmu.SurfaceHeterogeneousMaterialData | None = None
+    surface_heterogeneous_backend_arrays: dict[str, np.ndarray | dict[str, object] | None] | None = None
+
+    @classmethod
+    def resolve(cls, spec: "gs.entities.FEM", surface: Surface) -> Self:
+        """Build the simulation mesh and the visual geoms of an entity spec.
+
+        'surface' is the one resolved from the spec. Each morph sub-mesh becomes a visual geom with its own surface and
+        UVs. 'FEMVisGeomDescription.sim_verts_idx' maps its vertices into the shared simulation mesh. A TetMesh uses the
+        authored surface triangles for its visual geom and preserves the vertex and tetrahedron indices of the asset.
+        """
+        morph = spec.morphs[0]
+        volumetric_surface = None
+        surface_verts = None
+        if isinstance(morph, gs.morphs.TetMesh):
+            if isinstance(spec.material, gs.materials.FEM.Cloth):
+                gs.raise_exception("A TetMesh morph requires a volumetric FEM material.")
+            tet_mesh = load_tet_mesh(morph.file)
+            scale = np.array(morph.scale, dtype=gs.np_float)
+            pos = np.array(morph.pos, dtype=gs.np_float)
+            verts_scaled = tet_mesh.verts * scale
+            verts = verts_scaled + pos
+            elems = tet_mesh.tets
+            visual_verts_idx, visual_faces = np.unique(tet_mesh.surface_triangles, return_inverse=True)
+            meshes = [
+                gs.Mesh.from_attrs(
+                    verts_scaled[visual_verts_idx], visual_faces.reshape(tet_mesh.surface_triangles.shape),
+                    surface=surface,
+                )
+            ]
+            verts_maps = [visual_verts_idx]
+            metadata = {
+                **tet_mesh.metadata,
+                "bbox_scaled_min": tet_mesh.bbox_min * scale + pos,
+                "bbox_scaled_max": tet_mesh.bbox_max * scale + pos,
+                "applied_transform": {
+                    "scale": tuple(np.broadcast_to(scale, (3,))),
+                    "pos": morph.pos,
+                    "quat": morph.quat,
+                    "offset_pos": morph.offset_pos,
+                    "offset_quat": morph.offset_quat,
+                },
+            }
+            volumetric_surface = FEMVolumetricSurface(
+                tet_mesh.surface_triangles, tet_mesh.surface_triangle_tet_indices, metadata
+            )
+        else:
+            meshes = gs.Mesh.from_morph_surface(morph, surface)
+        # The visual geoms form a single level, so that the later of two selections holding a visual geom applies, and
+        # a surface given as None keeps that of the entity.
+        vgeoms_name = [mesh.metadata.get("name", "") for mesh in meshes]
+        vgeoms_surface: list[Surface | None] = [None] * len(meshes)
+        for patch in spec.patches:
+            if not isinstance(patch.options, gs.options.VGeom):
+                continue
+            vgeoms_idx = np.flatnonzero(resolve_patch_parts(patch, vgeoms_name))
+            if vgeoms_idx.size == 0:
+                gs.raise_exception(
+                    f"The selection {patch.selection_repr} holds no visual geom of the FEM entity {morph}."
+                )
+            for i_vg in vgeoms_idx:
+                vgeoms_surface[i_vg] = patch.options.surface
+        for mesh, vgeom_surface in zip(meshes, vgeoms_surface):
+            if vgeom_surface is not None:
+                mesh.set_surface(vgeom_surface)
+        if volumetric_surface is None:
+            surface_verts, surface_faces, verts_maps = mu.merge_submeshes(
+                [mesh.verts for mesh in meshes], [mesh.faces for mesh in meshes]
+            )
+            if isinstance(spec.material, gs.materials.FEM.Cloth):
+                # Cloth needs no tetrahedralization: the welded surface triangles are the simulation elements.
+                verts = surface_verts + morph.pos
+                elems = surface_faces
+            else:
+                # Tetgen refinement depends on the absolute coordinates of its input. File meshes are tetrahedralized
+                # untranslated so the result, and its on-disk cache, are shared across all placements of the same asset;
+                # primitives keep the position baked in, as the simulated rest state is sensitive to the exact refinement.
+                is_mesh_morph = isinstance(morph, gs.options.morphs.Mesh)
+                if not is_mesh_morph:
+                    surface_verts = surface_verts + morph.pos
+                surface_trimesh = trimesh.Trimesh(vertices=surface_verts, faces=surface_faces, process=False)
+                verts, elems = eu.mesh_to_elements(surface_trimesh, tet_cfg=mu.generate_tetgen_config_from_morph(morph))
+                if is_mesh_morph:
+                    verts = verts + morph.pos
+                verts, elems = eu.split_all_surface_tets(verts, elems)
+        vgeoms = [
+            FEMVisGeomDescription(vmesh=mesh, sim_verts_idx=verts_idx) for mesh, verts_idx in zip(meshes, verts_maps)
+        ]
+        verts = verts.astype(gs.np_float, copy=False)
+        elems = elems.astype(gs.np_int, copy=False)
+        if not len(verts) > 0:
+            gs.raise_exception("Entity has zero vertices.")
+
+        # Compose the morph pose offset (e.g. an up-axis conversion) onto the morph orientation, rotating the verts
+        # about their COM (the pre-existing morph.quat convention), then translate by the body-frame offset position
+        # R(morph.quat) @ offset_pos. NB: pivoting the orientation about the vertex COM differs from the rigid
+        # parent-child composition when the mesh COM is not at the morph origin.
+        morph_quat = np.array(morph.quat, dtype=gs.np_float)
+        init_quat = gu.transform_quat_by_quat(np.array(morph.offset_quat, dtype=gs.np_float), morph_quat)
+        R = gu.quat_to_R(init_quat)
+        verts_COM = verts.mean(axis=0)
+        offset_shift = gu.transform_by_quat(np.array(morph.offset_pos, dtype=gs.np_float), morph_quat)
+        init_positions = (verts - verts_COM) @ R.T + verts_COM + offset_shift
+
+        # The patches select vertices as the morph states them, relative to its position before its rotation. The later
+        # of two patches setting one vertex applies.
+        verts_pos_morph = verts - morph.pos
+        verts_is_fixed = np.zeros(len(verts), dtype=np.bool_)
+        for patch in spec.patches:
+            if not isinstance(patch.options, gs.options.Vertex):
+                continue
+            # Each selector resolves among the vertices the selectors before it hold, an ordinal counting those alone
+            verts_idx = np.arange(len(verts))
+            for vertex_index in patch.selectors:
+                if verts_idx.size == 0:
+                    break
+                verts_idx = verts_idx[vertex_index._resolve(verts_pos_morph[verts_idx])]
+            if verts_idx.size == 0:
+                gs.raise_exception(f"The selection {patch.selection_repr} holds no vertex of the FEM entity {morph}.")
+            if "is_fixed" in patch.options.model_fields_set:
+                verts_is_fixed[verts_idx] = patch.options.is_fixed
+
+        material = spec.material
+        heterogeneous_material = (
+            hmu.load_heterogeneous_material(material.heterogeneous, len(elems))
+            if isinstance(material, gs.materials.FEM.Elastic) and material.heterogeneous is not None
+            else None
+        )
+        surface_material = surface_arrays = None
+        if isinstance(material, gs.materials.FEM.Cloth) and material.heterogeneous is not None:
+            if not isinstance(morph, gs.morphs.Mesh) or not morph.is_format(".obj"):
+                gs.raise_exception("FEM cloth surface heterogeneity requires an OBJ Mesh morph.")
+            surface_material = hmu.load_surface_heterogeneous_material(material.heterogeneous, len(elems))
+            surface_arrays = cls._resolve_surface_material(morph, surface_material, surface_verts, init_positions, elems)
+        return cls(
+            spec,
+            surface,
+            vgeoms,
+            init_positions,
+            verts_COM + offset_shift,
+            elems,
+            np.flatnonzero(verts_is_fixed).astype(gs.np_int, copy=False),
+            volumetric_surface=volumetric_surface,
+            heterogeneous_material=heterogeneous_material,
+            surface_heterogeneous_material=surface_material,
+            surface_heterogeneous_backend_arrays=surface_arrays,
+        )
+
+    @staticmethod
+    def _resolve_surface_material(morph, material, welded_positions, init_positions, faces):
+        source_positions, source_faces = hmu.load_obj_triangle_mesh(morph.file)
+        if len(source_faces) != len(faces):
+            gs.raise_exception("The OBJ source, welded shell, and material sidecar must have the same triangle count.")
+        if not morph.file_meshes_are_zup:
+            source_positions = source_positions @ mu.Y_UP_TRANSFORM[:3, :3]
+        source_positions *= morph.scale
+
+        # Trimesh may split seams or material groups before Genesis welds them. Match each IPC triangle
+        # to its authored OBJ row by welded position, independently of vertex order and triangle winding.
+        positions = np.concatenate((source_positions, welded_positions))
+        quantized_positions = np.round(positions / mu.VERT_WELD_QUANTIZE_FACTOR).astype(np.int64)
+        _, vertex_ids = np.unique(quantized_positions, axis=0, return_inverse=True)
+        source_triangles = np.sort(vertex_ids[source_faces], axis=1)
+        backend_triangles = np.sort(vertex_ids[len(source_positions) :][faces], axis=1)
+        order_matches = np.array_equal(source_triangles, backend_triangles)
+        if order_matches:
+            rows = np.arange(len(faces))
+        else:
+            source_rows = {tuple(triangle): row for row, triangle in enumerate(source_triangles)}
+            if len(source_rows) != len(source_triangles) or any(tuple(t) not in source_rows for t in backend_triangles):
+                gs.raise_exception("FEM cloth shell triangles cannot be matched uniquely to source OBJ material rows.")
+            rows = hmu.validate_surface_face_remap(
+                np.array([source_rows[tuple(triangle)] for triangle in backend_triangles]),
+                source_triangle_count=len(source_triangles),
+                backend_triangle_count=len(backend_triangles),
+                path=morph.file,
+            )
+
+        youngs_modulus = material.youngs_modulus.astype(np.float64, copy=False)[rows]
+        poisson_ratio = material.poisson_ratio.astype(np.float64, copy=False)[rows]
+        shear_modulus, lame = hmu._surface_lame2d_from_e_nu(youngs_modulus, poisson_ratio)
+        triangle_thickness = material.thickness.astype(np.float64, copy=False)[rows]
+        triangle_area_density = material.area_density.astype(np.float64, copy=False)[rows]
+        triangle_labels = None if material.labels is None else material.labels[rows]
+
+        p0, p1, p2 = init_positions.astype(np.float64, copy=False)[faces].transpose(1, 0, 2)
+        triangle_area = 0.5 * np.linalg.norm(np.cross(p1 - p0, p2 - p0), axis=1)
+        if not np.all(np.isfinite(triangle_area)) or np.any(triangle_area <= 0.0):
+            gs.raise_exception("Surface heterogeneous material encountered non-positive or non-finite triangle area.")
+        triangle_mass = triangle_area * triangle_area_density
+        vertex_mass = np.zeros(len(init_positions))
+        vertex_area = np.zeros(len(init_positions))
+        vertex_area_thickness = np.zeros(len(init_positions))
+        np.add.at(vertex_mass, faces.ravel(), np.repeat(triangle_mass / 3.0, 3))
+        np.add.at(vertex_area, faces.ravel(), np.repeat(triangle_area, 3))
+        np.add.at(vertex_area_thickness, faces.ravel(), np.repeat(triangle_area * triangle_thickness, 3))
+        if np.any(vertex_area <= 0.0):
+            unused = np.flatnonzero(vertex_area <= 0.0)
+            gs.raise_exception(
+                f"Surface heterogeneous material cannot assign mass/thickness to unused vertices: {unused.tolist()}."
+            )
+        vertex_thickness = vertex_area_thickness / vertex_area
+        if not np.all(np.isfinite(vertex_mass)) or not np.all(np.isfinite(vertex_thickness)):
+            gs.raise_exception("Surface heterogeneous material produced non-finite vertex mass or thickness.")
+        total_area = float(triangle_area.sum())
+        total_mass = float(triangle_mass.sum())
+        metadata = {
+            **material.metadata,
+            "heterogeneous_kind": "surface_triangles",
+            "face_order": "obj_source_order",
+            "backend_order": "source_order" if order_matches else "surface_face_remap",
+            "total_area": total_area,
+            "total_mass": total_mass,
+            "surface_total_area": total_area,
+            "surface_total_mass": total_mass,
+            "triangle_area": hmu._stats(triangle_area),
+            "triangle_mass": hmu._stats(triangle_mass),
+            "vertex_mass": hmu._stats(vertex_mass),
+            "vertex_thickness": hmu._stats(vertex_thickness),
+            "ipc_mass_density": 1.0,
+        }
+        return {
+            "lambda_by_triangle": lame,
+            "mu_by_triangle": shear_modulus,
+            "thickness_by_triangle": triangle_thickness,
+            "labels": triangle_labels,
+            "area_density_by_triangle": triangle_area_density,
+            "area_by_triangle": triangle_area,
+            "mass_by_triangle": triangle_mass,
+            "volume_by_vertex": vertex_mass,
+            "thickness_by_vertex": vertex_thickness,
+            "metadata": metadata,
+        }
 
 
 def assert_muscle(method):
@@ -56,8 +389,7 @@ def assert_muscle(method):
     return wrapper
 
 
-@qd.data_oriented
-class FEMEntity(Entity):
+class FEMEntity(DynamicTextureMixin, Entity):
     """
     A finite element method (FEM)-based entity for deformable simulation.
 
@@ -71,12 +403,8 @@ class FEMEntity(Entity):
         The simulation scene that this entity belongs to.
     solver : Solver
         The physics solver instance used for simulation.
-    material : Material
-        The material properties defining elasticity, density, etc.
-    morph : Morph
-        The morph specification that defines the entity's shape.
-    surface : Surface
-        The surface mesh associated with the entity (for rendering or collision).
+    desc : FEMEntityDescription
+        The description the entity is created from, holding its spec, its surface and its simulation mesh.
     idx : int
         Unique identifier of the entity within the scene.
     v_start : int, optional
@@ -87,47 +415,43 @@ class FEMEntity(Entity):
         Starting index of this entity's surface triangles in the global surface array (default is 0).
     """
 
+    _description_cls = FEMEntityDescription
+
     def __init__(
-        self, scene, solver, material, morph, surface, idx, v_start=0, el_start=0, s_start=0, name: str | None = None
-    ):
-        super().__init__(idx, scene, morph, solver, material, surface, name=name)
+        self,
+        scene: "Scene",
+        solver: "FEMSolver",
+        desc: FEMEntityDescription,
+        idx: int,
+        v_start: int = 0,
+        el_start: int = 0,
+        s_start: int = 0,
+    ) -> None:
+        super().__init__(idx, scene, solver, desc)
 
         self._v_start = v_start  # offset for vertex index of elements
         self._el_start = el_start  # offset for element index
         self._s_start = s_start  # offset for surface triangles
         self._step_global_added = None
+        self._ipc_coupler_ref: ReferenceType["IPCCoupler"] | None = None
 
-        self._surface.update_texture()
+        self._vgeoms = gs.List()
+        for vgeom_desc in desc.vgeoms:
+            self._vgeoms.append(FEMVisGeom(entity=self, vmesh=vgeom_desc.vmesh, sim_verts_idx=vgeom_desc.sim_verts_idx))
+        self._fixed_verts_idx_local = desc.fixed_verts_idx
+        self.init_positions = torch.tensor(desc.init_positions, dtype=gs.tc_float, device=gs.device)
+        self.init_positions_COM_offset = torch.tensor(
+            desc.init_positions - desc.init_positions_COM, dtype=gs.tc_float, device=gs.device
+        )
+        self.elems = desc.elems
 
-        self.sample()
-        self._heterogeneous_material_np = None
-        self._surface_heterogeneous_material_np = None
-        self._surface_heterogeneous_backend_arrays = None
-        self._surface_heterogeneous_source_faces_np = None
-        self._surface_face_remap_np = None
-
-        # Check if this is cloth (elements are already triangles)
-        from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-        is_cloth = isinstance(self.material, ClothMaterial)
-
-        if is_cloth:
-            # For cloth, elements are already surface triangles
+        if desc.volumetric_surface is not None:
+            self._surface_tri_np = desc.volumetric_surface.triangles
+            self._surface_el_np = desc.volumetric_surface.triangle_tet_indices
+        elif isinstance(self.material, gs.materials.FEM.Cloth):
+            # For cloth, each triangle is its own element
             self._surface_tri_np = self.elems
-            self._n_surfaces = len(self._surface_tri_np)
-            if self._n_surfaces > 0:
-                self._boundary_vertex_indices_np = np.unique(self._surface_tri_np).astype(gs.np_int, copy=False)
-                self._n_surface_vertices = len(self._boundary_vertex_indices_np)
-            else:
-                self._boundary_vertex_indices_np = np.empty((0,), dtype=gs.np_int)
-                self._n_surface_vertices = 0
-            # For cloth, each triangle is its own "element"
             self._surface_el_np = np.arange(self.elems.shape[0], dtype=gs.np_int)
-        elif self._precomputed_surface_tri_np is not None:
-            self._surface_tri_np = self._precomputed_surface_tri_np
-            self._surface_el_np = self._precomputed_surface_el_np
-            self._n_surfaces = len(self._surface_tri_np)
-            self._n_surface_vertices = len(self._boundary_vertex_indices_np)
         else:
             # For volumetric FEM, extract surface triangles from tetrahedral elements
             el2tri = np.array(
@@ -138,198 +462,20 @@ class FEMEntity(Entity):
             )
             all_tri = el2tri.reshape((-1, 3))
             all_tri_sorted = np.sort(all_tri, axis=1)
-            _, unique_idcs, cnt = np.unique(all_tri_sorted, axis=0, return_counts=True, return_index=True)
+            _, unique_idcs, _, cnt = unique_rows(all_tri_sorted)
             unique_tri = all_tri[unique_idcs]
-            surface_tri = unique_tri[cnt == 1]
-
-            self._surface_tri_np = surface_tri
-            self._n_surfaces = len(self._surface_tri_np)
-
-            if self._n_surfaces > 0:
-                self._boundary_vertex_indices_np = np.unique(self._surface_tri_np).astype(gs.np_int, copy=False)
-                self._n_surface_vertices = len(self._boundary_vertex_indices_np)
-            else:
-                self._boundary_vertex_indices_np = np.empty((0,), dtype=gs.np_int)
-                self._n_surface_vertices = 0
+            self._surface_tri_np = unique_tri[cnt == 1]
 
             tri2el = np.repeat(np.arange(self.elems.shape[0], dtype=gs.np_int)[:, np.newaxis], 4, axis=1)
             unique_el = tri2el.flat[unique_idcs]
             self._surface_el_np = unique_el[cnt == 1]
 
-        if self.material.heterogeneous is not None:
-            if is_cloth:
-                self._load_surface_heterogeneous_material()
-            else:
-                if not isinstance(self.material.heterogeneous, hmu.HeterogeneousMaterial):
-                    gs.raise_exception("Volumetric FEM heterogeneity requires HeterogeneousMaterial.")
-                self._heterogeneous_material_np = hmu.load_heterogeneous_material(
-                    self.material.heterogeneous,
-                    self.n_elements,
-                )
-
-        if isinstance(self.sim.coupler, SAPCoupler):
-            self.compute_pressure_field()
-
-        self.init_tgt_vars()
-        self.init_ckpt()
-
-        self._queried_states = QueriedStates()
-
-        self.active = False  # This attribute is only used in forward pass. It should NOT be used during backward pass.
-
-    def _load_surface_heterogeneous_material(self):
-        if not isinstance(self.material.heterogeneous, hmu.SurfaceHeterogeneousMaterial):
-            gs.raise_exception("FEM cloth heterogeneity requires SurfaceHeterogeneousMaterial.")
-        if not isinstance(self.morph, gs.options.morphs.Mesh):
-            gs.raise_exception("FEM cloth surface heterogeneity requires a Mesh morph.")
-
-        material_data = hmu.load_surface_heterogeneous_material(
-            self.material.heterogeneous,
-            triangle_count=self.n_elements,
-        )
-        hmu.validate_surface_mesh_material_contract(self.morph.file, material_data)
-        source_faces = hmu.load_obj_triangle_faces(self.morph.file)
-        if source_faces.shape != self.elems.shape or not np.array_equal(source_faces, self.elems):
-            gs.raise_exception(
-                "FEM cloth surface heterogeneous material requires backend triangle order to match source OBJ face order."
-            )
-
-        self._surface_heterogeneous_material_np = material_data
-        self._surface_heterogeneous_source_faces_np = source_faces
-        self._surface_heterogeneous_backend_arrays = self.compute_surface_heterogeneous_backend_arrays()
-
-    def compute_surface_heterogeneous_backend_arrays(self) -> dict[str, np.ndarray | dict[str, object]] | None:
-        material_data = self._surface_heterogeneous_material_np
-        if material_data is None:
-            return None
-
-        vertices = np.asarray(tensor_to_array(self.init_positions), dtype=np.float64)
-        if vertices.ndim == 3:
-            vertices = vertices[0]
-        faces = np.asarray(self.surface_triangles, dtype=np.int64)
-        if faces.ndim != 2 or faces.shape[1] != 3:
-            gs.raise_exception(f"Surface heterogeneous backend faces must have shape (n, 3), got {faces.shape}.")
-
-        source_faces = self._surface_heterogeneous_source_faces_np
-        if self._surface_face_remap_np is None:
-            if source_faces is None or source_faces.shape != faces.shape or not np.array_equal(source_faces, faces):
-                gs.raise_exception(
-                    "Surface heterogeneous backend face order must match source material rows when no remap is present."
-                )
-            face_remap = np.arange(faces.shape[0], dtype=np.int64)
-        else:
-            face_remap = hmu.validate_surface_face_remap(
-                self._surface_face_remap_np,
-                source_triangle_count=int(material_data.metadata["row_count"]),
-                backend_triangle_count=int(faces.shape[0]),
-            ).astype(np.int64, copy=False)
-
-        backend_E = np.asarray(material_data.youngs_modulus, dtype=np.float64)[face_remap]
-        backend_nu = np.asarray(material_data.poisson_ratio, dtype=np.float64)[face_remap]
-        backend_mu, backend_lam = hmu._surface_lame2d_from_e_nu(backend_E, backend_nu)
-        thickness_by_triangle = np.asarray(material_data.thickness, dtype=np.float64)[face_remap]
-        area_density_by_triangle = np.asarray(material_data.area_density, dtype=np.float64)[face_remap]
-        labels_by_triangle = (
-            None
-            if material_data.labels is None
-            else np.asarray(material_data.labels, dtype=gs.np_int)[face_remap]
-        )
-
-        p0 = vertices[faces[:, 0]]
-        p1 = vertices[faces[:, 1]]
-        p2 = vertices[faces[:, 2]]
-        area_by_triangle = 0.5 * np.linalg.norm(np.cross(p1 - p0, p2 - p0), axis=1)
-        if not np.all(np.isfinite(area_by_triangle)) or np.any(area_by_triangle <= 0.0):
-            gs.raise_exception("Surface heterogeneous material encountered non-positive or non-finite triangle area.")
-
-        mass_by_triangle = area_by_triangle * area_density_by_triangle
-        volume_by_vertex = np.zeros(vertices.shape[0], dtype=np.float64)
-        thickness_area_sum_by_vertex = np.zeros(vertices.shape[0], dtype=np.float64)
-        area_sum_by_vertex = np.zeros(vertices.shape[0], dtype=np.float64)
-        for tri_index, face in enumerate(faces):
-            tri_mass_share = mass_by_triangle[tri_index] / 3.0
-            tri_area = area_by_triangle[tri_index]
-            tri_thickness = thickness_by_triangle[tri_index]
-            for vertex_index in face:
-                volume_by_vertex[vertex_index] += tri_mass_share
-                thickness_area_sum_by_vertex[vertex_index] += tri_area * tri_thickness
-                area_sum_by_vertex[vertex_index] += tri_area
-
-        if np.any(area_sum_by_vertex <= 0.0):
-            unused = np.flatnonzero(area_sum_by_vertex <= 0.0)
-            gs.raise_exception(
-                f"Surface heterogeneous material cannot assign mass/thickness to unused vertices: {unused.tolist()}."
-            )
-        thickness_by_vertex = thickness_area_sum_by_vertex / area_sum_by_vertex
-        if not np.all(np.isfinite(volume_by_vertex)) or not np.all(np.isfinite(thickness_by_vertex)):
-            gs.raise_exception("Surface heterogeneous material produced non-finite vertex mass or thickness.")
-
-        total_area = float(np.sum(area_by_triangle))
-        total_mass = float(np.sum(mass_by_triangle))
-        metadata = dict(material_data.metadata)
-        metadata.update(
-            {
-                "heterogeneous_kind": "surface_triangles",
-                "face_order": "obj_source_order",
-                "backend_order": "source_order" if self._surface_face_remap_np is None else "surface_face_remap",
-                "total_area": total_area,
-                "total_mass": total_mass,
-                "surface_total_area": total_area,
-                "surface_total_mass": total_mass,
-                "triangle_area": _stats_np(area_by_triangle),
-                "triangle_mass": _stats_np(mass_by_triangle),
-                "vertex_mass": _stats_np(volume_by_vertex),
-                "vertex_thickness": _stats_np(thickness_by_vertex),
-                "ipc_mass_density": 1.0,
-            }
-        )
-
-        return {
-            "lambda_by_triangle": backend_lam,
-            "mu_by_triangle": backend_mu,
-            "thickness_by_triangle": thickness_by_triangle,
-            "labels": labels_by_triangle,
-            "area_density_by_triangle": area_density_by_triangle,
-            "area_by_triangle": area_by_triangle,
-            "mass_by_triangle": mass_by_triangle,
-            "volume_by_vertex": volume_by_vertex,
-            "thickness_by_vertex": thickness_by_vertex,
-            "metadata": metadata,
-        }
+        self._n_surfaces = len(self._surface_tri_np)
+        self._boundary_vertex_indices = np.unique(self._surface_tri_np)
 
     # ------------------------------------------------------------------------------------
     # ----------------------------------- basic entity ops -------------------------------
     # ------------------------------------------------------------------------------------
-
-    def _sanitize_verts_idx_local(self, verts_idx_local=None, envs_idx=None):
-        if verts_idx_local is None:
-            verts_idx_local = range(self.n_vertices)
-
-        if envs_idx is None:
-            verts_idx_local_ = broadcast_tensor(verts_idx_local, gs.tc_int, (-1,), ("verts_idx",))
-        else:
-            verts_idx_local_ = broadcast_tensor(
-                verts_idx_local, gs.tc_int, (len(envs_idx), -1), ("envs_idx", "verts_idx")
-            )
-
-        # FIXME: This check is too expensive
-        # if not (0 <= verts_idx_local_ & verts_idx_local_ < self.n_vertices).all():
-        #     gs.raise_exception("Elements of `verts_idx_local' are out-of-range.")
-
-        return verts_idx_local_.contiguous()
-
-    def _sanitize_verts_tensor(self, tensor, dtype, verts_idx=None, envs_idx=None, element_shape=(), *, batched=True):
-        n_vertices = verts_idx.shape[-1] if verts_idx is not None else self.n_vertices
-        if batched:
-            assert envs_idx is not None
-            batch_shape = (len(envs_idx), n_vertices)
-            dim_names = ("envs_idx", "verts_idx", *("" for _ in element_shape))
-        else:
-            batch_shape = (n_vertices,)
-            dim_names = ("verts_idx", *("" for _ in element_shape))
-        tensor_shape = (*batch_shape, *element_shape)
-
-        return broadcast_tensor(tensor, dtype, tensor_shape, dim_names).contiguous()
 
     def set_position(self, pos):
         """
@@ -349,36 +495,11 @@ class FEMEntity(Entity):
         Exception
             If the tensor shape is not supported.
         """
-        self._assert_active()
-        gs.logger.warning("Manually setting element positions. This is not recommended and could break gradient flow.")
-
-        pos = to_gs_tensor(pos)
-
-        is_valid = False
-        if pos.ndim == 1:
-            if pos.shape == (3,):
-                pos = self.init_positions_COM_offset + pos
-                self._tgt["pos"] = pos[None].tile((self._sim._B, 1, 1))
-                is_valid = True
-        elif pos.ndim == 2:
-            if pos.shape == (self.n_vertices, 3):
-                self._tgt["pos"] = pos[None].tile((self._sim._B, 1, 1))
-                is_valid = True
-            elif pos.shape == (self._sim._B, 3):
-                pos = self.init_positions_COM_offset[None] + pos[:, None]
-                self._tgt["pos"] = pos
-                is_valid = True
-        elif pos.ndim == 3:
-            if pos.shape == (self._sim._B, self.n_vertices, 3):
-                self._tgt["pos"] = pos
-                is_valid = True
-        if not is_valid:
-            gs.raise_exception("Tensor shape not supported.")
-
-        # Immediately flush to the solver's internal elements_v so that the
-        # visualizer can render the updated positions without scene.step().
-        if is_valid and self._tgt["pos"] is not None:
-            self.set_pos(self._sim.cur_substep_local, self._tgt["pos"])
+        # A value without one entry per vertex places the center of mass, each vertex keeping its initial offset
+        shape = np.shape(pos)
+        if len(shape) == 1 or (len(shape) == 2 and shape[0] != self.n_vertices):
+            pos = self.init_positions_COM_offset + broadcast_tensor(pos, gs.tc_float, (*shape[:-1], 1, 3))
+        self.set_verts_pos(pos)
 
     def set_velocity(self, vel):
         """
@@ -398,29 +519,7 @@ class FEMEntity(Entity):
         Exception
             If the tensor shape is not supported.
         """
-        self._assert_active()
-        gs.logger.warning("Manually setting element velocities. This is not recommended and could break gradient flow.")
-
-        vel = to_gs_tensor(vel)
-
-        is_valid = False
-        if vel.ndim == 1:
-            if vel.shape == (3,):
-                self._tgt["vel"] = vel.tile((self._sim._B, self.n_vertices, 1))
-                is_valid = True
-        elif vel.ndim == 2:
-            if vel.shape == (self.n_vertices, 3):
-                self._tgt["vel"] = vel[None].tile((self._sim._B, 1, 1))
-                is_valid = True
-            elif vel.shape == (self._sim._B, 3):
-                self._tgt["vel"] = vel[:, None].tile((1, self.n_vertices, 1))
-                is_valid = True
-        elif vel.ndim == 3:
-            if vel.shape == (self._sim._B, self.n_vertices, 3):
-                self._tgt["vel"] = vel
-                is_valid = True
-        if not is_valid:
-            gs.raise_exception("Tensor shape not supported.")
+        self.set_verts_vel(vel)
 
     @assert_muscle
     def set_actuation(self, actu):
@@ -440,27 +539,13 @@ class FEMEntity(Entity):
         Exception
             If the tensor shape is not supported or per-element actuation is attempted.
         """
-        self._assert_active()
-
-        actu = to_gs_tensor(actu)
-
-        is_valid = False
-        n_groups = self.material.n_groups
-        if actu.ndim == 0:
-            self._tgt["actu"] = actu.tile((self._sim._B, n_groups))
-            is_valid = True
-        elif actu.ndim == 1:
-            if actu.shape == (n_groups,):
-                self._tgt["actu"] = actu[None].tile((self._sim._B, 1))
-                is_valid = True
-            elif actu.shape == (self.n_elements,):
-                gs.raise_exception("Cannot set per-element actuation.")
-        elif actu.ndim == 2:
-            if actu.shape == (self._sim._B, n_groups):
-                self._tgt["actu"] = actu
-                is_valid = True
-        if not is_valid:
-            gs.raise_exception("Tensor shape not supported.")
+        elements_idx = self._get_global_idx(None, self.n_elements, self._el_start, unsafe=True)
+        actu = broadcast_tensor(
+            actu, gs.tc_float, (self._solver.n_envs_, self.material.n_groups), ("envs_idx", "groups")
+        )
+        # Every element of the entity takes the actuation of its muscle group
+        actu = actu[:, None] if self._solver.n_envs > 0 else actu[0]
+        self._solver.set_elements_actu(actu, elements_idx, n_groups=self.material.n_groups)
 
     def set_muscle(self, muscle_group=None, muscle_direction=None):
         """
@@ -479,597 +564,124 @@ class FEMEntity(Entity):
         AssertionError
             If tensor shapes are incorrect or normalization fails.
         """
-        self._assert_active()
-
         n_groups = self.material.n_groups
         max_group_id = muscle_group.max().item()
 
-        muscle_group = to_gs_tensor(muscle_group)
-
-        assert muscle_group.shape == (self.n_elements,)
+        muscle_group = broadcast_tensor(muscle_group, gs.tc_int, (self.n_elements,), ("elements_idx",))
         assert isinstance(max_group_id, int) and max_group_id < n_groups
 
         self.set_muscle_group(muscle_group)
 
         if muscle_direction is not None:
-            muscle_direction = to_gs_tensor(muscle_direction)
-            assert muscle_direction.shape == (self.n_elements, 3)
+            muscle_direction = broadcast_tensor(
+                muscle_direction, gs.tc_float, (self.n_elements, 3), ("elements_idx", "")
+            )
             assert ((1.0 - muscle_direction.norm(dim=-1)).abs() < gs.EPS).all()
 
             self.set_muscle_direction(muscle_direction)
 
-    def get_state(self, *, track_grad=True):
-        """Return the current FEM state.
-
-        Parameters
-        ----------
-        track_grad : bool, optional
-            Register the returned state for backward propagation. Diagnostic/read-only
-            callers may disable registration to avoid retaining state tensors.
-        """
-        state = FEMEntityState(self, self._sim.cur_step_global)
-        self.get_frame(self._sim.cur_substep_local, state.pos, state.vel, state.active)
-
-        # we store all queried states to track gradient flow
-        if track_grad:
-            self._queried_states.append(state)
-
-        return state
-
-    def get_development_direct_replay_current_min_relative_j(
-        self, *, env_index: int = 0
-    ) -> float:
-        """Read one current committed relative-J scalar for development replay."""
-        self._assert_active()
-        return self._solver.get_development_direct_replay_current_min_relative_j(
-            self, env_index=env_index
+    def _add_to_solver(self):
+        self._step_global_added = self._solver.sim.cur_step_global
+        gs.logger.info(
+            f"Entity {self.uid} added. class: {self.__class__.__name__}, morph: {self.morph.__class__.__name__}, "
+            f"size: ({self.n_elements}, {self.n_vertices}), material: {self.material}."
         )
 
-    def deactivate(self):
-        gs.logger.info(f"{self.__class__.__name__} <{self.id}> deactivated.")
-        self._tgt["act"] = gs.INACTIVE
-        self.active = False
-
-    def activate(self):
-        gs.logger.info(f"{self.__class__.__name__} <{self.id}> activated.")
-        self._tgt["act"] = gs.ACTIVE
-        self.active = True
-
-    # ------------------------------------------------------------------------------------
-    # ----------------------------------- instantiation ----------------------------------
-    # ------------------------------------------------------------------------------------
-
-    def instantiate(self, verts, elems):
-        """
-        Initialize FEM entity with given vertices and elements.
-
-        Parameters
-        ----------
-        verts : np.ndarray
-            Array of vertex positions with shape (n_vertices, 3).
-
-        elems : np.ndarray
-            Array of tetrahedral elements with shape (n_elements, 4), indexing into verts.
-
-        Raises
-        ------
-        Exception
-            If no vertices are provided.
-        """
-        verts = verts.astype(gs.np_float, copy=False)
-        elems = elems.astype(gs.np_int, copy=False)
-
-        # Compose the morph pose offset (e.g. an up-axis conversion) onto the morph orientation, rotating the verts
-        # about their COM (the pre-existing morph.quat convention), then translate by the body-frame offset position
-        # R(morph.quat) @ offset_pos. NB: pivoting the orientation about the vertex COM differs from the rigid
-        # parent-child composition when the mesh COM is not at the morph origin.
-        morph_quat = np.array(self._morph.quat, dtype=gs.np_float)
-        init_quat = gu.transform_quat_by_quat(np.array(self._morph.offset_quat, dtype=gs.np_float), morph_quat)
-        R = gu.quat_to_R(init_quat)
-        verts_COM = verts.mean(axis=0)
-        init_positions = (verts - verts_COM) @ R.T + verts_COM
-        offset_shift = gu.transform_by_quat(np.array(self._morph.offset_pos, dtype=gs.np_float), morph_quat)
-        init_positions = init_positions + offset_shift
-
-        if not init_positions.shape[0] > 0:
-            gs.raise_exception("Entity has zero vertices.")
-
-        self.init_positions = gs.tensor(init_positions)
-        self.init_positions_COM_offset = self.init_positions - gs.tensor(verts_COM + offset_shift)
-
-        self.elems = elems
-
-    def sample(self):
-        """
-        Sample mesh and elements based on the entity's morph type.
-
-        For Cloth material, loads surface mesh directly without tetrahedralization.
-        For regular FEM materials, tetrahedralizes the mesh.
-
-        Raises
-        ------
-        Exception
-            If the morph type is unsupported.
-        """
-        from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-        is_cloth = isinstance(self.material, ClothMaterial)
-        self._uvs = None
-        self._precomputed_surface_tri_np = None
-        self._precomputed_surface_el_np = None
-        self._boundary_vertex_indices_np = None
-        self._volumetric_mesh_metadata = None
-
-        if is_cloth:
-            # Cloth: load surface mesh directly (no tetrahedralization)
-            if isinstance(self.morph, gs.options.morphs.Mesh):
-                import trimesh
-
-                mesh = trimesh.load_mesh(self._morph.file, process=False)
-                verts = mesh.vertices * self._morph.scale + np.array(self._morph.pos)
-                faces = np.asarray(mesh.faces, dtype=gs.np_int)
-                if faces.ndim != 2 or faces.shape[1] != 3:
-                    gs.raise_exception(
-                        f"FEM cloth requires a triangle surface mesh. Got face shape {faces.shape}."
-                    )
-                # For cloth, we store faces as "elements" (treating them as surface elements)
-                self.instantiate(verts, faces)
-
-                # Load UVs from mesh (1:1 mapping for cloth).
-                # UVs are not always available in 3D file, in case they are missing we set the entity UVs to None when UVs are None,
-                # the solver will use 0 UVs for rendering. A mesh with 0 UVs means that no tangent directions can be recomputed,
-                # thus texture mapping and anisotropic surfaces will not work properly.
-                self._uvs = None
-                if isinstance(mesh.visual, trimesh.visual.texture.TextureVisuals) and mesh.visual.uv is not None:
-                    self._uvs = mesh.visual.uv.astype(gs.np_float, copy=False)
-            else:
-                gs.raise_exception(f"Cloth material only supports Mesh morph. Got: {self.morph}.")
-        else:
-            # Regular FEM: tetrahedralize mesh
-            if isinstance(self.morph, gs.options.morphs.TetMesh):
-                data = vu.load_tet_mesh(self._morph.file)
-                scale = np.array(self._morph.scale, dtype=gs.np_float)
-                scale_vec = np.broadcast_to(scale, (3,)).astype(gs.np_float, copy=False)
-                pos = np.array(self._morph.pos, dtype=gs.np_float)
-                verts = data.verts * scale + pos
-                metadata = dict(data.metadata)
-                metadata.update(
-                    {
-                        "bbox_scaled_min": data.bbox_min * scale_vec + pos,
-                        "bbox_scaled_max": data.bbox_max * scale_vec + pos,
-                        "applied_transform": {
-                            "scale": tuple(float(v) for v in scale_vec),
-                            "pos": tuple(float(v) for v in pos),
-                            "quat": tuple(float(v) for v in self._morph.quat),
-                            "offset_pos": tuple(float(v) for v in self._morph.offset_pos),
-                            "offset_quat": tuple(float(v) for v in self._morph.offset_quat),
-                        },
-                    }
-                )
-                self._precomputed_surface_tri_np = data.surface_triangles
-                self._precomputed_surface_el_np = data.surface_triangle_tet_indices
-                self._boundary_vertex_indices_np = data.boundary_vertex_indices
-                self._volumetric_mesh_metadata = metadata
-                self.instantiate(verts, data.tets)
-                return
-            if isinstance(self.morph, gs.options.morphs.Sphere):
-                verts, elems = eu.sphere_to_elements(
-                    pos=self._morph.pos,
-                    radius=self._morph.radius,
-                    tet_cfg=self.tet_cfg,
-                )
-            elif isinstance(self.morph, gs.options.morphs.Box):
-                verts, elems = eu.box_to_elements(
-                    pos=self._morph.pos,
-                    size=self._morph.size,
-                    tet_cfg=self.tet_cfg,
-                )
-            elif isinstance(self.morph, gs.options.morphs.Cylinder):
-                verts, elems = eu.cylinder_to_elements()
-            elif isinstance(self.morph, gs.options.morphs.Mesh):
-                # We don't need to proces UVs here because the tetrahedralization process append new vertices
-                # and faces at the end of the vertex list, thus the original UVs are preserved at the beginning.
-                # We can't generate UVs for newly created internal vertices as it doesn't make sense but they're
-                # not used for rendering so it's fine.
-                verts, elems, self._uvs = eu.mesh_to_elements(
-                    file=self._morph.file,
-                    pos=self._morph.pos,
-                    scale=self._morph.scale,
-                    tet_cfg=self.tet_cfg,
-                )
-            else:
-                gs.raise_exception(f"Unsupported morph: {self.morph}.")
-
-            self.instantiate(*eu.split_all_surface_tets(verts, elems))
-
-    def _add_to_solver(self, in_backward=False):
-        from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-        is_cloth = isinstance(self.material, ClothMaterial)
-
-        if not in_backward:
-            self._step_global_added = self._sim.cur_step_global
-            gs.logger.info(
-                f"Entity {self.uid} added. class: {self.__class__.__name__}, morph: {self.morph.__class__.__name__}, size: ({self.n_elements}, {self.n_vertices}), material: {self.material}."
-            )
-
-        # Convert to appropriate numpy array types
-        verts_numpy = tensor_to_array(self.init_positions, dtype=gs.np_float)
-        uvs_np = self._uvs if self._uvs is not None else np.zeros((0, 2), dtype=gs.np_float)
-
-        if is_cloth:
-            # Cloth: add only vertices and surfaces for rendering (no physics computation)
-            gs.logger.info(
-                f"Entity {self.uid} is cloth - adding to FEM solver for rendering only (physics managed by IPC)"
-            )
-            self._solver._kernel_add_cloth_for_rendering(
-                f=self._sim.cur_substep_local,
-                n_surfaces=self._n_surfaces,
+        if isinstance(self.material, gs.materials.FEM.Cloth):
+            self._solver.add_cloth(
                 v_start=self._v_start,
                 s_start=self._s_start,
-                verts=verts_numpy,
+                verts=self._desc.init_positions,
                 tri2v=self._surface_tri_np,
-                uvs=uvs_np,
+                tri2el=self._surface_el_np,
             )
         else:
-            # Regular FEM: add vertices, elements, and surfaces for physics and rendering
-            elems_np = self.elems.astype(gs.np_int, copy=False)
-            if self._heterogeneous_material_np is None:
-                mat_mu_per_el = np.full(self.n_elements, self._material.mu, dtype=gs.np_float)
-                mat_lam_per_el = np.full(self.n_elements, self._material.lam, dtype=gs.np_float)
-                mat_rho_per_el = np.full(self.n_elements, self._material.rho, dtype=gs.np_float)
-            else:
-                mat_mu_per_el = self._heterogeneous_material_np.mu
-                mat_lam_per_el = self._heterogeneous_material_np.lam
-                mat_rho_per_el = self._heterogeneous_material_np.density
-            mat_friction_mu_per_el = np.full(self.n_elements, self._material.friction_mu, dtype=gs.np_float)
-            self._solver._kernel_add_elements(
-                f=self._sim.cur_substep_local,
-                mat_idx=self._material.idx,
-                mat_mu_per_el=mat_mu_per_el,
-                mat_lam_per_el=mat_lam_per_el,
-                mat_rho_per_el=mat_rho_per_el,
-                mat_friction_mu_per_el=mat_friction_mu_per_el,
-                n_surfaces=self._n_surfaces,
+            self._solver.add_elements(
+                material=self.material,
+                heterogeneous_material=self._desc.heterogeneous_material,
                 v_start=self._v_start,
                 el_start=self._el_start,
                 s_start=self._s_start,
-                verts=verts_numpy,
-                elems=elems_np,
+                verts=self._desc.init_positions,
+                elems=self.elems,
                 tri2v=self._surface_tri_np,
                 tri2el=self._surface_el_np,
-                uvs=uvs_np,
             )
 
-        self.active = True
-
-    def compute_pressure_field(self):
-        """
-        Compute the pressure field for the FEM entity based on its tetrahedral elements.
-
-        For hydroelastic contact: https://drake.mit.edu/doxygen_cxx/group__hydroelastic__user__guide.html
-
-        Notes
-        -----
-        https://github.com/RobotLocomotion/drake/blob/master/geometry/proximity/make_mesh_field.cc
-        TODO: Add margin support
-        Drake's implementation of margin seems buggy.
-        """
-        init_positions = tensor_to_array(self.init_positions)
-        signed_distance, *_ = igl.signed_distance(init_positions, init_positions, self._surface_tri_np)
-        signed_distance = signed_distance.astype(gs.np_float, copy=False)
-
-        self.pressure_field_np, _ = _compute_pressure_field_from_signed_distances(
-            signed_distance,
-            self.material.hydroelastic_modulus,
-        )
-        self.pressure_field_np = self.pressure_field_np.astype(gs.np_float, copy=False)
-
-    # ------------------------------------------------------------------------------------
-    # ---------------------------- checkpoint and buffer ---------------------------------
-    # ------------------------------------------------------------------------------------
-
-    def init_tgt_keys(self):
-        """
-        Initialize the keys used in target state management.
-
-        This defines which physical properties (e.g., position, velocity) will be tracked for checkpointing and buffering.
-        """
-        self._tgt_keys = ["vel", "pos", "act", "actu"]
-
-    def init_tgt_vars(self):
-        """
-        Initialize the target state variables and their buffers.
-
-        This sets up internal dictionaries to store per-step target values for properties like velocity, position, actuation, and activation.
-        """
-
-        # temp variable to store targets for next step
-        self._tgt = dict()
-        self._tgt_buffer = dict()
-        self.init_tgt_keys()
-
-        for key in self._tgt_keys:
-            self._tgt[key] = None
-            self._tgt_buffer[key] = list()
-
-    def init_ckpt(self):
-        """
-        Initialize the checkpoint storage dictionary.
-
-        Creates an empty container for storing simulation checkpoints.
-        """
-
-        self._ckpt = dict()
-
-    def save_ckpt(self, ckpt_name):
-        """
-        Save the current target state buffers to a named checkpoint.
-
-        Parameters
-        ----------
-        ckpt_name : str
-            The name to identify the checkpoint.
-
-        Notes
-        -----
-        After saving, the internal target buffers are cleared to prepare for new input.
-        """
-
-        if ckpt_name not in self._ckpt:
-            self._ckpt[ckpt_name] = {
-                "_tgt_buffer": dict(),
-            }
-
-        for key in self._tgt_keys:
-            self._ckpt[ckpt_name]["_tgt_buffer"][key] = list(self._tgt_buffer[key])
-            self._tgt_buffer[key].clear()
-
-    def load_ckpt(self, ckpt_name):
-        """
-        Load a previously saved target state buffer from a named checkpoint.
-
-        Parameters
-        ----------
-        ckpt_name : str
-            The name of the checkpoint to load.
-
-        Raises
-        ------
-        KeyError
-            If the checkpoint name is not found.
-        """
-
-        for key in self._tgt_keys:
-            self._tgt_buffer[key] = list(self._ckpt[ckpt_name]["_tgt_buffer"][key])
-
-    def reset_grad(self):
-        """
-        Clear all stored gradient-related buffers.
-
-        This resets the target buffer and clears any queried states used for gradient tracking.
-        """
-
-        for key in self._tgt_keys:
-            self._tgt_buffer[key].clear()
-        self._queried_states.clear()
-
-    def process_input(self, in_backward=False):
-        """
-        Push position, velocity, and activation target states into the simulator.
-
-        Parameters
-        ----------
-        in_backward : bool, default=False
-            Whether the simulation is in the backward (gradient) pass.
-        """
-        if in_backward:
-            # use negative index because buffer length might not be full
-            index = self._sim.cur_step_local - self._sim.max_steps_local
-            for key in self._tgt_keys:
-                self._tgt[key] = self._tgt_buffer[key][index]
-
-        else:
-            for key in self._tgt_keys:
-                self._tgt_buffer[key].append(self._tgt[key])
-
-        # set_pos followed by set_vel, because set_pos resets velocity.
-        if self._tgt["pos"] is not None:
-            self._tgt["pos"].assert_contiguous()
-            self._tgt["pos"].assert_sceneless()
-            self.set_pos(self._sim.cur_substep_local, self._tgt["pos"])
-
-        if self._tgt["vel"] is not None:
-            self._tgt["vel"].assert_contiguous()
-            self._tgt["vel"].assert_sceneless()
-            self.set_vel(self._sim.cur_substep_local, self._tgt["vel"])
-
-        if self._tgt["act"] is not None:
-            assert self._tgt["act"] in (gs.ACTIVE, gs.INACTIVE)
-            self.set_active(self._sim.cur_substep_local, self._tgt["act"])
-
-        if self._tgt["actu"] is not None:
-            self._tgt["actu"].assert_contiguous()
-            self._tgt["actu"].assert_sceneless()
-            self.set_actu(self._sim.cur_substep_local, self._tgt["actu"])
-
-        for key in self._tgt_keys:
-            self._tgt[key] = None
-
-    def process_input_grad(self):
-        """
-        Process gradients of input states and propagate them backward.
-
-        Notes
-        -----
-        Automatically applies the backward hooks for position, velocity, and actuation tensors.
-        Clears the gradients in the solver to avoid double accumulation.
-        """
-        _tgt_actu = self._tgt_buffer["actu"].pop()
-        _tgt_vel = self._tgt_buffer["vel"].pop()
-        _tgt_pos = self._tgt_buffer["pos"].pop()
-
-        if _tgt_actu is not None and _tgt_actu.requires_grad:
-            _tgt_actu._backward_from_qd(self.set_actu_grad, self._sim.cur_substep_local)
-
-        if _tgt_vel is not None and _tgt_vel.requires_grad:
-            _tgt_vel._backward_from_qd(self.set_vel_grad, self._sim.cur_substep_local)
-
-        if _tgt_pos is not None and _tgt_pos.requires_grad:
-            _tgt_pos._backward_from_qd(self.set_pos_grad, self._sim.cur_substep_local)
-
-        if _tgt_vel is not None or _tgt_pos is not None or _tgt_actu is not None:
-            # manually zero the grad since manually setting state breaks gradient flow
-            self.clear_grad(self._sim.cur_substep_local)
-
-    def _assert_active(self):
-        if not self.active:
-            gs.raise_exception(f"{self.__class__.__name__} is inactive. Call `entity.activate()` first.")
+        self._is_built = True
 
     # ------------------------------------------------------------------------------------
     # ---------------------------- interfacing with solver -------------------------------
     # ------------------------------------------------------------------------------------
 
-    def set_pos(self, f, pos):
+    @gs.assert_built
+    def set_verts_pos(self, poss, verts_idx_local=None, envs_idx=None):
         """
-        Set element positions in the solver.
+        Set the position of some vertices.
 
         Parameters
         ----------
-        f : int
-            Current substep/frame index.
-
-        pos : gs.Tensor
-            Tensor of shape (n_envs, n_vertices, 3) containing new positions.
+        poss : array_like, shape ([M,] [N,] 3)
+            Target position of each vertex.
+        verts_idx_local : None | int | array_like, shape ([M,] N)
+            Index of the vertices relative to this entity, once for every environment or one row per environment. If
+            None, all vertices will be considered. Defaults to None.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The indices of the environments to set. If None, all environments will be considered. Defaults to None.
         """
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_vertices, self._v_start, unsafe=True, batched_idx=True)
+        self._solver.set_verts_pos(poss, verts_idx, envs_idx)
 
-        self._solver._kernel_set_elements_pos(
-            f=f,
-            element_v_start=self._v_start,
-            n_vertices=self.n_vertices,
-            pos=pos,
-        )
-
-    def set_pos_grad(self, f, pos_grad):
+    @gs.assert_built
+    def set_verts_vel(self, vels, verts_idx_local=None, envs_idx=None):
         """
-        Set gradient of element positions in the solver.
+        Set the velocity of some vertices.
 
         Parameters
         ----------
-        f : int
-            Current substep/frame index.
-
-        pos_grad : gs.Tensor
-            Tensor of shape (n_envs, n_vertices, 3) containing gradients of positions.
+        vels : array_like, shape ([M,] [N,] 3)
+            Target velocity of each vertex.
+        verts_idx_local : None | int | array_like, shape ([M,] N)
+            Index of the vertices relative to this entity (see 'set_verts_pos').
+        envs_idx : None | int | array_like, shape (M,), optional
+            The indices of the environments to set. If None, all environments will be considered. Defaults to None.
         """
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_vertices, self._v_start, unsafe=True, batched_idx=True)
+        self._solver.set_verts_vel(vels, verts_idx, envs_idx)
 
-        self._solver._kernel_set_elements_pos_grad(
-            f=f,
-            element_v_start=self._v_start,
-            n_vertices=self.n_vertices,
-            pos_grad=pos_grad,
-        )
-
-    def set_vel(self, f, vel):
+    @gs.assert_built
+    def get_verts_pos(self, verts_idx_local=None, envs_idx=None):
         """
-        Set element velocities in the solver.
+        Get the position of some vertices.
 
         Parameters
         ----------
-        f : int
-            Current substep/frame index.
+        verts_idx_local : None | int | array_like, shape (N,)
+            Index of the vertices relative to this entity, the same in every environment. If None, all vertices will be
+            considered. Defaults to None.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The indices of the environments to get. If None, all environments will be considered. Defaults to None.
 
-        vel : gs.Tensor
-            Tensor of shape (n_envs, n_vertices, 3) containing velocities.
+        Returns
+        -------
+        poss : torch.Tensor, shape ([M,] N, 3)
+            The position of each vertex.
         """
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_vertices, self._v_start, unsafe=True)
+        return self._solver.get_verts_pos(verts_idx, envs_idx)
 
-        self._solver._kernel_set_elements_vel(
-            f=f,
-            element_v_start=self._v_start,
-            n_vertices=self.n_vertices,
-            vel=vel,
-        )
-
-    def set_vel_grad(self, f, vel_grad):
+    @gs.assert_built
+    def get_verts_vel(self, verts_idx_local=None, envs_idx=None):
         """
-        Set gradient of element velocities in the solver.
+        Get the velocity of some vertices (see 'get_verts_pos').
 
-        Parameters
-        ----------
-        f : int
-            Current substep/frame index.
-
-        vel_grad : gs.Tensor
-            Tensor of shape (n_envs, n_vertices, 3) containing gradients of velocities.
+        Returns
+        -------
+        vels : torch.Tensor, shape ([M,] N, 3)
+            The velocity of each vertex.
         """
-
-        self._solver._kernel_set_elements_vel_grad(
-            f=f,
-            element_v_start=self._v_start,
-            n_vertices=self.n_vertices,
-            vel_grad=vel_grad,
-        )
-
-    def set_actu(self, f, actu):
-        """
-        Set actuation values for elements in the solver.
-
-        Parameters
-        ----------
-        f : int
-            Current substep/frame index.
-
-        actu : gs.Tensor
-            Tensor of shape (n_envs, n_groups) specifying actuation values.
-        """
-
-        self._solver._kernel_set_elements_actu(
-            f=f,
-            element_el_start=self._el_start,
-            n_elements=self.n_elements,
-            n_groups=self.material.n_groups,
-            actu=actu,
-        )
-
-    def set_actu_grad(self, f, actu_grad):
-        """
-        Set gradient of actuation values in the solver.
-
-        Parameters
-        ----------
-        f : int
-            Current substep/frame index.
-
-        actu_grad : gs.Tensor
-            Tensor of shape (n_envs, n_groups) specifying gradients of actuation.
-        """
-
-        self._solver._kernel_set_elements_actu(
-            f=f,
-            element_el_start=self._el_start,
-            n_elements=self.n_elements,
-            actu_grad=actu_grad,
-        )
-
-    def set_active(self, f, active):
-        """
-        Set the active status of each element.
-
-        Parameters
-        ----------
-        f : int
-            Current substep/frame index.
-
-        active : int
-            Activity flag (gs.ACTIVE or gs.INACTIVE).
-        """
-
-        self._solver._kernel_set_active(
-            f=f,
-            element_el_start=self._el_start,
-            n_elements=self.n_elements,
-            active=active,
-        )
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_vertices, self._v_start, unsafe=True)
+        return self._solver.get_verts_vel(verts_idx, envs_idx)
 
     @assert_muscle
     def set_muscle_group(self, muscle_group):
@@ -1081,12 +693,8 @@ class FEMEntity(Entity):
         muscle_group : torch.Tensor
             Tensor of shape (n_elements,) specifying muscle group IDs.
         """
-
-        self._solver._kernel_set_muscle_group(
-            element_el_start=self._el_start,
-            n_elements=self.n_elements,
-            muscle_group=muscle_group,
-        )
+        elements_idx = self._get_global_idx(None, self.n_elements, self._el_start, unsafe=True)
+        self._solver.set_elements_muscle_group(muscle_group, elements_idx)
 
     @assert_muscle
     def set_muscle_direction(self, muscle_direction):
@@ -1098,12 +706,25 @@ class FEMEntity(Entity):
         muscle_direction : torch.Tensor
             Tensor of shape (n_elements, 3) with unit direction vectors.
         """
+        elements_idx = self._get_global_idx(None, self.n_elements, self._el_start, unsafe=True)
+        self._solver.set_elements_muscle_direction(muscle_direction, elements_idx)
 
-        self._solver._kernel_set_muscle_direction(
-            element_el_start=self._el_start,
-            n_elements=self.n_elements,
-            muscle_direction=muscle_direction,
-        )
+    def _bind_ipc_coupler(self, coupler: "IPCCoupler | None") -> None:
+        self._ipc_coupler_ref = None if coupler is None else ref(coupler)
+
+    @property
+    def _ipc_coupler(self) -> "IPCCoupler | None":
+        return None if self._ipc_coupler_ref is None else self._ipc_coupler_ref()
+
+    @property
+    def uses_ipc_surface_constraints(self) -> bool:
+        """Whether vertex constraints are owned by the IPC shell geometry."""
+        return self._ipc_coupler is not None and isinstance(self.material, gs.materials.FEM.Cloth)
+
+    def _ipc_surface_verts_idx(self, verts_idx_local):
+        if not self.uses_ipc_surface_constraints:
+            gs.raise_exception("IPC vertex constraints require an FEM.Cloth entity.")
+        return self._get_global_idx(verts_idx_local, self.n_vertices, unsafe=True, batched_idx=True)
 
     def set_vertex_constraints(
         self, verts_idx_local, target_poss=None, link=None, is_soft_constraint=False, stiffness=0.0, envs_idx=None
@@ -1116,174 +737,61 @@ class FEMEntity(Entity):
             verts_idx_local : array_like
                 List of local vertex indices to constrain.
             target_poss : array_like, shape (len(verts_idx), 3), optional
-                List of target positions [x, y, z] for each vertex. If not provided, the initial positions are used.
+                List of target positions [x, y, z] for each vertex. If omitted, use the current positions.
             link : RigidLink
                 Optional rigid link for the vertices to follow, maintaining relative position.
             is_soft_constraint: bool
                 By default, use a hard constraint directly sets position and zero velocity.
-                For native FEM implicit solves, a soft constraint adds a quadratic position penalty and keeps the
-                vertex as a live degree of freedom. For native FEM explicit solves, it uses a legacy spring force.
+                A soft constraint pulls the vertices toward their targets with critically damped springs under the
+                explicit solver, while the implicit solver holds them at their targets (see
+                'FEMSolver.set_vertex_constraints').
             stiffness : float
-                Specify stiffness for a soft constraint. Native FEM soft constraints require a finite positive value.
+                Stiffness of the springs of a soft native FEM constraint, in N/m. For IPC cloth, this is
+                the SoftPositionConstraint strength rate. Zero uses the IPC translation strength setting.
             envs_idx : array_like, optional
                 List of environment indices to apply the constraints to. If None, applies to all environments.
         """
-        from genesis.engine.couplers import IPCCoupler
-        from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-        if isinstance(self.sim.coupler, IPCCoupler):
-            if not isinstance(self.material, ClothMaterial):
-                gs.raise_exception(
-                    "FEM vertex constraints under IPCCoupler are supported only for FEM.Cloth surface shell entities."
-                )
+        coupler = self._ipc_coupler
+        if coupler is not None:
             if link is not None:
                 gs.raise_exception("IPC surface vertex constraints do not support link-following targets.")
-
-            use_current_poss = target_poss is None
-            envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-            verts_idx_local = self._sanitize_verts_idx_local(verts_idx_local, envs_idx)
-            target_poss = self._sanitize_verts_tensor(target_poss, gs.tc_float, verts_idx_local, envs_idx, (3,))
-
-            if use_current_poss:
-                self._kernel_get_verts_pos(self._sim.cur_substep_local, target_poss, verts_idx_local)
-
-            strength = float(stiffness) if float(stiffness) > 0.0 else None
-            self.sim.coupler.set_surface_vertex_constraints(
-                self,
-                verts_idx_local,
-                target_poss,
-                envs_idx=envs_idx,
-                strength=strength,
-            )
+            verts_idx = self._ipc_surface_verts_idx(verts_idx_local)
+            coupler.set_surface_vertex_constraints(self, verts_idx, target_poss, envs_idx=envs_idx, strength=stiffness)
             return
 
-        if is_soft_constraint:
-            stiffness = float(stiffness)
-            if not np.isfinite(stiffness) or stiffness <= 0.0:
-                gs.raise_exception("Native FEM soft vertex constraints require finite stiffness > 0.0.")
-
-        if self._solver._use_implicit_solver and not self._solver._enable_vertex_constraints:
-            gs.raise_exception(
-                "This feature is disabled. Please set 'enable_vertex_constraints=True' when using FEM implicit solver."
-            )
-
-        if not self._solver._constraints_initialized:
-            self._solver.init_constraints()
-
-        use_current_poss = target_poss is None
-        envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-        verts_idx_local = self._sanitize_verts_idx_local(verts_idx_local, envs_idx)
-        verts_idx = verts_idx_local + self._v_start
-        target_poss = self._sanitize_verts_tensor(target_poss, gs.tc_float, verts_idx, envs_idx, (3,))
-
-        if use_current_poss:
-            self._kernel_get_verts_pos(self._sim.cur_substep_local, target_poss, verts_idx)
-
-        if link is None:
-            link_idx = -1
-            link_init_pos = torch.zeros((self._sim._B, 3), dtype=gs.tc_float, device=gs.device)
-            link_init_quat = torch.zeros((self._sim._B, 4), dtype=gs.tc_float, device=gs.device)
-        else:
-            assert isinstance(link, RigidLink), "Only RigidLink is supported for vertex constraints."
-            link_idx = link.idx
-            link_init_pos = link.get_pos(relative=False)
-            link_init_quat = link.get_quat(relative=False)
-            if self._scene.n_envs == 0:
-                link_init_pos = link_init_pos[None]
-                link_init_quat = link_init_quat[None]
-
-        self._solver._kernel_set_vertex_constraints(
-            self._sim.cur_substep_local,
-            verts_idx,
-            target_poss,
-            is_soft_constraint,
-            stiffness,
-            link_idx,
-            link_init_pos,
-            link_init_quat,
-            envs_idx,
+        if link is not None and not isinstance(link, RigidLink):
+            gs.raise_exception("Only RigidLink is supported for vertex constraints.")
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_vertices, self._v_start, unsafe=True, batched_idx=True)
+        self._solver.set_vertex_constraints(
+            verts_idx, target_poss, -1 if link is None else link.idx, is_soft_constraint, stiffness, envs_idx
         )
 
     def update_constraint_targets(self, verts_idx_local, target_poss, envs_idx=None):
         """Update target positions for existing constraints."""
-        from genesis.engine.couplers import IPCCoupler
-        from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-        if isinstance(self.sim.coupler, IPCCoupler):
-            if not isinstance(self.material, ClothMaterial):
-                gs.raise_exception(
-                    "FEM vertex constraint target updates under IPCCoupler are supported only for FEM.Cloth "
-                    "surface shell entities."
-                )
-            assert target_poss is not None
-            envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-            verts_idx_local = self._sanitize_verts_idx_local(verts_idx_local, envs_idx)
-            target_poss = self._sanitize_verts_tensor(target_poss, gs.tc_float, verts_idx_local, envs_idx, (3,))
-            self.sim.coupler.update_surface_vertex_constraint_targets(
-                self,
-                verts_idx_local,
-                target_poss,
-                envs_idx=envs_idx,
-            )
+        coupler = self._ipc_coupler
+        if coupler is not None:
+            verts_idx = self._ipc_surface_verts_idx(verts_idx_local)
+            coupler.update_surface_vertex_constraint_targets(self, verts_idx, target_poss, envs_idx=envs_idx)
             return
 
-        if not self._solver._constraints_initialized:
-            gs.logger.warning("Ignoring update_constraint_targets; constraints have not been initialized.")
-            return
-
-        assert target_poss is not None
-        envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-        verts_idx_local = self._sanitize_verts_idx_local(verts_idx_local, envs_idx)
-        verts_idx = verts_idx_local + self._v_start
-        target_poss = self._sanitize_verts_tensor(target_poss, gs.tc_float, verts_idx, envs_idx, (3,))
-
-        self._solver._kernel_update_constraint_targets(verts_idx, target_poss, envs_idx)
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_vertices, self._v_start, unsafe=True, batched_idx=True)
+        self._solver.update_constraint_targets(target_poss, verts_idx, envs_idx)
 
     def remove_vertex_constraints(self, verts_idx_local=None, envs_idx=None):
-        """Remove constraints from specified vertices, or all if None."""
-        from genesis.engine.couplers import IPCCoupler
-        from genesis.engine.materials.FEM.cloth import Cloth as ClothMaterial
-
-        if isinstance(self.sim.coupler, IPCCoupler):
-            if not isinstance(self.material, ClothMaterial):
-                gs.raise_exception(
-                    "FEM vertex constraint removal under IPCCoupler is supported only for FEM.Cloth surface shell "
-                    "entities."
-                )
-            envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-            if verts_idx_local is None:
-                self.sim.coupler.remove_surface_vertex_constraints(self, envs_idx=envs_idx)
-            else:
-                verts_idx_local = self._sanitize_verts_idx_local(verts_idx_local, envs_idx)
-                self.sim.coupler.remove_surface_vertex_constraints(
-                    self,
-                    verts_idx_local,
-                    envs_idx=envs_idx,
-                )
+        """Remove constraints from the specified vertices and environments, or from all of them if None."""
+        coupler = self._ipc_coupler
+        if coupler is not None:
+            verts_idx = self._ipc_surface_verts_idx(verts_idx_local)
+            coupler.remove_surface_vertex_constraints(self, verts_idx, envs_idx=envs_idx)
             return
 
-        if not self._solver._constraints_initialized:
-            gs.logger.warning("Ignoring remove_vertex_constraints; constraints have not been initialized.")
-            return
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_vertices, self._v_start, unsafe=True, batched_idx=True)
+        self._solver.remove_vertex_constraints(verts_idx, envs_idx)
 
-        # FIXME: Quadrants 'fill' method is very inefficient. Try using zero-copy if possible.
-        if verts_idx_local is None:
-            self._solver.vertex_constraints.is_constrained.fill(0)
-            return
-
-        envs_idx = self._scene._sanitize_envs_idx(envs_idx)
-        verts_idx_local = self._sanitize_verts_idx_local(verts_idx_local, envs_idx)
-        verts_idx = verts_idx_local + self._v_start
-
-        self._solver._kernel_remove_specific_constraints(verts_idx, envs_idx)
-
-    @qd.kernel
-    def _kernel_get_verts_pos(self, f: qd.i32, pos: qd.types.ndarray(), verts_idx: qd.types.ndarray()):
-        # get current position of vertices
-        for i_b, i_v_ in qd.ndrange(verts_idx.shape[0], verts_idx.shape[1]):
-            i_v = verts_idx[i_b, i_v_] + self.v_start
-            for j in qd.static(range(3)):
-                pos[i_b, i_v_, j] = self._solver.elements_v[f, i_v, i_b].pos[j]
+    def query_surface_vertex_constraints(self, verts_idx_local=None, envs_idx=None):
+        """Return the IPC shell constraint masks, targets and strength rates for selected vertices."""
+        verts_idx = self._ipc_surface_verts_idx(verts_idx_local)
+        return self._ipc_coupler.query_surface_vertex_constraints(self, verts_idx, envs_idx=envs_idx)
 
     def get_el2v(self):
         """
@@ -1291,67 +799,11 @@ class FEMEntity(Entity):
 
         Returns
         -------
-        el2v : gs.Tensor
-            Tensor of shape (n_elements, 4) mapping each element to its vertex indices.
+        el2v : torch.Tensor
+            Tensor of shape (n_elements, 4) mapping each element to its local vertex indices.
         """
-        el2v = gs.zeros((self.n_elements, 4), dtype=int, requires_grad=False, scene=self.scene)
-        self._solver._kernel_get_el2v(element_el_start=self._el_start, n_elements=self.n_elements, el2v=el2v)
-        return el2v
-
-    @qd.kernel
-    def get_frame(self, f: qd.i32, pos: qd.types.ndarray(), vel: qd.types.ndarray(), active: qd.types.ndarray()):
-        """
-        Fetch the position, velocity, and activation state of the FEM entity at a specific substep.
-
-        Parameters
-        ----------
-        f : int
-            The substep/frame index to fetch the state from.
-
-        pos : np.ndarray
-            Output array of shape (n_envs, n_vertices, 3) to store positions.
-
-        vel : np.ndarray
-            Output array of shape (n_envs, n_vertices, 3) to store velocities.
-
-        active : np.ndarray
-            Output array of shape (n_envs, n_elements) to store active flags.
-        """
-
-        for i_v, i_b in qd.ndrange(self.n_vertices, self._sim._B):
-            i_global = i_v + self.v_start
-            for j in qd.static(range(3)):
-                pos[i_b, i_v, j] = self._solver.elements_v[f, i_global, i_b].pos[j]
-                vel[i_b, i_v, j] = self._solver.elements_v[f, i_global, i_b].vel[j]
-
-        for i_v, i_b in qd.ndrange(self.n_elements, self._sim._B):
-            i_global = i_v + self.el_start
-            active[i_b, i_v] = self._solver.elements_el_ng[f, i_global, i_b].active
-
-    @qd.kernel
-    def clear_grad(self, f: qd.i32):
-        """
-        Zero out the gradients of position, velocity, and actuation for the current substep.
-
-        Parameters
-        ----------
-        f : int
-            The substep/frame index for which to clear gradients.
-
-        Notes
-        -----
-        This method is primarily used during backward passes to manually reset gradients
-        that may be corrupted by explicit state setting.
-        """
-        # TODO: not well-tested
-        for i_v, i_b in qd.ndrange(self.n_vertices, self._sim._B):
-            i_global = i_v + self.v_start
-            self._solver.elements_v.grad[f, i_global, i_b].pos = 0
-            self._solver.elements_v.grad[f, i_global, i_b].vel = 0
-
-        for i_v, i_b in qd.ndrange(self.n_elements, self._sim._B):
-            i_global = i_v + self.el_start
-            self._solver.elements_el.grad[f, i_global, i_b].actu = 0
+        elements_idx = self._get_global_idx(None, self.n_elements, self._el_start, unsafe=True)
+        return self._solver.get_elements_el2v(elements_idx) - self._v_start
 
     # ------------------------------------------------------------------------------------
     # --------------------------------- naming methods -----------------------------------
@@ -1366,8 +818,6 @@ class FEMEntity(Entity):
             return "fem_sphere"
         if isinstance(morph, gs.morphs.Cylinder):
             return "fem_cylinder"
-        if isinstance(morph, gs.morphs.TetMesh):
-            return f"fem_{Path(morph.file).stem}"
         if isinstance(morph, gs.morphs.Mesh):
             return f"fem_{Path(morph.file).stem}"
         return "fem_entity"
@@ -1382,8 +832,13 @@ class FEMEntity(Entity):
         return len(self.init_positions)
 
     @property
+    def vgeoms(self):
+        """The list of visual geoms (`FEMVisGeom`) in the entity, one per morph sub-mesh."""
+        return self._vgeoms
+
+    @property
     def n_elements(self):
-        """Number of tetrahedral elements in the FEM entity."""
+        """Number of simulation elements: surface triangles for Cloth material, tetrahedra otherwise."""
         return len(self.elems)
 
     @property
@@ -1407,89 +862,81 @@ class FEMEntity(Entity):
         return self._s_start
 
     @property
-    def morph(self):
-        """Morph specification used to generate the FEM mesh."""
-        return self._morph
+    def n_vverts(self):
+        """Number of render vertices in the FEM entity, summed over its visual geoms."""
+        return sum(vgeom.n_vverts for vgeom in self._vgeoms)
 
     @property
-    def material(self):
-        """Material properties of the FEM entity."""
-        return self._material
-
-    @property
-    def surface(self):
-        """Surface for rendering."""
-        return self._surface
+    def n_vfaces(self):
+        """Number of render faces in the FEM entity, summed over its visual geoms."""
+        return sum(vgeom.n_vfaces for vgeom in self._vgeoms)
 
     @property
     def n_surface_vertices(self):
         """Number of unique vertices involved in surface triangles."""
-        return self._n_surface_vertices
+        return len(self._boundary_vertex_indices)
 
     @property
     def surface_triangles(self):
         """Surface triangles of the FEM mesh."""
         return self._surface_tri_np
 
+
+    @property
+    def boundary_vertex_indices(self):
+        """Local vertex indices of the FEM boundary."""
+        return self._boundary_vertex_indices
+
     @property
     def surface_triangle_tet_indices(self):
-        """Tetrahedron owner index for each surface triangle."""
+        """Local element index owning each boundary triangle."""
         return self._surface_el_np
 
     @property
     def surface_primitive_part_labels(self):
-        """Fixed part label for each rendered boundary triangle."""
-        if self._surface_heterogeneous_backend_arrays is not None:
-            labels = self._surface_heterogeneous_backend_arrays.get("labels")
+        """Material sidecar part label of each boundary triangle."""
+        surface_arrays = self.surface_heterogeneous_backend_arrays
+        if surface_arrays is not None:
+            labels = surface_arrays["labels"]
             if labels is None:
                 gs.raise_exception("Surface heterogeneous material is missing tri_part_labels.")
-            return np.asarray(labels, dtype=gs.np_int)
-        if self._heterogeneous_material_np is None or self._heterogeneous_material_np.labels is None:
+            return labels
+        heterogeneous_material = self._desc.heterogeneous_material
+        if heterogeneous_material is None or heterogeneous_material.labels is None:
             gs.raise_exception("Volumetric heterogeneous material is missing tet_part_labels.")
-        owners = np.asarray(self.surface_triangle_tet_indices, dtype=np.int64)
-        if owners.shape != (self.n_surfaces,) or np.any((owners < 0) | (owners >= self.n_elements)):
-            gs.raise_exception("FEM surface triangle owner indices are invalid for part segmentation.")
-        return np.asarray(self._heterogeneous_material_np.labels, dtype=gs.np_int)[owners]
-
-    @property
-    def boundary_vertex_indices(self):
-        """Unique vertex indices on the boundary surface."""
-        return self._boundary_vertex_indices_np
+        return heterogeneous_material.labels[self._surface_el_np]
 
     @property
     def volumetric_mesh_metadata(self):
-        """Metadata reported by the direct volumetric mesh loader, if any."""
-        return self._volumetric_mesh_metadata
+        """Source metadata of a TetMesh morph, if present."""
+        volumetric_surface = self._desc.volumetric_surface
+        return None if volumetric_surface is None else volumetric_surface.metadata
 
     @property
     def heterogeneous_material_metadata(self):
-        """Metadata reported by the per-element material loader, if any."""
-        if self._surface_heterogeneous_backend_arrays is not None:
-            return self._surface_heterogeneous_backend_arrays["metadata"]
-        return None if self._heterogeneous_material_np is None else self._heterogeneous_material_np.metadata
+        """Source metadata of the heterogeneous material, if present."""
+        surface_metadata = self.surface_heterogeneous_material_metadata
+        if surface_metadata is not None:
+            return surface_metadata
+        material = self._desc.heterogeneous_material
+        return None if material is None else material.metadata
 
     @property
     def surface_heterogeneous_material(self):
-        """Surface heterogeneous material arrays for cloth entities, if any."""
-        return self._surface_heterogeneous_material_np
+        """Authored per-triangle shell material data."""
+        return self._desc.surface_heterogeneous_material
 
     @property
     def surface_heterogeneous_material_metadata(self):
-        """Surface heterogeneous material metadata for cloth entities, if any."""
-        return None if self._surface_heterogeneous_backend_arrays is None else self._surface_heterogeneous_backend_arrays["metadata"]
+        """Material and rest-mesh statistics for the resolved shell."""
+        arrays = self.surface_heterogeneous_backend_arrays
+        return None if arrays is None else arrays["metadata"]
 
     @property
     def surface_heterogeneous_backend_arrays(self):
-        """Backend-order surface shell material arrays for IPC, if any."""
-        return self._surface_heterogeneous_backend_arrays
+        """Resolved per-triangle elastic coefficients and per-vertex mass and thickness."""
+        return self._desc.surface_heterogeneous_backend_arrays
 
-    @property
-    def uvs(self):
-        """UV coordinates for this entity's vertices, or None if not available."""
-        return self._uvs
-
-    @property
-    def tet_cfg(self):
-        """Configuration of tetrahedralization."""
-        tet_cfg = mu.generate_tetgen_config_from_morph(self.morph)
-        return tet_cfg
+    def compute_surface_heterogeneous_backend_arrays(self):
+        """Return the shell arrays computed from the resolved rest mesh."""
+        return self.surface_heterogeneous_backend_arrays

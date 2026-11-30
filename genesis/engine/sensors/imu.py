@@ -1,24 +1,84 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Type
+from typing import TYPE_CHECKING, NamedTuple
 
-import numpy as np
-import quadrants as qd
 import torch
 
-import genesis as gs
-from genesis.options.sensors import IMU as IMUOptions
-from genesis.options.sensors import CrossCouplingAxisType
-from genesis.utils.geom import inv_transform_by_quat, transform_by_quat, transform_quat_by_quat
-from genesis.utils.misc import concat_with_tensor, make_tensor_field, tensor_to_array
+import quadrants as qd
 
-from .base_sensor import SimpleSensor, RigidSensorMetadataMixin, RigidSensorMixin, Sensor, SimpleSensorMetadata
+import genesis as gs
+import genesis.utils.geom as gu
+from genesis.engine.render_context import Arrows, Shape
+from genesis.engine.solvers.rigid.data import DynState, RigidInfo
+from genesis.engine.state_change import StateChange
+from genesis.options.sensors import IMU as IMUOptions, CrossCouplingAxisType
+from genesis.utils.misc import concat_with_tensor, make_tensor_field
+
+from .base_sensor import (
+    RigidSensorMetadataMixin,
+    RigidSensorMixin,
+    SimpleSensor,
+    SimpleSensorMetadata,
+    func_sensor_link_motion,
+    func_sensor_link_pose,
+)
 
 if TYPE_CHECKING:
-    from genesis.ext.pyrender.mesh import Mesh
-    from genesis.utils.ring_buffer import TensorRingBuffer
-    from genesis.vis.rasterizer_context import RasterizerContext
-
     from .sensor_manager import SensorManager
+
+
+@qd.kernel(fastcache=True)
+def _kernel_update_imu_raw_data(
+    links_idx: qd.types.ndarray(),
+    offsets_pos: qd.types.ndarray(),
+    offsets_quat: qd.types.ndarray(),
+    magnetic_field_vector: qd.types.ndarray(),
+    raw_data_T: qd.types.ndarray(),
+    dyn_state: DynState,
+    rigid_info: RigidInfo,
+):
+    """
+    Compute the raw (linear acceleration, angular velocity, magnetic field) triplet of every IMU in its own frame.
+
+    Reading the link state directly keeps the whole per-step update to a single launch, which is what the cost of the
+    sensor is made of: the arithmetic itself is negligible next to a simulation step.
+    """
+    for i_s, i_b in qd.ndrange(links_idx.shape[0], raw_data_T.shape[-1]):
+        i_l = links_idx[i_s]
+
+        offset_pos = qd.Vector.zero(gs.qd_float, 3)
+        mag = qd.Vector.zero(gs.qd_float, 3)
+        for j in qd.static(range(3)):
+            offset_pos[j] = offsets_pos[i_b, i_s, j]
+            mag[j] = magnetic_field_vector[i_b, i_s, j]
+        offset_quat = qd.Vector.zero(gs.qd_float, 4)
+        for j in qd.static(range(4)):
+            offset_quat[j] = offsets_quat[i_b, i_s, j]
+
+        # Spatial velocity and acceleration are expressed at the root of the kinematic tree, hence the transport to the
+        # link origin before converting the spatial acceleration to the classical one.
+        pos, quat = func_sensor_link_pose(i_l, i_b, dyn_state.links)
+        cd_vel, ang, cacc_lin, acc_ang, root_com = func_sensor_link_motion(i_l, i_b, dyn_state.links)
+        cpos = pos - root_com
+        vel = cd_vel + ang.cross(cpos)
+        acc = cacc_lin + acc_ang.cross(cpos) + ang.cross(vel)
+
+        # Rigid-body transport from the link origin to the measurement point: a_imu = a + alpha x r + w x (w x r). A
+        # zero mounting offset contributes nothing, so this stays unconditional.
+        offset_pos_world = gu.qd_transform_by_quat(offset_pos, quat)
+        acc = acc + acc_ang.cross(offset_pos_world) + ang.cross(ang.cross(offset_pos_world))
+
+        # An accelerometer measures proper acceleration, so gravity is subtracted before rotating into the sensor frame
+        sensor_quat = gu.qd_transform_quat_by_quat(quat, offset_quat)
+        local_acc = gu.qd_inv_transform_by_quat(acc - rigid_info.gravity[i_b], sensor_quat)
+        local_ang = gu.qd_inv_transform_by_quat(ang, sensor_quat)
+        local_mag = gu.qd_inv_transform_by_quat(mag, sensor_quat)
+
+        # Raw buffer layout: (n_imus * 9, B), one contiguous (acc, ang, mag) triplet per sensor
+        i_cache_start = i_s * 9
+        for j in qd.static(range(3)):
+            raw_data_T[i_cache_start + j, i_b] = local_acc[j]
+            raw_data_T[i_cache_start + 3 + j, i_b] = local_ang[j]
+            raw_data_T[i_cache_start + 6 + j, i_b] = local_mag[j]
 
 
 def _get_cross_axis_coupling_to_alignment_matrix(
@@ -30,24 +90,17 @@ def _get_cross_axis_coupling_to_alignment_matrix(
     if out is None:
         out = torch.eye(3, dtype=gs.tc_float, device=gs.device)
 
-    if isinstance(input, float):
-        # set off-diagonal elements to the scalar value
-        torch.diagonal(out)[:] = input
+    coupling = torch.as_tensor(input, dtype=gs.tc_float, device=gs.device)
+    if coupling.shape in ((), (3,)):
+        # set off-diagonal elements to the scalar value, or those of column j to the vector element j
+        out.copy_(coupling.expand(3, 3))
         out.fill_diagonal_(1.0)
-    elif isinstance(input, torch.Tensor):
-        out.copy_(input)
+    elif coupling.shape == (3, 3):
+        out.copy_(coupling)
     else:
-        np_input = np.array(input)
-        if np_input.shape == (3,):
-            # set off-diagonal elements to the vector values
-            out[1, 0] = np_input[0]
-            out[2, 0] = np_input[0]
-            out[0, 1] = np_input[1]
-            out[2, 1] = np_input[1]
-            out[0, 2] = np_input[2]
-            out[1, 2] = np_input[2]
-        elif np_input.shape == (3, 3):
-            out.copy_(torch.tensor(np_input, dtype=gs.tc_float, device=gs.device))
+        gs.raise_exception(
+            f"Cross-axis coupling must be a scalar, a 3-vector or a 3x3 matrix. Got shape {tuple(coupling.shape)}."
+        )
     return out
 
 
@@ -87,30 +140,30 @@ class IMUSensor(RigidSensorMixin[IMUSharedMetadata], SimpleSensor[IMUOptions, No
 
         super().__init__(options, idx, shared_context, shared_metadata, manager)
 
-        self.debug_objects: list["Mesh"] = []
-        self.quat_offset: torch.Tensor
-        self.pos_offset: torch.Tensor
-
     @gs.assert_built
     def set_acc_cross_axis_coupling(self, cross_axis_coupling: CrossCouplingAxisType, envs_idx=None):
         envs_idx = self._sanitize_envs_idx(envs_idx)
         rot_matrix = _get_cross_axis_coupling_to_alignment_matrix(cross_axis_coupling)
         self._shared_metadata.alignment_rot_matrix[envs_idx, self._idx * 3, :, :] = rot_matrix
+        self.changelog.add(StateChange.MODEL, envs_idx=envs_idx)
 
     @gs.assert_built
     def set_gyro_cross_axis_coupling(self, cross_axis_coupling: CrossCouplingAxisType, envs_idx=None):
         envs_idx = self._sanitize_envs_idx(envs_idx)
         rot_matrix = _get_cross_axis_coupling_to_alignment_matrix(cross_axis_coupling)
         self._shared_metadata.alignment_rot_matrix[envs_idx, self._idx * 3 + 1, :, :] = rot_matrix
+        self.changelog.add(StateChange.MODEL, envs_idx=envs_idx)
 
     @gs.assert_built
     def set_mag_cross_axis_coupling(self, cross_axis_coupling: CrossCouplingAxisType, envs_idx=None):
         envs_idx = self._sanitize_envs_idx(envs_idx)
         rot_matrix = _get_cross_axis_coupling_to_alignment_matrix(cross_axis_coupling)
         self._shared_metadata.alignment_rot_matrix[envs_idx, self._idx * 3 + 2, :, :] = rot_matrix
+        self.changelog.add(StateChange.MODEL, envs_idx=envs_idx)
 
     # ================================ internal methods ================================
 
+    @gs.assert_unbuilt
     def build(self):
         """
         Initialize all shared metadata needed to update all IMU sensors.
@@ -126,7 +179,7 @@ class IMUSensor(RigidSensorMixin[IMUSharedMetadata], SimpleSensor[IMUOptions, No
                     _get_cross_axis_coupling_to_alignment_matrix(self._options.mag_cross_axis_coupling),
                 ]
             ),
-            expand=(self._manager._sim._B, 3, 3, 3),  # 3 sub-matrices after adding mag
+            expand=(self._manager.n_envs_, 3, 3, 3),  # 3 sub-matrices after adding mag
             dim=1,
         )
 
@@ -136,12 +189,8 @@ class IMUSensor(RigidSensorMixin[IMUSharedMetadata], SimpleSensor[IMUOptions, No
             default_field = torch.tensor(default_field, device=gs.device, dtype=gs.tc_float)
 
         self._shared_metadata.magnetic_field_vector = concat_with_tensor(
-            self._shared_metadata.magnetic_field_vector, default_field, expand=(self._manager._sim._B, 1, 3), dim=1
+            self._shared_metadata.magnetic_field_vector, default_field, expand=(self._manager.n_envs_, 1, 3), dim=1
         )
-
-        if self._options.draw_debug:
-            self.quat_offset = self._shared_metadata.offsets_quat[0, self._idx]
-            self.pos_offset = self._shared_metadata.offsets_pos[0, self._idx]
 
     def _get_return_format(self) -> tuple[tuple[int, ...], ...]:
         return ((3,), (3,), (3,))
@@ -152,41 +201,15 @@ class IMUSensor(RigidSensorMixin[IMUSharedMetadata], SimpleSensor[IMUOptions, No
 
     @classmethod
     def _update_raw_data(cls, shared_context: None, shared_metadata: IMUSharedMetadata, raw_data_T: torch.Tensor):
-        assert shared_metadata.solver is not None
-        # Extract acceleration and gravity in world frame.
-        gravity = shared_metadata.solver.get_gravity()
-        quats = shared_metadata.solver.get_links_quat(links_idx=shared_metadata.links_idx)
-        acc = shared_metadata.solver.get_links_acc(links_idx=shared_metadata.links_idx)
-        ang = shared_metadata.solver.get_links_ang(links_idx=shared_metadata.links_idx)
-        if acc.ndim == 2:  # n_envs = 0
-            acc = acc[None]
-            ang = ang[None]
-            quats = quats[None]
-
-        offset_quats = transform_quat_by_quat(quats, shared_metadata.offsets_quat)
-
-        # Additional acceleration if offset: a_imu = a_link + α × r + ω × (ω × r)
-        if torch.any(torch.abs(shared_metadata.offsets_pos) > gs.EPS):
-            ang_acc = shared_metadata.solver.get_links_acc_ang(links_idx=shared_metadata.links_idx)
-            if ang_acc.ndim == 2:  # n_envs = 0
-                ang_acc = ang_acc[None]
-            offset_pos_world = transform_by_quat(shared_metadata.offsets_pos, quats)
-            tangential_acc = torch.cross(ang_acc, offset_pos_world, dim=-1)
-            centripetal_acc = torch.cross(ang, torch.cross(ang, offset_pos_world, dim=-1), dim=-1)
-            acc += tangential_acc + centripetal_acc
-
-        # Subtract gravity then move to local frame. acc/ang shape: (B, n_imus, 3); local_mag is already (B, n_imus, 3)
-        # after the inverse transform, no reshape needed.
-        local_acc = inv_transform_by_quat(acc - gravity[..., None, :], offset_quats)
-        local_ang = inv_transform_by_quat(ang, offset_quats)
-        local_mag = inv_transform_by_quat(shared_metadata.magnetic_field_vector, offset_quats)
-
-        # Raw-data buffer layout: (n_imus * 9, B). View into (n_imus, 3, 3, *batch_size) for the per-channel writes.
-        *batch_size, n_imus, _ = local_acc.shape
-        strided_raw = raw_data_T.view(n_imus, 3, 3, *batch_size)
-        strided_raw[:, 0].copy_(local_acc.permute(1, 2, 0))
-        strided_raw[:, 1].copy_(local_ang.permute(1, 2, 0))
-        strided_raw[:, 2].copy_(local_mag.permute(1, 2, 0))
+        _kernel_update_imu_raw_data(
+            shared_metadata.links_idx,
+            shared_metadata.offsets_pos,
+            shared_metadata.offsets_quat,
+            shared_metadata.magnetic_field_vector,
+            raw_data_T,
+            shared_metadata.solver.dyn_state,
+            shared_metadata.solver.rigid_info,
+        )
 
     @classmethod
     def _apply_transform(cls, shared_metadata: IMUSharedMetadata, data: torch.Tensor, timeline, *, is_measured: bool):
@@ -196,38 +219,50 @@ class IMUSensor(RigidSensorMixin[IMUSharedMetadata], SimpleSensor[IMUOptions, No
         data_xyz = data.view(data.shape[0], -1, 3)
         data_xyz.copy_(torch.matmul(shared_metadata.alignment_rot_matrix, data_xyz.unsqueeze(-1)).squeeze(-1))
 
-    def _draw_debug(self, context: "RasterizerContext"):
-        """
-        Draw debug arrow for the IMU acceleration.
+    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Arrows, ...]:
+        options = self._options
+        if not markers:
+            # One arrow per reading, each following what the reading depends on: the acceleration the configuration,
+            # the velocities and the model, the angular velocity the configuration and the velocities, and the
+            # magnetic field the configuration alone.
+            solver = self._shared_metadata.solver
+            markers = tuple(
+                Arrows(
+                    torch.zeros((self._manager.n_envs_, 1, 3), dtype=gs.tc_float, device=gs.device),
+                    torch.zeros((self._manager.n_envs_, 1, 3), dtype=gs.tc_float, device=gs.device),
+                    radius,
+                    color,
+                    torch.ones((self._manager.n_envs_, 1), dtype=gs.tc_bool, device=gs.device),
+                    invalidated_by={solver: changes, self: (StateChange.MODEL,)},
+                )
+                for radius, color, changes in (
+                    (0.006, options.debug_acc_color, (StateChange.GEOMETRY, StateChange.DYNAMICS, StateChange.MODEL)),
+                    (0.0055, options.debug_gyro_color, (StateChange.GEOMETRY, StateChange.DYNAMICS)),
+                    (0.005, options.debug_mag_color, (StateChange.GEOMETRY,)),
+                )
+            )
+        link_pos = self._link.get_pos(envs_idx, relative=False)
+        link_quat = self._link.get_quat(envs_idx, relative=False)
+        # The offsets hold a row in a scene without parallel environments too
+        sensor_envs_idx = self._sanitize_envs_idx(envs_idx)
+        offset_pos = self._shared_metadata.offsets_pos[sensor_envs_idx, self._idx]
+        offset_quat = self._shared_metadata.offsets_quat[sensor_envs_idx, self._idx]
+        pos = link_pos + gu.transform_by_quat(offset_pos, link_quat)
 
-        Only draws for first rendered environment.
-        """
-        env_idx = context.rendered_envs_idx[0] if self._manager._sim.n_envs > 0 else None
-
-        quat = self._link.get_quat(env_idx, relative=False).reshape((4,))
-        pos = self._link.get_pos(env_idx, relative=False).reshape((3,)) + transform_by_quat(self.pos_offset, quat)
-
-        # cannot specify envs_idx for read() when n_envs=0
-        data = self.read(env_idx)
-        acc_vec = data.lin_acc.reshape((3,)) * self._options.debug_acc_scale
-        gyro_vec = data.ang_vel.reshape((3,)) * self._options.debug_gyro_scale
-        mag_vec = data.mag.reshape((3,)) * self._options.debug_mag_scale
-
-        # transform from local frame to world frame
-        offset_quat = transform_quat_by_quat(self.quat_offset, quat)
-        acc_vec = tensor_to_array(transform_by_quat(acc_vec, offset_quat))
-        gyro_vec = tensor_to_array(transform_by_quat(gyro_vec, offset_quat))
-        mag_vec = tensor_to_array(transform_by_quat(mag_vec, offset_quat))
-
-        for debug_object in self.debug_objects:
-            context.clear_debug_object(debug_object)
-        self.debug_objects.clear()
-
-        self.debug_objects += filter(
-            None,
+        data = self.read(envs_idx)
+        vecs = torch.stack(
             (
-                context.draw_debug_arrow(pos=pos, vec=acc_vec, radius=0.006, color=self._options.debug_acc_color),
-                context.draw_debug_arrow(pos=pos, vec=gyro_vec, radius=0.0055, color=self._options.debug_gyro_color),
-                context.draw_debug_arrow(pos=pos, vec=mag_vec, radius=0.005, color=self._options.debug_mag_color),
+                data.lin_acc * options.debug_acc_scale,
+                data.ang_vel * options.debug_gyro_scale,
+                data.mag * options.debug_mag_scale,
             ),
+            dim=-2,
         )
+        # The readings are stated in the frame of the sensor
+        sensor_quat = gu.transform_quat_by_quat(offset_quat, link_quat)
+        vecs = gu.transform_by_quat(vecs, sensor_quat[..., None, :])
+        for i_m, marker in enumerate(markers):
+            arrows_pos, arrows_vec = marker.pos, marker.vec
+            arrows_pos[envs_idx] = pos[..., None, :]
+            arrows_vec[envs_idx] = vecs[..., i_m : i_m + 1, :]
+        return markers

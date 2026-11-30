@@ -5,12 +5,19 @@ import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from typing import List
 
-import networkx as nx
 import numpy as np
+
+import networkx as nx
 import PIL
 import trimesh
 
+from genesis.utils.cache import OwnedCache
+
 from .utils import configure_origin, get_filename, load_meshes, parse_origin, unparse_origin
+
+# The meshes loaded from a file, keyed on its path and its modification time. The 'Mesh' objects referencing the file own
+# them, so that a URDF using one file in several links loads it once.
+_MESHES_CACHE = OwnedCache()
 
 
 class URDFType(object):
@@ -227,7 +234,7 @@ class URDFType(object):
             if r or v is not None:
                 node.attrib[a] = self._unparse_attrib(t, v)
 
-    def _unparse_simple_elements(self, node, path):
+    def _unparse_simple_elements(self, node):
         """Unparse all Python types from the _ELEMENTS array back into child
         nodes of an XML node.
 
@@ -236,30 +243,21 @@ class URDFType(object):
         node : :class:`object`
             The XML node for this object. Elements will be added as children
             of this node.
-        path : str
-            The string path where the XML file is being written to (used for
-            writing out meshes and image files).
         """
         for a in self._ELEMENTS:
             t, r, m = self._ELEMENTS[a]
             v = getattr(self, a, None)
             if not m:
                 if r or v is not None:
-                    node.append(v._to_xml(node, path))
+                    node.append(v._to_xml(node))
             else:
                 vs = v
                 for v in vs:
-                    node.append(v._to_xml(node, path))
+                    node.append(v._to_xml(node))
 
-    def _unparse(self, path):
+    def _unparse(self):
         """Create a node for this object and unparse all elements and
         attributes in the class arrays.
-
-        Parameters
-        ----------
-        path : str
-            The string path where the XML file is being written to (used for
-            writing out meshes and image files).
 
         Returns
         -------
@@ -268,10 +266,10 @@ class URDFType(object):
         """
         node = ET.Element(self._TAG)
         self._unparse_simple_attribs(node)
-        self._unparse_simple_elements(node, path)
+        self._unparse_simple_elements(node)
         return node
 
-    def _to_xml(self, parent, path):
+    def _to_xml(self, parent):
         """Create and return an XML node for this object.
 
         Parameters
@@ -280,16 +278,13 @@ class URDFType(object):
             The parent node that this element will eventually be added to.
             This base implementation doesn't use this information, but
             classes that override this function may use it.
-        path : str
-            The string path where the XML file is being written to (used for
-            writing out meshes and image files).
 
         Returns
         -------
         node : :class:`xml.etree.ElementTree.Element`
             The newly-created node.
         """
-        return self._unparse(path)
+        return self._unparse()
 
 
 ###############################################################################
@@ -599,11 +594,15 @@ class Mesh(URDFType):
     _TAG = "mesh"
 
     def __init__(self, filename, scale=None, meshes=None):
-        if meshes is None:
-            meshes = load_meshes(filename)
         self.filename = filename
         self.scale = scale
-        self.meshes = meshes
+        # Meshes left unspecified are loaded on first access, since parsing the URDF tree alone does not need them
+        self._meshes = None
+        # The path is resolved now, so that the meshes load from the directory the mesh was constructed in
+        self._mesh_path = os.path.abspath(filename)
+        self._is_collision = False
+        if meshes is not None:
+            self.meshes = meshes
 
     @property
     def filename(self):
@@ -629,7 +628,26 @@ class Mesh(URDFType):
     def meshes(self):
         """list of :class:`~trimesh.base.Trimesh` : The triangular meshes
         that represent this object.
+
+        The meshes of a visual geometry loaded from its file are shared by every object referencing the same path. They
+        are read-only and must be copied before any in-place modification.
         """
+        if self._meshes is None:
+            # The path is kept as given, since the materials and textures of the file load from its directory
+            key = (self._mesh_path, os.path.getmtime(self._mesh_path))
+            meshes = _MESHES_CACHE.find(key)
+            if meshes is None:
+                meshes = load_meshes(self._mesh_path)
+                # Writing into the shared arrays raises rather than changing the meshes of every object referencing the file
+                for m in meshes:
+                    m.vertices.flags.writeable = False
+                    m.faces.flags.writeable = False
+            meshes = _MESHES_CACHE.own(self, key, meshes)
+            # Combine collision geometry meshes but keep visual ones separate to preserve colors and textures
+            if self._is_collision:
+                meshes = [m.copy(include_cache=True, include_visual=False) for m in meshes]
+                meshes = [meshes[0] + meshes[1:]]
+            self.meshes = meshes
         return self._meshes
 
     @meshes.setter
@@ -652,40 +670,17 @@ class Mesh(URDFType):
     @classmethod
     def _from_xml(cls, node, root, path):
         kwargs = cls._parse(node, root, path)
-
-        # Load the mesh, combining collision geometry meshes but keeping
-        # visual ones separate to preserve colors and textures
-        fn = get_filename(path, kwargs["filename"])
         parent = next((p for p in root.iter() if node in p))
         grandparent = next((p for p in root.iter() if parent in p))
         assert grandparent.tag in (Visual._TAG, Collision._TAG)
-        combine = grandparent.tag == Collision._TAG
 
-        meshes = load_meshes(fn)
-        if combine:
-            # Delete visuals for simplicity
-            for m in meshes:
-                m.visual = trimesh.visual.ColorVisuals(mesh=m)
-            meshes = [meshes[0] + meshes[1:]]
-        kwargs["meshes"] = meshes
+        mesh = Mesh(**kwargs)
+        mesh._mesh_path = get_filename(path, kwargs["filename"])
+        mesh._is_collision = grandparent.tag == Collision._TAG
+        return mesh
 
-        return Mesh(**kwargs)
-
-    def _to_xml(self, parent, path):
-        # Make sure that parent directory exists
-        get_filename(path, self.filename, makedirs=True)
-
-        # Export the meshes as a single file
-        # meshes = self.meshes
-        # if len(meshes) == 1:
-        #     meshes = meshes[0]
-        # elif os.path.splitext(fn)[1] == ".glb":
-        #     meshes = trimesh.scene.Scene(geometry=meshes)
-        # trimesh.exchange.export.export_mesh(meshes, fn)
-
-        # Unparse the node
-        node = self._unparse(path)
-        return node
+    def _to_xml(self, parent):
+        return self._unparse()
 
     def copy(self, prefix="", scale=None):
         """Create a deep copy with the prefix applied to all names.
@@ -710,7 +705,7 @@ class Mesh(URDFType):
             for i, m in enumerate(meshes):
                 meshes[i] = m.apply_transform(sm)
         base, fn = os.path.split(self.filename)
-        fn = "{}{}".format(prefix, self.filename)
+        fn = "{}{}".format(prefix, fn)
         m = Mesh(
             filename=os.path.join(base, fn),
             scale=(self.scale.copy() if self.scale is not None else None),
@@ -915,12 +910,8 @@ class Texture(URDFType):
 
         return Texture(**kwargs)
 
-    def _to_xml(self, parent, path):
-        # Save the image
-        filepath = get_filename(path, self.filename, makedirs=True)
-        self.image.save(filepath)
-
-        return self._unparse(path)
+    def _to_xml(self, parent):
+        return self._unparse()
 
     def copy(self, prefix="", scale=None):
         """Create a deep copy with the prefix applied to all names.
@@ -1013,12 +1004,12 @@ class Material(URDFType):
 
         return Material(**kwargs)
 
-    def _to_xml(self, parent, path):
+    def _to_xml(self, parent):
         # Simplify materials by collecting them at the top level.
 
         # For top-level elements, save the full material specification
         if parent.tag == "robot":
-            node = self._unparse(path)
+            node = self._unparse()
             if self.color is not None:
                 color = ET.Element("color")
                 color.attrib["rgba"] = np.array2string(self.color)[1:-1]
@@ -1108,8 +1099,8 @@ class Collision(URDFType):
         kwargs["origin"] = parse_origin(node, default=True)
         return Collision(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         node.append(unparse_origin(self.origin))
         return node
 
@@ -1216,8 +1207,8 @@ class Visual(URDFType):
         kwargs["origin"] = parse_origin(node, default=True)
         return Visual(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         node.append(unparse_origin(self.origin))
         return node
 
@@ -1312,7 +1303,7 @@ class Inertial(URDFType):
         inertia = np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]], dtype=np.float64)
         return Inertial(mass=mass, inertia=inertia, origin=origin)
 
-    def _to_xml(self, parent, path):
+    def _to_xml(self, parent):
         node = ET.Element("inertial")
         if self.origin is not None:
             node.append(unparse_origin(self.origin))
@@ -1345,7 +1336,7 @@ class Inertial(URDFType):
         """
         if mass is None:
             mass = self.mass
-        if origin is None:
+        if origin is None and self.origin is not None:
             origin = self.origin.copy()
         if inertia is None:
             inertia = self.inertia.copy()
@@ -1491,7 +1482,7 @@ class JointLimit(URDFType):
 
     Parameters
     ----------
-    effort : float
+    effort : float, optional
         The maximum joint effort (N for prismatic joints, Nm for revolute).
     velocity : float
         The maximum joint velocity (m/s for prismatic joints, rad/s for
@@ -1511,9 +1502,6 @@ class JointLimit(URDFType):
     _TAG = "limit"
 
     def __init__(self, effort=None, velocity=None, lower=None, upper=None):
-        if effort is None:
-            effort = 0.0
-
         if velocity is None:
             velocity = 0.0
 
@@ -1529,7 +1517,9 @@ class JointLimit(URDFType):
 
     @effort.setter
     def effort(self, value):
-        self._effort = float(value)
+        if value is not None:
+            value = float(value)
+        self._effort = value
 
     @property
     def velocity(self):
@@ -1842,8 +1832,8 @@ class Actuator(URDFType):
         kwargs["hardwareInterfaces"] = hi
         return Actuator(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         if self.mechanicalReduction is not None:
             mr = ET.Element("mechanicalReduction")
             mr.text = str(self.mechanicalReduction)
@@ -1928,8 +1918,8 @@ class TransmissionJoint(URDFType):
         kwargs["hardwareInterfaces"] = hi
         return TransmissionJoint(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         if len(self.hardwareInterfaces) > 0:
             for hi in self.hardwareInterfaces:
                 h = ET.Element("hardwareInterface")
@@ -2050,8 +2040,8 @@ class Transmission(URDFType):
         kwargs["trans_type"] = node.find("type").text
         return Transmission(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         ttype = ET.Element("type")
         ttype.text = self.trans_type
         node.append(ttype)
@@ -2441,8 +2431,8 @@ class Joint(URDFType):
         kwargs["origin"] = parse_origin(node, default=True)
         return Joint(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         parent = ET.Element("parent")
         parent.attrib["link"] = self.parent
         node.append(parent)
@@ -3625,30 +3615,9 @@ class URDF(URDFType):
             other_xml=self.other_xml,
         )
 
-    def save(self, file_obj):
-        """Save this URDF to a file.
-
-        Parameters
-        ----------
-        file_obj : str or file-like object
-            The file to save the URDF to. Should be the path to the
-            ``.urdf`` XML file. Any paths in the URDF should be specified
-            as relative paths to the ``.urdf`` file instead of as ROS
-            resources.
-
-        Returns
-        -------
-        urdf : :class:`.URDF`
-            The parsed URDF.
-        """
-        if isinstance(file_obj, str):
-            path = os.path.dirname(file_obj)
-        else:
-            path = os.path.dirname(os.path.realpath(file_obj.name))
-
-        node = self._to_xml(None, path)
-        tree = ET.ElementTree(node)
-        tree.write(file_obj, pretty_print=True, xml_declaration=True, encoding="utf-8")
+    def to_xml(self):
+        """Return the XML document of this URDF as the root node of an element tree."""
+        return self._to_xml(None)
 
     def join(self, other, link, origin=None, name=None, prefix=""):
         """Join another URDF to this one by rigidly fixturing the two at a link.
@@ -3945,8 +3914,8 @@ class URDF(URDFType):
         kwargs["other_xml"] = data
         return URDF(**kwargs)
 
-    def _to_xml(self, parent, path):
-        node = self._unparse(path)
+    def _to_xml(self, parent):
+        node = self._unparse()
         if self.other_xml:
             extra_tree = ET.fromstring(self.other_xml)
             for child in extra_tree:

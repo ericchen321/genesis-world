@@ -79,11 +79,11 @@ def _surface_entity(session: GenesisLiveSession):
 
 def _surface_constraint_query(session: GenesisLiveSession, verts_idx):
     entity = _surface_entity(session)
-    return entity.sim.coupler.query_surface_vertex_constraints(entity, verts_idx, envs_idx=None)
+    return entity.query_surface_vertex_constraints(verts_idx)
 
 
 def _entity_positions(entity) -> np.ndarray:
-    positions = tensor_to_array(entity.get_state().pos)
+    positions = tensor_to_array(entity.get_verts_pos())
     positions = np.asarray(positions, dtype=np.float64)
     if positions.ndim == 3:
         positions = positions[0]

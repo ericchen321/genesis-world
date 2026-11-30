@@ -1,13 +1,15 @@
 import contextlib
+from collections.abc import Iterable
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 import genesis as gs
+from genesis.options.entities import get_entity_spec
+from genesis.utils.cache import disable_owned_cache_release, enable_owned_cache_release, is_owned_cache_release_enabled
 from genesis.utils.misc import with_lock
 from genesis.vis.viewer_plugins.plugins import DefaultControlsPlugin
 
 if TYPE_CHECKING:
-    from genesis.engine.entities.rigid_entity import RigidEntity
     from genesis.engine.scene import Scene
     from genesis.options.sensors.options import SensorOptions
 
@@ -45,26 +47,14 @@ class InteractiveScene:
         self._pending_steps: int = 0
         self._rebuild_pending: bool = False
         self._reset_pending: bool = False
+        self._has_new_scene_kwargs: bool = False
         self._entities_kwargs: dict[str, dict[str, Any]] = {}
         self._sensors_kwargs: list["SensorOptions"] = []
         scene.register_pre_step_callback(self._pre_step)
-        # Capture the wrapped scene's construction so rebuild() can reconstruct it identically. The stored option
-        # objects are already merged with sim_options; re-passing them is idempotent.
+        # Capture the wrapped scene's construction so rebuild() can reconstruct it identically. The stored options
+        # are already merged with the simulation options, so passing them again changes nothing.
         self._scene_kwargs: dict[str, Any] = dict(
-            sim_options=scene.sim_options,
-            coupler_options=scene.coupler_options,
-            tool_options=scene.tool_options,
-            rigid_options=scene.rigid_options,
-            kinematic_options=scene.kinematic_options,
-            mpm_options=scene.mpm_options,
-            sph_options=scene.sph_options,
-            fem_options=scene.fem_options,
-            sf_options=scene.sf_options,
-            pbd_options=scene.pbd_options,
-            vis_options=scene.vis_options,
-            viewer_options=scene.viewer_options,
-            profiling_options=scene.profiling_options,
-            renderer=scene.renderer_options,
+            options=scene.options,
             show_viewer=scene.viewer is not None,
         )
         self._build_kwargs: dict[str, Any] = dict(
@@ -122,7 +112,7 @@ class InteractiveScene:
             return True
         if self._reset_pending:
             self._reset_pending = False
-            self._apply_reset()
+            self.scene.reset()
             return True
         if self._pending_steps > 0:
             self._pending_steps -= 1
@@ -142,48 +132,20 @@ class InteractiveScene:
         return self.scene.entities
 
     @property
-    def rigid_solver(self):
-        return self.scene.rigid_solver
-
-    @property
     def n_envs(self) -> int:
         return self.scene.n_envs
 
     @property
     def t(self) -> int:
-        return self.scene.t
+        return self.scene.sim.cur_step_global
 
     @property
     def dt(self) -> float:
         return self.scene.sim.dt
 
     @property
-    def is_built(self) -> bool:
-        return self._scene is not None and self._scene.is_built
-
-    @property
     def _lock(self):
         return self.scene.viewer.lock
-
-    @property
-    def _ctx(self):
-        return self.scene.viewer.context
-
-    @with_lock
-    def refresh_visual_transforms(self):
-        """Refresh render transforms so visuals reflect the latest qpos. Idempotent."""
-        self._refresh_visual_transforms_unlocked()
-
-    def _refresh_visual_transforms_unlocked(self):
-        rigid_solver = self.scene.rigid_solver
-        if not rigid_solver.is_active:
-            return
-        rigid_solver.update_geoms_render_T()
-        rigid_solver.update_vgeoms()
-        rigid_solver.update_vgeoms_render_T()
-        ctx = self._ctx
-        ctx.update_link_frame()
-        ctx.update_rigid()
 
     def reset(self):
         """Queue a reset of the wrapped scene to its initial state.
@@ -194,76 +156,17 @@ class InteractiveScene:
         self._reset_pending = True
 
     @with_lock
-    def _apply_reset(self):
-        """Reset the wrapped scene and refresh visuals, on the stepping thread.
+    def set_debug_view(self, debug: bool) -> None:
+        """Switch the viewer and the debug cameras between the debug representation of the entities and their looks.
 
-        Clears contact arrows and other transient render nodes."""
-        self.scene.reset()
-        self._ctx.clear_dynamic_nodes(only_outdated=False)
-        self._refresh_visual_transforms_unlocked()
+        The initial state is ``VisOptions.debug``.
 
-    @with_lock
-    def set_entity_qpos(self, entity: "RigidEntity", qpos, env_idx: int | None = None):
-        """Set the entity's qpos and refresh visuals."""
-        entity.set_qpos(qpos, envs_idx=env_idx)
-        self._refresh_visual_transforms_unlocked()
-
-    @with_lock
-    def set_entity_dofs_position(self, entity: "RigidEntity", dofs_position, env_idx: int | None = None):
-        """Set the entity's DOF positions and refresh visuals."""
-        entity.set_dofs_position(dofs_position, envs_idx=env_idx)
-        self._refresh_visual_transforms_unlocked()
-
-    @with_lock
-    def set_entity_vis_mode(self, entity: "RigidEntity", mode: str):
-        """Switch entity rendering between ``"visual"`` and ``"collision"``."""
-        from genesis.ext import pyrender
-
-        if not isinstance(entity.surface, gs.surfaces.Surface):
-            return
-        old_mode = entity.surface.vis_mode
-        if old_mode == mode:
-            return
-
-        ctx = self._ctx
-        rigid_solver = self.scene.rigid_solver
-
-        old_geoms = entity.vgeoms if old_mode == "visual" else entity.geoms
-        for geom in old_geoms:
-            if geom.uid in ctx.rigid_nodes:
-                ctx.remove_node(ctx.rigid_nodes[geom.uid])
-                del ctx.rigid_nodes[geom.uid]
-
-        entity.surface.vis_mode = mode
-        rigid_solver.update_geoms_render_T()
-        rigid_solver.update_vgeoms()
-        rigid_solver.update_vgeoms_render_T()
-
-        if mode == "visual":
-            geoms = entity.vgeoms
-            geoms_T = rigid_solver._vgeoms_render_T
-        else:
-            geoms = entity.geoms
-            geoms_T = rigid_solver._geoms_render_T
-
-        is_collision = mode == "collision"
-        for geom in geoms:
-            geom_envs_idx = ctx._get_geom_active_envs_idx(geom, ctx.rendered_envs_idx)
-            if len(geom_envs_idx) == 0:
-                continue
-            mesh = geom.get_trimesh()
-            geom_T = geoms_T[geom.idx][geom_envs_idx]
-            ctx.add_rigid_node(
-                geom,
-                pyrender.Mesh.from_trimesh(
-                    mesh=mesh,
-                    poses=geom_T,
-                    smooth=geom.surface.smooth if not is_collision else False,
-                    double_sided=geom.surface.double_sided if not is_collision else False,
-                    is_floor=isinstance(entity._morph, gs.morphs.Plane),
-                    env_shared=not ctx.env_separate_rigid,
-                ),
-            )
+        Parameters
+        ----------
+        debug : bool
+            Whether each entity is shown in its debug representation, or as it looks.
+        """
+        self.scene.sim.render_context.set_debug(debug)
 
     def rebuild(
         self,
@@ -281,10 +184,15 @@ class InteractiveScene:
         Any argument left as ``None`` reuses what was supplied previously. Pass an empty ``dict`` / iterable to
         explicitly clear stored state.
 
+        An entity whose kwargs hold the very entity spec it was built from (``entity.spec``) is re-created from
+        the description resolved then, without reading its asset again, unless ``scene_kwargs`` is given. To edit an
+        entity, pass a new spec (e.g. ``spec.model_copy(update={"morph": ...})``).
+
         Args:
             scene_kwargs: Keyword arguments forwarded to ``gs.Scene(...)`` (sim_options, viewer_options, etc.).
-            entities_kwargs: Mapping from entity name to a kwargs dict forwarded to ``scene.add_entity``
-                (morph, material, surface, visualize_contact, vis_mode). The dict key becomes the entity's name.
+            entities_kwargs: Mapping from entity name to a kwargs dict forwarded to ``scene.add_entity``, either
+                ``spec`` or the individual arguments (morph, material, surface, visualize_contact, vis_mode), keyed
+                by the name of the entity.
             sensors_kwargs: Iterable of ``SensorOptions`` instances forwarded to ``scene.add_sensor``.
         """
         if InteractiveFeature.REBUILD not in self.supported_features:
@@ -294,6 +202,7 @@ class InteractiveScene:
             )
         if scene_kwargs is not None:
             self._scene_kwargs = dict(scene_kwargs)
+            self._has_new_scene_kwargs = True
         if entities_kwargs is not None:
             self._entities_kwargs = dict(entities_kwargs)
         if sensors_kwargs is not None:
@@ -301,9 +210,12 @@ class InteractiveScene:
         self._rebuild_pending = True
 
     def _apply_rebuild(self) -> None:
-        """Reconstruct the wrapped scene in place from the stored setup, on the stepping thread. Preserves the
-        viewer window, re-registers the pre-step callback, re-attaches non-default plugins and restores the
-        camera pose."""
+        """Reconstruct the wrapped scene in place from the stored setup, on the stepping thread.
+
+        The viewer window, the pre-step callback, the non-default plugins, the camera pose and the view state set at
+        runtime (the global debug switch, whether the link frames are drawn and their size) survive the rebuild. The
+        debug representation each entity asked for starts over with the rebuilt entities.
+        """
         scene = self._scene
         cam_pose = None
         plugins_to_reattach: list = []
@@ -319,6 +231,15 @@ class InteractiveScene:
             # Preserve the live window/GL context so the rebuild does not close and reopen it.
             pyrender_window = viewer._pyrender_viewer
 
+        is_debug = scene.sim.render_context.debug
+        is_link_frames_shown = scene.visualizer.link_frames
+        solvers = (scene.sim.kinematic_solver, scene.sim.rigid_solver)
+        links_frame_size = [solver.render_context.link_frame_size if solver.is_active else None for solver in solvers]
+
+        # The scene options take part in resolving a description, so new ones leave none of the previous ones valid
+        entities_desc = {} if self._has_new_scene_kwargs else {entity.name: entity.desc for entity in scene.entities}
+        self._has_new_scene_kwargs = False
+
         # Serialize against a threaded render loop (run_in_thread=True): holding the preserved window's render_lock
         # blocks on_draw so it never draws the scene while it is being torn down, rebuilt and re-pointed. No-op when
         # there is no window (headless) or the viewer runs on the main thread.
@@ -326,24 +247,58 @@ class InteractiveScene:
             if pyrender_window is not None:
                 # Detach so scene.destroy() does not close the preserved window.
                 scene.viewer._pyrender_viewer = None
-            scene.destroy()
-            # Re-initialize the SAME object in place so external references survive the rebuild.
-            scene.__init__(**self._scene_kwargs)
-            # Re-register the pre-step callback: the in-place re-init cleared Scene's callback list.
-            scene.register_pre_step_callback(self._pre_step)
-            for name, kwargs in self._entities_kwargs.items():
-                # A USD morph describes a whole stage (potentially many bodies); add_stage parses and adds them and
-                # takes no name. Every other morph is a single entity added by name.
-                if isinstance(kwargs["morph"], gs.morphs.USD):
-                    scene.add_stage(**kwargs)
-                else:
-                    scene.add_entity(name=name, **kwargs)
-            for sensor_opts in self._sensors_kwargs:
-                scene.add_sensor(sensor_opts)
-            # Hand the preserved window to the new viewer so build() reuses it instead of opening a new one.
-            if pyrender_window is not None and scene.viewer is not None:
-                scene.viewer._pyrender_viewer = pyrender_window
-            scene.build(**self._build_kwargs)
+            # The data cached for the destroyed scene is kept until the rebuilt one owns what it uses again
+            was_owned_cache_release_enabled = is_owned_cache_release_enabled()
+            disable_owned_cache_release()
+            try:
+                scene.destroy()
+                # Re-initialize the SAME object in place so external references survive the rebuild.
+                scene.__init__(**self._scene_kwargs)
+                # The in-place re-init keeps the digest cached for the previous description
+                scene.__dict__.pop("_desc_digest", None)
+                # Re-register the pre-step callback: the in-place re-init cleared Scene's callback list.
+                scene.register_pre_step_callback(self._pre_step)
+                # The fields compared by identity, and the name, which the entity records into its spec. The other
+                # fields compare with what was given explicitly, since a patch field given as None differs from unset.
+                objects_fields = {"morph", "material", "surface", "name"}
+                for name, kwargs in self._entities_kwargs.items():
+                    spec = kwargs["spec"] if "spec" in kwargs else get_entity_spec(**kwargs)
+                    desc = entities_desc.get(name)
+                    # A USD morph describes a whole stage (potentially many bodies); add_stage parses and adds them and
+                    # takes no name. Every other morph is a single entity added by name.
+                    if isinstance(spec.morph, gs.morphs.USD):
+                        # A stage names each entity it adds, so the spec of an entity of a stage drops its name
+                        scene.add_stage(spec=spec.model_copy(update={"name": None}))
+                    # An entity handed the spec, or the morphs, material and surface, its description was resolved
+                    # from is unchanged, so it reuses that description without reading its asset again.
+                    elif desc is not None and (
+                        spec is desc.spec
+                        or len(spec.morphs) == len(desc.spec.morphs)
+                        and all(morph is desc_morph for morph, desc_morph in zip(spec.morphs, desc.spec.morphs))
+                        and spec.material is desc.spec.material
+                        and spec.surface is desc.spec.surface
+                        and spec.model_dump(exclude=objects_fields, exclude_unset=True)
+                        == desc.spec.model_dump(exclude=objects_fields, exclude_unset=True)
+                    ):
+                        scene.sim.add_entity(desc=desc)
+                    else:
+                        scene.add_entity(spec=spec.model_copy(update={"name": name}))
+                for sensor_opts in self._sensors_kwargs:
+                    scene.add_sensor(sensor_opts)
+                # Hand the preserved window to the new viewer so build() reuses it instead of opening a new one.
+                if pyrender_window is not None and scene.viewer is not None:
+                    scene.viewer._pyrender_viewer = pyrender_window
+                scene.build(**self._build_kwargs)
+                scene.sim.render_context.set_debug(is_debug)
+                scene.visualizer.set_link_frames(is_link_frames_shown)
+                for solver, link_frame_size in zip(
+                    (scene.sim.kinematic_solver, scene.sim.rigid_solver), links_frame_size
+                ):
+                    if solver.is_active and link_frame_size is not None:
+                        solver.render_context.set_link_frame_size(link_frame_size)
+            finally:
+                if was_owned_cache_release_enabled:
+                    enable_owned_cache_release()
 
             new_viewer = scene.viewer
             if new_viewer is not None:

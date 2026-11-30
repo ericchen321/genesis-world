@@ -44,6 +44,8 @@ class Cloth(Base):
     contact_resistance : float | None, optional
         IPC contact resistance/stiffness override. ``None`` uses the IPC coupler
         global default. Default is None.
+    heterogeneous : SurfaceHeterogeneousMaterial | None, optional
+        Per-triangle elastic properties, thickness, and area density in an OBJ's original face order.
 
     Notes
     -----

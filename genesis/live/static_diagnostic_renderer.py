@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import math
 from pathlib import Path
 from typing import Any
 
@@ -14,15 +14,59 @@ from PIL import Image
 import genesis as gs
 import genesis.utils.mesh as mu
 from genesis.ext import pyrender
+from genesis.ext.pyrender.constants import ViewFlags
 from genesis.ext.pyrender.jit_render import JITRenderer
-from genesis.vis.rasterizer_context import (
-    PART_SHADED_CREASE_DEGREES,
-    _crease_surface_corner_normals,
-    _part_segmentation_wireframe_box_mesh,
-)
 
 REQUEST_SCHEMA = "hag4r-genesis-diagnostic-static-render-request-v1"
 RESULT_SCHEMA = "genesis-diagnostic-static-render-result-v1"
+
+PART_SEGMENTATION_CONTEXT_EDGE_RADIUS = 0.004
+PART_SHADED_CREASE_DEGREES = 50.0
+
+
+def _crease_surface_corner_normals(vertices, triangles):
+    face_normals = np.cross(
+        vertices[triangles[:, 1]] - vertices[triangles[:, 0]],
+        vertices[triangles[:, 2]] - vertices[triangles[:, 0]],
+    )
+    lengths = np.linalg.norm(face_normals, axis=1)
+    unit_face_normals = np.zeros_like(face_normals, dtype=np.float32)
+    unit_face_normals[lengths > 0] = face_normals[lengths > 0] / lengths[lengths > 0, None]
+    incident_faces = [[] for _ in range(len(vertices))]
+    for face_index, face in enumerate(triangles):
+        for vertex_index in face:
+            incident_faces[int(vertex_index)].append(face_index)
+    crease_cosine = math.cos(math.radians(PART_SHADED_CREASE_DEGREES))
+    corner_normals = np.empty((len(triangles), 3, 3), dtype=np.float32)
+    for face_index, face in enumerate(triangles):
+        reference = unit_face_normals[face_index]
+        for corner_index, vertex_index in enumerate(face):
+            candidates = np.asarray(incident_faces[int(vertex_index)], dtype=np.int64)
+            smooth_faces = candidates[(unit_face_normals[candidates] @ reference) >= crease_cosine]
+            normal = np.sum(face_normals[smooth_faces], axis=0)
+            normal_length = float(np.linalg.norm(normal))
+            corner_normals[face_index, corner_index] = normal / normal_length if normal_length > 0 else reference
+    return corner_normals
+
+
+def _part_segmentation_wireframe_box_mesh(bounds):
+    bounds = np.asarray(bounds, dtype=np.float32)
+    center = (bounds[0] + bounds[1]) * 0.5
+    size = bounds[1] - bounds[0]
+    edge_meshes = []
+    for axis in range(3):
+        transverse_axes = [index for index in range(3) if index != axis]
+        for side_0 in (0, 1):
+            for side_1 in (0, 1):
+                edge_center = center.copy()
+                edge_center[transverse_axes[0]] = bounds[side_0, transverse_axes[0]]
+                edge_center[transverse_axes[1]] = bounds[side_1, transverse_axes[1]]
+                edge_extents = np.full(3, 2.0 * PART_SEGMENTATION_CONTEXT_EDGE_RADIUS, dtype=np.float32)
+                edge_extents[axis] = max(float(size[axis]), 2.0 * PART_SEGMENTATION_CONTEXT_EDGE_RADIUS)
+                edge = trimesh.creation.box(extents=edge_extents)
+                edge.apply_translation(edge_center)
+                edge_meshes.append(edge)
+    return trimesh.util.concatenate(edge_meshes)
 
 
 def _z_up_rotation(z: np.ndarray, up: np.ndarray | None = None) -> np.ndarray:
@@ -74,11 +118,10 @@ def _load_surface(asset: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.nda
 
 def _material(color_rgb: list[int], *, metallic: float, roughness: float):
     color = np.asarray(color_rgb, dtype=np.float32) / 255.0
-    return pyrender.MetallicRoughnessMaterial(
-        alphaMode="OPAQUE",
-        baseColorFactor=(*color.tolist(), 1.0),
-        metallicFactor=metallic,
-        roughnessFactor=roughness,
+    return pyrender.Material(
+        base_color_factor=(*color.tolist(), 1.0),
+        metallic_factor=metallic,
+        roughness_factor=roughness,
     )
 
 
@@ -117,7 +160,7 @@ def _add_part_nodes(
                 roughness=float(surface["roughness"]),
             ),
         )
-        node = scene.add(render_mesh, name=f"part_{part_id}")
+        node = scene.add(render_mesh)
         part_nodes.append(node)
         segmentation_colors[node] = np.asarray(part["part_color_rgb"], dtype=np.uint8)
     return part_nodes, segmentation_colors
@@ -125,7 +168,7 @@ def _add_part_nodes(
 
 def _add_overlay_nodes(scene: pyrender.Scene, overlays: list[dict[str, Any]]) -> list[Any]:
     nodes = []
-    for index, overlay in enumerate(overlays):
+    for overlay in overlays:
         box = np.asarray(overlay["box"], dtype=np.float32)
         mesh = _part_segmentation_wireframe_box_mesh(np.stack((box[:3], box[3:])))
         render_mesh = pyrender.Mesh.from_trimesh(
@@ -134,8 +177,9 @@ def _add_overlay_nodes(scene: pyrender.Scene, overlays: list[dict[str, Any]]) ->
             double_sided=True,
             material=_material(overlay["color_rgb"], metallic=0.0, roughness=0.65),
             is_marker=True,
+            views=ViewFlags.DEBUG,
         )
-        nodes.append(scene.add(render_mesh, name=f"overlay_{index}"))
+        nodes.append(scene.add(render_mesh))
         motion_axis = overlay.get("motion_axis")
         if motion_axis in {"+X", "-X", "+Y", "-Y", "+Z", "-Z"}:
             axis = {
@@ -154,11 +198,12 @@ def _add_overlay_nodes(scene: pyrender.Scene, overlays: list[dict[str, Any]]) ->
                 double_sided=True,
                 material=_material(overlay["color_rgb"], metallic=0.0, roughness=0.65),
                 is_marker=True,
+                views=ViewFlags.DEBUG,
             )
             pose = np.eye(4, dtype=np.float32)
             pose[:3, :3] = _z_up_rotation(axis)
             pose[:3, 3] = (box[:3] + box[3:]) * 0.5
-            nodes.append(scene.add(arrow_render_mesh, name=f"overlay_axis_{index}", pose=pose))
+            nodes.append(scene.add(arrow_render_mesh, pose=pose))
     return nodes
 
 
@@ -211,41 +256,46 @@ def _roi_camera(source: dict[str, Any], box: list[float], target_coverage: float
     }
 
 
-def _render(
-    scene: pyrender.Scene,
-    camera_node: Any,
-    *,
-    size: tuple[int, int],
-    active_nodes: list[Any],
-    segmentation: bool,
-    segmentation_colors: dict[Any, np.ndarray],
-) -> np.ndarray:
-    encoded_segmentation = {
-        node: np.asarray(color, dtype=np.uint8) for node, color in segmentation_colors.items()
-    }
-    offscreen = pyrender.OffscreenRenderer(
-        pyopengl_platform=os.environ.get("PYOPENGL_PLATFORM", "egl"),
-        seg_node_map=encoded_segmentation,
-    )
-    offscreen.make_current()
-    jit = JITRenderer(scene, [], [])
-    renderer = pyrender.Renderer(size[0], size[1], jit)
-    try:
-        result = offscreen.render(
-            scene,
+class NativeDiagnosticRenderer:
+    """Share one offscreen context and the uploaded geometry across a diagnostic capture."""
+
+    def __init__(self, scene, segmentation_colors):
+        self._scene = scene
+        self._segmentation_colors = segmentation_colors
+        self._targets = {}
+        self._offscreen = None
+        self._jit = None
+
+    def __enter__(self):
+        self._offscreen = pyrender.OffscreenRenderer(seg_node_map=self._segmentation_colors)
+        self._offscreen.make_current()
+        self._jit = JITRenderer(self._scene, np.zeros((1, 3), dtype=np.float32))
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            for renderer in self._targets.values():
+                renderer.delete()
+            self._jit.delete()
+        finally:
+            self._offscreen.make_uncurrent()
+            self._offscreen.delete()
+
+    def render(self, camera_node, size, *, segmentation):
+        """Draw shaded RGB or segmentation from the given camera."""
+        renderer = self._targets.get(size)
+        if renderer is None:
+            renderer = self._targets[size] = pyrender.Renderer(*size, self._jit)
+        (image,) = self._offscreen.render(
+            self._scene,
             renderer,
+            camera_node,
             rgb=not segmentation,
             seg=segmentation,
-            camera_node=camera_node,
-            shadow=not segmentation,
-            active_nodes=active_nodes,
-            render_pass="part_segmentation" if segmentation else "part_shaded",
+            shadow=not segmentation and not self._offscreen.is_software,
+            debug_view=not segmentation,
         )
-        return np.asarray(result[0], dtype=np.uint8)
-    finally:
-        renderer.delete()
-        offscreen.make_uncurrent()
-        offscreen.delete()
+        return image
 
 
 def render_static_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -258,7 +308,7 @@ def render_static_request(request: dict[str, Any]) -> dict[str, Any]:
     background = np.asarray(render["background_rgb"], dtype=np.float32) / 255.0
     ambient = np.asarray(render["ambient_light_rgb"], dtype=np.float32) / 255.0
     scene = pyrender.Scene(bg_color=(*background.tolist(), 1.0), ambient_light=ambient)
-    part_nodes, segmentation_colors = _add_part_nodes(
+    _, segmentation_colors = _add_part_nodes(
         scene,
         vertices,
         faces,
@@ -266,7 +316,7 @@ def render_static_request(request: dict[str, Any]) -> dict[str, Any]:
         request["asset"]["parts"],
         render["surface"],
     )
-    overlay_nodes = _add_overlay_nodes(scene, request["overlays"])
+    _add_overlay_nodes(scene, request["overlays"])
     light_spec = render["directional_light"]
     direction = np.asarray(light_spec["direction"], dtype=np.float32)
     light_pose = np.eye(4, dtype=np.float32)
@@ -284,7 +334,7 @@ def render_static_request(request: dict[str, Any]) -> dict[str, Any]:
                 yfov=np.deg2rad(float(camera_spec["fov_degrees"])),
                 znear=float(camera_spec.get("near", 1.0e-4)),
                 zfar=float(camera_spec.get("far", 100.0)),
-                aspectRatio=float(camera_spec["resolution"][0] / camera_spec["resolution"][1]),
+                aspect_ratio=float(camera_spec["resolution"][0] / camera_spec["resolution"][1]),
             ),
             pose=_camera_pose(camera_spec),
         )
@@ -298,67 +348,59 @@ def render_static_request(request: dict[str, Any]) -> dict[str, Any]:
         for part in request["asset"]["parts"]
         if int(part["part_id"]) == selected_part_id
     )
-    for view_name, camera_node in camera_nodes.items():
-        camera_spec = request["cameras"][view_name]
-        size = tuple(int(value) for value in camera_spec["resolution"])
-        rgb = _render(
-            scene,
-            camera_node,
-            size=size,
-            active_nodes=part_nodes + overlay_nodes,
-            segmentation=False,
-            segmentation_colors=segmentation_colors,
-        )
-        path = Path(outputs["view_png_paths"][view_name])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(rgb, mode="RGB").save(path)
-        part_ids = _render(
-            scene,
-            camera_node,
-            size=size,
-            active_nodes=part_nodes,
-            segmentation=True,
-            segmentation_colors=segmentation_colors,
-        )
-        part_id_path = Path(outputs["part_id_png_paths"][view_name])
-        part_id_path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(part_ids, mode="RGB").save(part_id_path)
-        selected_pixels = int(np.count_nonzero(np.all(part_ids == selected_color, axis=2)))
-        object_pixels = int(np.count_nonzero(np.any(part_ids != 0, axis=2)))
-        views[view_name] = {
-            "path": str(path),
-            "visible_pixel_count": object_pixels,
-            "selected_part_visible_pixel_count": selected_pixels,
-            "camera": camera_spec,
-        }
-        part_id_png_paths[view_name] = str(part_id_path)
+    with NativeDiagnosticRenderer(scene, segmentation_colors) as renderer:
+        for view_name, camera_node in camera_nodes.items():
+            camera_spec = request["cameras"][view_name]
+            size = tuple(int(value) for value in camera_spec["resolution"])
+            rgb = renderer.render(
+                camera_node,
+                size=size,
+                segmentation=False,
+            )
+            path = Path(outputs["view_png_paths"][view_name])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(rgb, mode="RGB").save(path)
+            part_ids = renderer.render(
+                camera_node,
+                size=size,
+                segmentation=True,
+            )
+            part_id_path = Path(outputs["part_id_png_paths"][view_name])
+            part_id_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(part_ids, mode="RGB").save(part_id_path)
+            selected_pixels = int(np.count_nonzero(np.all(part_ids == selected_color, axis=2)))
+            object_pixels = int(np.count_nonzero(np.any(part_ids != 0, axis=2)))
+            views[view_name] = {
+                "path": str(path),
+                "visible_pixel_count": object_pixels,
+                "selected_part_visible_pixel_count": selected_pixels,
+                "camera": camera_spec,
+            }
+            part_id_png_paths[view_name] = str(part_id_path)
 
-    source_view = max(
-        request["roi"]["source_view_order"],
-        key=lambda name: views[name]["selected_part_visible_pixel_count"],
-    )
-    roi_spec = _roi_camera(
-        request["cameras"][source_view],
-        request["roi"]["box"],
-        float(request["roi"]["target_coverage"]),
-    )
-    roi_camera_node = scene.add(
-        pyrender.PerspectiveCamera(
-            yfov=np.deg2rad(float(roi_spec["fov_degrees"])),
-            znear=float(roi_spec["near"]),
-            zfar=float(roi_spec["far"]),
-            aspectRatio=1.0,
-        ),
-        pose=_camera_pose(roi_spec),
-    )
-    roi_rgb = _render(
-        scene,
-        roi_camera_node,
-        size=tuple(int(value) for value in roi_spec["resolution"]),
-        active_nodes=part_nodes + overlay_nodes,
-        segmentation=False,
-        segmentation_colors=segmentation_colors,
-    )
+        source_view = max(
+            request["roi"]["source_view_order"],
+            key=lambda name: views[name]["selected_part_visible_pixel_count"],
+        )
+        roi_spec = _roi_camera(
+            request["cameras"][source_view],
+            request["roi"]["box"],
+            float(request["roi"]["target_coverage"]),
+        )
+        roi_camera_node = scene.add(
+            pyrender.PerspectiveCamera(
+                yfov=np.deg2rad(float(roi_spec["fov_degrees"])),
+                znear=float(roi_spec["near"]),
+                zfar=float(roi_spec["far"]),
+                aspect_ratio=1.0,
+            ),
+            pose=_camera_pose(roi_spec),
+        )
+        roi_rgb = renderer.render(
+            roi_camera_node,
+            size=tuple(int(value) for value in roi_spec["resolution"]),
+            segmentation=False,
+        )
     roi_path = Path(outputs["roi_png_path"])
     roi_path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(roi_rgb, mode="RGB").save(roi_path)
@@ -392,7 +434,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--result", required=True)
     args = parser.parse_args(argv)
     request = json.loads(Path(args.request).read_text(encoding="utf-8"))
-    result = render_static_request(request)
+    gs.init(backend=gs.cpu)
+    try:
+        result = render_static_request(request)
+    finally:
+        gs.destroy()
     result_path = Path(args.result)
     result_path.parent.mkdir(parents=True, exist_ok=True)
     result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")

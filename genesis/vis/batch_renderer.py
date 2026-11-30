@@ -4,12 +4,15 @@ import numpy as np
 import torch
 
 import genesis as gs
-from genesis.repr_base import RBC
 from genesis.constants import IMAGE_TYPE
-from genesis.utils.misc import qd_to_torch
+from genesis.engine.render_context import DynamicMesh
+from genesis.repr_base import RBC
+from genesis.options.vis import FisheyeLens
+from genesis.utils.geom import pixels_ray_cosine
+from genesis.utils.misc import BuildableMixin, tensor_to_array
 
 from .camera import Camera
-from .rasterizer_context import SegmentationColorMap
+from .rasterizer_context import SEGMENTATION_LEVELS, SegmentationColorMap
 
 # Optional imports for platform-specific functionality
 try:
@@ -31,7 +34,7 @@ def _make_tensor(data, *, dtype: torch.dtype = torch.float32):
     return torch.tensor(data, dtype=dtype, device=gs.device)
 
 
-class GenesisGeomRetriever:
+class GenesisGeomRetriever(BuildableMixin):
     def __init__(self, rigid_solver, seg_level):
         self.rigid_solver = rigid_solver
         self.seg_color_map = SegmentationColorMap(to_torch=True)
@@ -41,60 +44,54 @@ class GenesisGeomRetriever:
         self.default_geom_group = 2
         self.default_enabled_geom_groups = np.array([self.default_geom_group], dtype=np.int32)
 
+    @gs.assert_unbuilt
     def build(self):
-        self.n_vgeoms = self.rigid_solver.n_vgeoms
-        self.geom_idxc = []
-        vgeoms = self.rigid_solver.vgeoms
-        for vgeom in vgeoms:
-            seg_key = self.get_seg_key(vgeom)
-            seg_idxc = self.seg_color_map.seg_key_to_idxc(seg_key)
-            self.geom_idxc.append(seg_idxc)
-        self.geom_idxc = torch.tensor(self.geom_idxc, dtype=torch.int32, device=gs.device)
-        self.seg_color_map.generate_seg_colors()
+        # The visual geoms of the rigid solver, those of the kinematic entities being left out, are the static mesh
+        # batches of its scoped context.
+        if any(isinstance(shape, DynamicMesh) for shape in self.rigid_solver.render_context.get_shapes()):
+            gs.raise_exception(
+                "BatchRenderer draws the visual meshes of the rigid entities posed by their link, and no "
+                "'gs.surfaces.DynamicVertices'."
+            )
+        self.geometries = [
+            geometry for batch in self.rigid_solver.render_context.get_shapes() for geometry in batch.geometries
+        ]
+        if any(geometry.textures for geometry in self.geometries):
+            gs.raise_exception("BatchRenderer draws no 'gs.textures.DynamicTexture'.")
+        self.n_vgeoms = len(self.geometries)
+        level = SEGMENTATION_LEVELS.index(self.seg_level)
+        self.geom_idxc = torch.tensor(
+            [self.seg_color_map.seg_key_to_idxc(geometry.seg_keys[level]) for geometry in self.geometries],
+            dtype=torch.int32,
+            device=gs.device,
+        )
 
-    def get_seg_key(self, vgeom):
-        if self.seg_level == "geom":
-            return (vgeom.entity.idx, vgeom.link.idx, vgeom.idx)
-        elif self.seg_level == "link":
-            return (vgeom.entity.idx, vgeom.link.idx)
-        elif self.seg_level == "entity":
-            return vgeom.entity.idx
-        else:
-            gs.raise_exception(f"Unsupported segmentation level: {self.seg_level}")
+        self._is_built = True
 
     # FIXME: Use a kernel to do it efficiently
+    @gs.assert_built
     def retrieve_rigid_meshes_static(self):
         args = {}
-        vgeoms = self.rigid_solver.vgeoms
-
-        # Retrieve geom data
-        mesh_vertices = self.rigid_solver.vverts_info.init_pos.to_numpy()
-        mesh_faces = self.rigid_solver.vfaces_info.vverts_idx.to_numpy()
-        mesh_vertex_offsets = self.rigid_solver.vgeoms_info.vvert_start.to_numpy()
-        mesh_face_starts = self.rigid_solver.vgeoms_info.vface_start.to_numpy()
-        mesh_face_ends = self.rigid_solver.vgeoms_info.vface_end.to_numpy()
-        total_uv_size = 0
+        meshes_verts = [geometry.verts for geometry in self.geometries]
+        meshes_faces = [geometry.faces for geometry in self.geometries]
+        mesh_vertex_counts = np.array([len(verts) for verts in meshes_verts], dtype=np.int32)
+        mesh_face_counts = np.array([len(faces) for faces in meshes_faces], dtype=np.int32)
         mesh_uvs = []
         mesh_uv_offsets = []
-        for i in range(self.n_vgeoms):
-            mesh_faces[mesh_face_starts[i] : mesh_face_ends[i]] -= mesh_vertex_offsets[i]
-
-        geom_data_ids = []
-        for vgeom in vgeoms:
-            seg_key = self.get_seg_key(vgeom)
-            seg_id = self.seg_color_map.seg_key_to_idxc(seg_key)
-            geom_data_ids.append(seg_id)
-            if vgeom.uvs is not None:
-                mesh_uvs.append(vgeom.uvs.astype(np.float32))
+        total_uv_size = 0
+        for geometry in self.geometries:
+            if geometry.uvs is not None:
+                mesh_uvs.append(geometry.uvs.astype(np.float32))
                 mesh_uv_offsets.append(total_uv_size)
-                total_uv_size += vgeom.uvs.shape[0]
+                total_uv_size += len(geometry.uvs)
             else:
                 mesh_uv_offsets.append(-1)
 
-        args["mesh_vertices"] = mesh_vertices
-        args["mesh_vertex_offsets"] = mesh_vertex_offsets
-        args["mesh_faces"] = mesh_faces
-        args["mesh_face_offsets"] = mesh_face_starts
+        # The adapter reads 32-bit floats and indices
+        args["mesh_vertices"] = tensor_to_array(torch.cat(meshes_verts), dtype=np.float32)
+        args["mesh_vertex_offsets"] = np.cumsum(mesh_vertex_counts, dtype=np.int32) - mesh_vertex_counts
+        args["mesh_faces"] = tensor_to_array(torch.cat(meshes_faces), dtype=np.int32)
+        args["mesh_face_offsets"] = np.cumsum(mesh_face_counts, dtype=np.int32) - mesh_face_counts
         args["mesh_texcoords"] = np.concatenate(mesh_uvs, axis=0) if mesh_uvs else np.empty((0, 2), np.float32)
         args["mesh_texcoord_offsets"] = np.array(mesh_uv_offsets, np.int32)
         args["geom_types"] = np.full((self.n_vgeoms,), 7, dtype=np.int32)  # 7 stands for mesh
@@ -102,6 +99,25 @@ class GenesisGeomRetriever:
         args["geom_data_ids"] = np.arange(self.n_vgeoms, dtype=np.int32)
         args["geom_sizes"] = np.ones((self.n_vgeoms, 3), dtype=np.float32)
         args["enabled_geom_groups"] = self.default_enabled_geom_groups
+
+        # Heterogeneous entities: a mesh may exist in only a subset of envs. Emit an optional [num_worlds, num_geoms]
+        # visibility mask (1 = visible, 0 = hidden) so each variant renders only where it is active, omitted for
+        # homogeneous scenes.
+        batches = self.rigid_solver.render_context.get_shapes()
+        if any(batch.is_active is not None for batch in batches):
+            # The masks view the render context, which lays the environments out last, and their concatenation keeps
+            # that layout, while the adapter reads them row by row.
+            args["geom_env_mask"] = np.ascontiguousarray(
+                np.concatenate(
+                    [
+                        np.ones((len(batch.envs), len(batch)), dtype=np.int32)
+                        if batch.is_active is None
+                        else tensor_to_array(batch.is_active, dtype=np.int32)
+                        for batch in batches
+                    ],
+                    axis=1,
+                )
+            )
 
         # Retrieve material data
         geom_mat_ids = []
@@ -121,8 +137,8 @@ class GenesisGeomRetriever:
         texture_data = []
         total_texture_size = 0
 
-        for vgeom in vgeoms:
-            geom_surface = vgeom.surface
+        for geometry in self.geometries:
+            geom_surface = geometry.surface
             geom_textures = geom_surface.get_rgba(batch=True).textures
 
             geom_texture_indices = []
@@ -189,6 +205,7 @@ class GenesisGeomRetriever:
         return args
 
     # FIXME: Use a kernel to do it efficiently
+    @gs.assert_built
     def retrieve_rigid_property_torch(self, num_worlds):
         geom_rgb = torch.empty((0, self.n_vgeoms), dtype=torch.uint32, device=gs.device)
         geom_mat_ids = torch.full((num_worlds, self.n_vgeoms), -1, dtype=torch.int32, device=gs.device)
@@ -197,11 +214,11 @@ class GenesisGeomRetriever:
         return geom_mat_ids, geom_rgb, geom_sizes
 
     # FIXME: Use a kernel to do it efficiently
+    @gs.assert_built
     def retrieve_rigid_state_torch(self):
-        geom_pos = qd_to_torch(self.rigid_solver.vgeoms_state.pos)
-        geom_rot = qd_to_torch(self.rigid_solver.vgeoms_state.quat)
-        geom_pos = geom_pos.transpose(0, 1).contiguous()
-        geom_rot = geom_rot.transpose(0, 1).contiguous()
+        batches = self.rigid_solver.render_context.get_shapes()
+        geom_pos = torch.cat([batch.pos for batch in batches], dim=1)
+        geom_rot = torch.cat([batch.quat for batch in batches], dim=1)
         return geom_pos, geom_rot
 
 
@@ -253,7 +270,7 @@ class Light:
         return self._attenuation
 
 
-class BatchRenderer(RBC):
+class BatchRenderer(BuildableMixin, RBC):
     """
     This class is used to manage batch rendering
     """
@@ -270,6 +287,7 @@ class BatchRenderer(RBC):
     def add_light(self, pos, dir, color, intensity, directional, castshadow, cutoff, attenuation):
         self._lights.append(Light(pos, dir, color, intensity, directional, castshadow, cutoff, attenuation))
 
+    @gs.assert_unbuilt
     def build(self):
         """
         Build all cameras in the batch and initialize Moderona renderer
@@ -287,6 +305,18 @@ class BatchRenderer(RBC):
         )
         if not self._cameras:
             gs.raise_exception("Please add at least one camera when using BatchRender.")
+        # The renderer draws a fisheye as an equidistant projection of its field of view, about the centre of the image
+        for camera in self._cameras:
+            if isinstance(camera, Camera) and camera.model == "fisheye":
+                (fx, _, cx), (_, fy, cy), _ = camera.lens.intrinsics
+                width, height = camera.res
+                if not np.allclose(
+                    (*camera.lens.distortion, fy - fx, cx - 0.5 * width, cy - 0.5 * height), 0.0, atol=gs.EPS
+                ):
+                    gs.raise_exception(
+                        "The BatchRenderer draws a fisheye camera as an equidistant projection about the centre of the "
+                        "image, which this calibrated fisheye lens is not. Render it with the Rasterizer."
+                    )
 
         # Build the geometry retriever
         self._geom_retriever.build()
@@ -297,9 +327,22 @@ class BatchRenderer(RBC):
         except ValueError as e:
             gs.raise_exception_from("All cameras must have the exact same resolution when using BatchRender.", e)
 
+        # The cosine of the angle between the ray of each pixel of each camera and its line of sight, which converts the
+        # depth between the distance along the ray and the depth along the line of sight (see 'render'). The cameras
+        # and the camera sensors alike state their projection by their field of view.
+        self._cameras_ray_cosine = []
+        for camera in self._cameras:
+            if camera.model == "fisheye":
+                (fx, _, cx), (_, fy, cy), _ = FisheyeLens.equidistant(camera.res, camera.fov).intrinsics
+                rays_cosine = pixels_ray_cosine(camera.res, (fx, fy, cx, cy), (0.0, 0.0, 0.0, 0.0))
+            else:
+                f = 0.5 * camera_height / math.tan(math.radians(0.5 * camera.fov))
+                rays_cosine = pixels_ray_cosine(camera.res, (f, f, 0.5 * camera_width, 0.5 * camera_height))
+            self._cameras_ray_cosine.append(torch.as_tensor(rays_cosine, dtype=gs.tc_float, device=gs.device))
+
         self._renderer = MadronaBatchRendererAdapter(
             geom_retriever=self._geom_retriever,
-            gpu_id=gs.device.index if gs.device.index is not None else 0,
+            gpu_id=gpu_id,
             num_worlds=max(self._visualizer.scene.n_envs, 1),
             num_lights=len(self._lights),
             cam_fovs_tensor=_make_tensor([camera.fov for camera in self._cameras]),
@@ -327,11 +370,12 @@ class BatchRenderer(RBC):
             lights_attenuation_tensor=_make_tensor([light.attenuation for light in self._lights]),
             lights_intensity_tensor=_make_tensor([light.intensity for light in self._lights]),
         )
+        self._is_built = True
 
-    def update_scene(self, force_render: bool = False):
-        self._visualizer._context.update(force_render)
+    def update_scene(self):
+        self._visualizer._context.update()
 
-    def render(self, rgb=True, depth=False, segmentation=False, normal=False, antialiasing=False, force_render=False):
+    def render(self, rgb=True, depth=False, segmentation=False, normal=False, antialiasing=False):
         """
         Render all cameras in the batch.
 
@@ -347,8 +391,6 @@ class BatchRenderer(RBC):
             Whether to render the normal image.
         antialiasing : bool, optional
             Whether to apply anti-aliasing.
-        force_render : bool, optional
-            Whether to force render the scene.
 
         Returns
         -------
@@ -362,8 +404,8 @@ class BatchRenderer(RBC):
             The sequence of normal images associated with each camera.
         """
 
-        # Clear cache if requested or necessary
-        if force_render or self._t < self._visualizer.scene.t:
+        # The images are rendered again once the scene or one of the cameras changed (see 'reset')
+        if self._t < self._visualizer.scene.sim.cur_step_global:
             self._data_cache.clear()
 
         # Fetch available cached data
@@ -379,7 +421,7 @@ class BatchRenderer(RBC):
             return tuple(arr if req else None for req, arr in zip(request, cached))
 
         # Update scene
-        self.update_scene(force_render)
+        self.update_scene()
 
         # Render only what is needed (flags still passed to renderer)
         cameras_pos = torch.stack([torch.atleast_2d(camera.get_pos()) for camera in self._cameras], dim=1)
@@ -415,26 +457,35 @@ class BatchRenderer(RBC):
                     data = data.squeeze(1)
                 rendered[img_type] = tuple(data[..., :3].squeeze(-1))
 
-        # Convert center distance depth to plane distance
-        if not self._use_rasterizer and needed[IMAGE_TYPE.DEPTH]:
-            rendered[IMAGE_TYPE.DEPTH] = tuple(
-                camera.distance_center_to_plane(depth_data)
-                for camera, depth_data in zip(self._cameras, rendered[IMAGE_TYPE.DEPTH])
-            )
+        # The depth of a pinhole camera is along its line of sight, and that of a fisheye camera along the ray of each
+        # pixel. The ray tracer gives the distance along the ray, while the rasterizer draws a fisheye from a pinhole
+        # image, which gives the depth along the line of sight within the disk the fisheye shows and the far clipping
+        # distance beyond it.
+        if needed[IMAGE_TYPE.DEPTH]:
+            depths = []
+            for camera, rays_cosine, depth in zip(self._cameras, self._cameras_ray_cosine, rendered[IMAGE_TYPE.DEPTH]):
+                if camera.model == "fisheye":
+                    if self._use_rasterizer:
+                        depth = torch.where(depth < camera.far * (1.0 - 1e-6), depth / rays_cosine, depth)
+                elif not self._use_rasterizer:
+                    depth = depth * rays_cosine
+                depths.append(depth)
+            rendered[IMAGE_TYPE.DEPTH] = tuple(depths)
 
         # Update cache
-        self._t = self._visualizer.scene.t
+        self._t = self._visualizer.scene.sim.cur_step_global
         for img_type, data in enumerate(rendered):
             if needed[img_type]:
                 self._data_cache[(img_type, cache_key)] = rendered[img_type]
 
         # Return in the required order, or None if not requested
-        return tuple(self._data_cache[(img_type, cache_key)] if needed[img_type] else None for img_type in IMAGE_TYPE)
+        return tuple(self._data_cache[(img_type, cache_key)] if request[img_type] else None for img_type in IMAGE_TYPE)
 
     def colorize_seg_idxc_arr(self, seg_idxc_arr):
         return self._geom_retriever.seg_color_map.colorize_seg_idxc_arr(seg_idxc_arr)
 
     def destroy(self):
+        self._is_built = False
         self._lights.clear()
         self._data_cache.clear()
         if self._renderer is not None:
