@@ -5652,7 +5652,7 @@ def func_update_material_coarse_contacts(
                                 for i_corner in qd.static(range(handler.n_fem_corners)):
                                     i_v = handler.fem_corner_vertex(i_c, i_corner, fem_info)
                                     if (
-                                        func_region_has_vertex(i_g, i_v, regions)
+                                        func_region_has_vertex(i_g, i_v, sap_info.material_regions)
                                         and func_is_vertex_free(i_v, i_b, has_constraints, vertex_constraints)
                                     ):
                                         w = handler.fem_corner_weight(i_c, i_corner)
