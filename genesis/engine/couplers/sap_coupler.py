@@ -3268,7 +3268,7 @@ def kernel_compute_regularization(
             )
     if qd.static(sap_config.has_joint_equalities):
         joint_equality_handler.compute_regularization(entities_info, equalities_info, rigid_info, sap_info)
-    if qd.static(joint_limit_handler is not None):
+    if qd.static(isinstance(joint_limit_handler, JointLimitHandler)):
         joint_limit_handler.compute_regularization(rigid_info, sap_info)
     if qd.static(sap_config.enable_lagged_friction):
         # The normal impulse of a near-rigid contact is so stiff in the normal velocity that no function of the
