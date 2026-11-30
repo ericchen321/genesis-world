@@ -4724,34 +4724,31 @@ def kernel_export_sap_contact_tangent(
                                 columns, jacobian, dofs_state, links_state, links_info, sap_config,
                             )
                 elif qd.static(isinstance(handler, JointEqualityHandler)):
-                    constraints = handler.joint_equalities.constraints
-                    H[0, 0] = constraints.constraint_info.G[i_c]
-                    columns[i_s, 0] = n_fem_dofs + constraints.i_dof1[i_c]
+                    H[0, 0] = handler.joint_equalities.constraints.constraint_info.G[i_c]
+                    columns[i_s, 0] = n_fem_dofs + handler.joint_equalities.constraints.i_dof1[i_c]
                     jacobian[i_s, 0, 0] = 1.0
-                    i_d2 = constraints.i_dof2[i_c]
+                    i_d2 = handler.joint_equalities.constraints.i_dof2[i_c]
                     if i_d2 >= 0:
                         columns[i_s, 1] = n_fem_dofs + i_d2
-                        jacobian[i_s, 1, 0] = constraints.jac_dof2[i_c]
+                        jacobian[i_s, 1, 0] = handler.joint_equalities.constraints.jac_dof2[i_c]
                 elif qd.static(isinstance(handler, JointLimitHandler)):
-                    row = handler.limits.rows
-                    tangent = row.constraint_info.G[i_c]
+                    tangent = handler.limits.rows.constraint_info.G[i_c]
                     if tangent > 0.0:
                         H[0, 0] = tangent
-                        columns[i_s, 0] = n_fem_dofs + row.dof_idx[i_c]
-                        jacobian[i_s, 0, 0] = -1.0 if row.is_upper[i_c] else 1.0
+                        columns[i_s, 0] = n_fem_dofs + handler.limits.rows.dof_idx[i_c]
+                        jacobian[i_s, 0, 0] = -1.0 if handler.limits.rows.is_upper[i_c] else 1.0
                 elif qd.static(isinstance(handler, LinkEqualityHandler)):
-                    constraints = handler.link_equalities.constraints
-                    H = constraints.G[i_c]
+                    H = handler.link_equalities.constraints.G[i_c]
                     slot = 0
-                    linear = constraints.lin_dirs[i_c]
-                    angular = constraints.ang_dirs[i_c]
+                    linear = handler.link_equalities.constraints.lin_dirs[i_c]
+                    angular = handler.link_equalities.constraints.ang_dirs[i_c]
                     for i_side in range(2):
-                        i_l = constraints.link_idx0[i_c]
-                        point = constraints.point0[i_c]
+                        i_l = handler.link_equalities.constraints.link_idx0[i_c]
+                        point = handler.link_equalities.constraints.point0[i_c]
                         sign = 1.0
                         if i_side == 1:
-                            i_l = constraints.link_idx1[i_c]
-                            point = constraints.point1[i_c]
+                            i_l = handler.link_equalities.constraints.link_idx1[i_c]
+                            point = handler.link_equalities.constraints.point1[i_c]
                             sign = -1.0
                         slot = func_pack_sap_link_jacobian(
                             i_l, i_b, i_s, slot, n_fem_dofs,
@@ -5295,13 +5292,11 @@ def func_compute_fem_vertex(
             c_ang = qd.Vector([sol[3], sol[4], sol[5]])
             z = z + c_lin + c_ang.cross(d)
             if qd.static(sap_config.use_material_coarse):
-                regions = sap_info.material_regions
-                coarse = sap_state.material_coarse
-                for i_k in range(regions.vertices_group_start[i_v], regions.vertices_group_start[i_v + 1]):
-                    i_g = regions.vertices_groups[i_k]
-                    if coarse.active[i_g, i_b]:
-                        offset = fem_state.vertices.pos[i_v, i_b] - coarse.center[i_g, i_b]
-                        z = z + func_region_basis(offset) @ coarse.solution[i_g, i_b]
+                for i_k in range(sap_info.material_regions.vertices_group_start[i_v], sap_info.material_regions.vertices_group_start[i_v + 1]):
+                    i_g = sap_info.material_regions.vertices_groups[i_k]
+                    if sap_state.material_coarse.active[i_g, i_b]:
+                        offset = fem_state.vertices.pos[i_v, i_b] - sap_state.material_coarse.center[i_g, i_b]
+                        z = z + func_region_basis(offset) @ sap_state.material_coarse.solution[i_g, i_b]
         p = z + sap_state.envs.beta[i_b] * sap_state.fem_vertices.p[i_v, i_b]
         sap_state.fem_vertices.p[i_v, i_b] = p
         sap_state.fem_vertices.Ap[i_v, i_b] = inertia * p
@@ -5633,18 +5628,16 @@ def func_update_material_coarse_contacts(
 ):
     """Add the current contact tangent to each restricted FEM Hessian."""
     N_LANES = qd.static(32 if sap_config.enable_cooperative_kernels else 1)
-    coarse = sap_state.material_coarse
-    regions = sap_info.material_regions
-    n_groups, n_envs = coarse.active.shape
+    n_groups, n_envs = sap_state.material_coarse.active.shape
     for i_t in range(n_groups * n_envs * N_LANES):
         i_lane = i_t % N_LANES
         i_g = i_t // N_LANES % n_groups
         i_b = i_t // (N_LANES * n_groups)
         H = qd.Matrix.zero(gs.qd_float, 6, 6)
-        is_active = sap_state.envs.is_active[i_b] and coarse.active[i_g, i_b]
+        is_active = sap_state.envs.is_active[i_b] and sap_state.material_coarse.active[i_g, i_b]
         if is_active:
             has_constraints = vertex_constraints.envs_n_constraints[i_b] > 0
-            center = coarse.center[i_g, i_b]
+            center = sap_state.material_coarse.center[i_g, i_b]
             begin = sap_state.constraint_order.envs_constraint_start[i_b]
             end = sap_state.constraint_order.envs_constraint_start[i_b + 1]
             for i in range((end - begin + N_LANES - 1) // N_LANES):
@@ -5669,9 +5662,9 @@ def func_update_material_coarse_contacts(
             for i_m, i_n in qd.static(qd.ndrange(6, 6)):
                 H[i_m, i_n] = su.qd_block_sum(H[i_m, i_n])
         if i_lane == 0 and is_active:
-            H = H + coarse.free_hessian[i_g, i_b]
+            H = H + sap_state.material_coarse.free_hessian[i_g, i_b]
             H = 0.5 * (H + H.transpose())
-            coarse.inverse[i_g, i_b] = func_inverse_psd6(H, sap_info.coarse_pivot_rtol[None])
+            sap_state.material_coarse.inverse[i_g, i_b] = func_inverse_psd6(H, sap_info.coarse_pivot_rtol[None])
 
 
 @qd.func
@@ -5722,27 +5715,26 @@ def func_pcg_residuals(
                     sap_state.fem_coarse.sol[i_e, i_b] = sol
                 rTz_fem = rTz_fem + rhs.dot(sol)
     if qd.static(sap_config.use_material_coarse):
-        coarse = sap_state.material_coarse
         # The first lane may update the PCG flag after this reduction. Take its value for the entire tile.
         material_active = is_active
         if qd.static(N_LANES > 1):
             material_active = su.qd_block_shuffle(qd.cast(is_active, qd.i32), 0) != 0
-        for i_g in range(coarse.active.shape[0]):
-            if material_active and coarse.active[i_g, i_b]:
+        for i_g in range(sap_state.material_coarse.active.shape[0]):
+            if material_active and sap_state.material_coarse.active[i_g, i_b]:
                 rhs = func_material_coarse_residual(
                     i_g,
                     i_b,
                     i_lane,
                     sap_state.fem_vertices.r,
                     fem_state,
-                    coarse,
+                    sap_state.material_coarse,
                     vertex_constraints,
                     sap_info.material_regions,
                     sap_config.enable_cooperative_kernels,
                 )
-                sol = coarse.inverse[i_g, i_b] @ rhs
+                sol = sap_state.material_coarse.inverse[i_g, i_b] @ rhs
                 if i_lane == 0:
-                    coarse.solution[i_g, i_b] = sol
+                    sap_state.material_coarse.solution[i_g, i_b] = sol
                 rTz_fem = rTz_fem + rhs.dot(sol)
     rTz_rigid = func_chunks_total(
         i_b,
