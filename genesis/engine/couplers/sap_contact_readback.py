@@ -7,6 +7,7 @@ import numpy as np
 import quadrants as qd
 import torch
 
+import genesis as gs
 from genesis.engine.rigid_fem_contact import (
     RigidFEMContactBatch,
     RigidFEMContactMode,
@@ -38,6 +39,43 @@ class SAPContactReadbackState(Data, kind=DataKind.SCRATCH, shape=(CONTACTS,)):
     mode: qd.Tensor = field(int, labels="friction_details")
 
 
+class _RigidFEMReadbackBuffers(NamedTuple):
+    indices: torch.Tensor
+    values: torch.Tensor
+    host_indices: torch.Tensor
+    host_values: torch.Tensor
+
+
+@qd.kernel(fastcache=True)
+def _pack_rigid_fem_readback(
+    indices: qd.types.ndarray(ndim=2),
+    values: qd.types.ndarray(ndim=2),
+    batch_idx: qd.Tensor,
+    link_idx: qd.Tensor,
+    element_idx: qd.Tensor,
+    contact_key: qd.Tensor,
+    position: qd.Tensor,
+    normal: qd.Tensor,
+    gap: qd.Tensor,
+    state: SAPContactReadbackState,
+    n_elements: int,
+):
+    """Pack the active contact prefix into a pair of contiguous CUDA payloads."""
+    for i in range(indices.shape[0]):
+        indices[i, 0] = batch_idx[i]
+        indices[i, 1] = link_idx[i]
+        indices[i, 2] = element_idx[i]
+        indices[i, 3] = contact_key[i] // qd.cast(n_elements, qd.u64)
+        indices[i, 4] = state.mode[i]
+        for j in qd.static(range(3)):
+            values[i, j] = position[i][j]
+            values[i, 3 + j] = normal[i][j]
+            values[i, 8 + j] = state.tangential_impulse[i][j]
+            values[i, 11 + j] = state.tangential_velocity[i][j]
+        values[i, 6] = gap[i]
+        values[i, 7] = state.normal_impulse[i]
+
+
 class RigidFEMContactReadback:
     """Build-time provenance and readback of the latest solved native SAP contacts."""
 
@@ -57,6 +95,7 @@ class RigidFEMContactReadback:
         self._completed: tuple[int, int] | None = None
         self._substep_dt = substep_dt
         self._n_elements = n_elements
+        self._cuda_buffers: _RigidFEMReadbackBuffers | None = None
         self._links = {link.idx: link for entity in rigid_entities for link in entity.links}
         self._face_geom_idx = np.full(n_faces, -1, dtype=np.int64)
         self._fem_entities = tuple(fem_entities)
@@ -109,6 +148,44 @@ class RigidFEMContactReadback:
         """Invalidate the snapshot until the next completed substep."""
         self._completed = None
 
+    def _read_cuda_prefix(self, pairs, n_contacts: int) -> tuple[np.ndarray, np.ndarray]:
+        # SAP kernels run on the default CUDA stream, so allocate and enqueue both copies there.
+        stream = torch.cuda.default_stream(gs.device)
+        with torch.cuda.stream(stream):
+            buffers = self._cuda_buffers
+            if buffers is None or buffers.indices.shape[0] < n_contacts:
+                capacity = 1 << (n_contacts - 1).bit_length()
+                buffers = _RigidFEMReadbackBuffers(
+                    torch.empty((capacity, 5), device=gs.device, dtype=torch.int64),
+                    torch.empty((capacity, 14), device=gs.device, dtype=gs.tc_float),
+                    torch.empty((capacity, 5), device="cpu", dtype=torch.int64, pin_memory=True),
+                    torch.empty((capacity, 14), device="cpu", dtype=gs.tc_float, pin_memory=True),
+                )
+                self._cuda_buffers = buffers
+
+            prefix = slice(n_contacts)
+            indices = buffers.indices[prefix]
+            values = buffers.values[prefix]
+            host_indices = buffers.host_indices[prefix]
+            host_values = buffers.host_values[prefix]
+            _pack_rigid_fem_readback(
+                indices,
+                values,
+                pairs.batch_idx,
+                pairs.link_idx,
+                pairs.geom_idx0,
+                pairs.key,
+                pairs.contact_pos,
+                pairs.normal,
+                pairs.contact_info.phi0,
+                self.state,
+                self._n_elements,
+            )
+            host_indices.copy_(indices, non_blocking=True)
+            host_values.copy_(values, non_blocking=True)
+        stream.synchronize()
+        return host_indices.numpy(), host_values.numpy()
+
     def read(self, pairs) -> RigidFEMContactBatch:
         """Materialize an immutable batch in stable contact order."""
         if self._completed is None:
@@ -117,11 +194,34 @@ class RigidFEMContactReadback:
         if n_contacts:
             prefix = slice(n_contacts)
             assert self.state is not None
-            env_idx = qd_to_numpy(pairs.batch_idx, row_mask=prefix, transpose=True).astype(np.int64)
-            rigid_link_idx = qd_to_numpy(pairs.link_idx, row_mask=prefix, transpose=True).astype(np.int64)
-            elem_idx = qd_to_numpy(pairs.geom_idx0, row_mask=prefix, transpose=True).astype(np.int64)
-            keys = qd_to_numpy(pairs.key, row_mask=prefix, transpose=True)
-            faces_idx = (keys // self._n_elements).astype(np.int64)
+            if gs.backend == gs.cuda and gs.device.type == "cuda" and gs.device.index == 0:
+                indices, values = self._read_cuda_prefix(pairs, n_contacts)
+                env_idx, rigid_link_idx, elem_idx, faces_idx, mode_values = indices.T
+                positions = values[:, :3].astype(np.float64)
+                normal = values[:, 3:6].astype(np.float64)
+                signed_gap = values[:, 6].astype(np.float64)
+                normal_impulse = values[:, 7].astype(np.float64)
+                tangential_impulse = values[:, 8:11].astype(np.float64)
+                tangential_velocity = values[:, 11:14].astype(np.float64)
+            else:
+                env_idx = qd_to_numpy(pairs.batch_idx, row_mask=prefix, transpose=True).astype(np.int64)
+                rigid_link_idx = qd_to_numpy(pairs.link_idx, row_mask=prefix, transpose=True).astype(np.int64)
+                elem_idx = qd_to_numpy(pairs.geom_idx0, row_mask=prefix, transpose=True).astype(np.int64)
+                keys = qd_to_numpy(pairs.key, row_mask=prefix, transpose=True)
+                faces_idx = (keys // self._n_elements).astype(np.int64)
+                positions = qd_to_numpy(pairs.contact_pos, row_mask=prefix, transpose=True).astype(np.float64)
+                normal = qd_to_numpy(pairs.normal, row_mask=prefix, transpose=True).astype(np.float64)
+                signed_gap = qd_to_numpy(pairs.contact_info.phi0, row_mask=prefix, transpose=True).astype(np.float64)
+                normal_impulse = qd_to_numpy(self.state.normal_impulse, row_mask=prefix, transpose=True).astype(
+                    np.float64
+                )
+                tangential_impulse = qd_to_numpy(
+                    self.state.tangential_impulse, row_mask=prefix, transpose=True
+                ).astype(np.float64)
+                tangential_velocity = qd_to_numpy(
+                    self.state.tangential_velocity, row_mask=prefix, transpose=True
+                ).astype(np.float64)
+                mode_values = qd_to_numpy(self.state.mode, row_mask=prefix, transpose=True)
             if np.any(faces_idx >= len(self._face_geom_idx)) or np.any(self._face_geom_idx[faces_idx] < 0):
                 raise RigidFEMContactUnavailableError("SAP rigid–FEM contact references a face outside its ownership.")
             rigid_geom_idx = self._face_geom_idx[faces_idx]
@@ -132,17 +232,6 @@ class RigidFEMContactReadback:
             fem_entity_idx = np.array([entity.idx for entity in fem_entities], dtype=np.int64)
             fem_element_idx_local = elem_idx - np.array([entity.el_start for entity in fem_entities], dtype=np.int64)
 
-            positions = qd_to_numpy(pairs.contact_pos, row_mask=prefix, transpose=True).astype(np.float64)
-            normal = qd_to_numpy(pairs.normal, row_mask=prefix, transpose=True).astype(np.float64)
-            signed_gap = qd_to_numpy(pairs.contact_info.phi0, row_mask=prefix, transpose=True).astype(np.float64)
-            normal_impulse = qd_to_numpy(self.state.normal_impulse, row_mask=prefix, transpose=True).astype(np.float64)
-            tangential_impulse = qd_to_numpy(
-                self.state.tangential_impulse, row_mask=prefix, transpose=True
-            ).astype(np.float64)
-            tangential_velocity = qd_to_numpy(
-                self.state.tangential_velocity, row_mask=prefix, transpose=True
-            ).astype(np.float64)
-            mode_values = qd_to_numpy(self.state.mode, row_mask=prefix, transpose=True)
             # Normalize at public double precision and remove rounding drift off the contact plane.
             normal /= np.linalg.norm(normal, axis=1)[:, None]
             tangential_impulse -= np.sum(tangential_impulse * normal, axis=1)[:, None] * normal

@@ -7947,13 +7947,14 @@ def func_clip_polygon_by_tet(
     polygon_vertices: qd.template(),
     polygon_n_vertices: qd.template(),
     tet_vertices: qd.types.matrix(3, 4),
-    face_normals: qd.template(),
+    face_normals: qd.types.matrix(3, 4),
+    use_cached_face_normals: qd.template(),
 ):
     """
     Clip a convex polygon by the four halfspaces of the faces of a tet, in place, and return whether at least three
     vertices are left.
 
-    The faces take the outward normals of a tet of positive orientation, precomputed when `face_normals` is given.
+    The faces take the outward normals of a tet of positive orientation, precomputed in the cached variant.
     The polygon holds at most as many vertices as the columns of `polygon_vertices`.
     """
     clipped_vertices = polygon_vertices * 0.0
@@ -7964,10 +7965,10 @@ def func_clip_polygon_by_tet(
         if is_valid:
             clipped_n_vertices = 0
             x = tet_vertices[:, (face + 1) % 4]
-            if qd.static(face_normals is None):
-                normal = func_tet_clip_face_normal(tet_vertices, face, x)
-            else:
+            if qd.static(use_cached_face_normals):
                 normal = face_normals[:, face]
+            else:
+                normal = func_tet_clip_face_normal(tet_vertices, face, x)
             for i in range(polygon_n_vertices):
                 distances[i] = (polygon_vertices[:, i] - x).dot(normal)
             for i in range(polygon_n_vertices):
@@ -8168,7 +8169,9 @@ class FEMSelfContactHandler(BaseContactHandler):
                     t = distance0[edge[0]] / (distance0[edge[0]] - distance0[edge[1]])
                     polygon_vertices[:, polygon_n_vertices] = pos_v0 + t * (pos_v1 - pos_v0)
                     polygon_n_vertices = polygon_n_vertices + 1
-            if not func_clip_polygon_by_tet(polygon_vertices, polygon_n_vertices, tet_vertices1, None):
+            if not func_clip_polygon_by_tet(
+                polygon_vertices, polygon_n_vertices, tet_vertices1, qd.Matrix.zero(gs.qd_float, 3, 4), False
+            ):
                 continue
 
             # compute centroid and area of the polygon
@@ -8741,7 +8744,9 @@ class RigidFEMContactHandler(GeomsTreeMixin, RigidContactHandler):
                 tet_pressures[i] = sap_info.fem_pressure[i_v]
             polygon_n_vertices = gs.qd_int(3)
             face_normals = self.tet_clip_planes.face_normals[i_sq, i_b]
-            if not func_clip_polygon_by_tet(polygon_vertices, polygon_n_vertices, tet_vertices, face_normals):
+            if not func_clip_polygon_by_tet(
+                polygon_vertices, polygon_n_vertices, tet_vertices, face_normals, True
+            ):
                 continue
 
             total_area = gs.qd_float(0.0)
@@ -9101,7 +9106,9 @@ class RigidRigidContactHandler(GeomsTreeMixin, RigidContactHandler):
                     t = distance0[edge[0]] / (distance0[edge[0]] - distance0[edge[1]])
                     polygon_vertices[:, polygon_n_vertices] = pos_v0 + t * (pos_v1 - pos_v0)
                     polygon_n_vertices = polygon_n_vertices + 1
-            if not func_clip_polygon_by_tet(polygon_vertices, polygon_n_vertices, tet_vertices1, None):
+            if not func_clip_polygon_by_tet(
+                polygon_vertices, polygon_n_vertices, tet_vertices1, qd.Matrix.zero(gs.qd_float, 3, 4), False
+            ):
                 continue
 
             # compute centroid and area of the polygon
