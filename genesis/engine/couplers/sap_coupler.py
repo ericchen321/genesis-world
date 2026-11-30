@@ -7965,9 +7965,8 @@ def func_clip_polygon_by_tet(
         if is_valid:
             clipped_n_vertices = 0
             x = tet_vertices[:, (face + 1) % 4]
-            if qd.static(use_cached_face_normals):
-                normal = face_normals[:, face]
-            else:
+            normal = face_normals[:, face]
+            if qd.static(not use_cached_face_normals):
                 normal = func_tet_clip_face_normal(tet_vertices, face, x)
             for i in range(polygon_n_vertices):
                 distances[i] = (polygon_vertices[:, i] - x).dot(normal)

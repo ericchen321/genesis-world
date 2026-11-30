@@ -18,7 +18,7 @@ from genesis.engine.rigid_fem_contact import (
     RigidFEMWhitelistReceipt,
 )
 from genesis.utils.data import Data, DataKind, Size, field
-from genesis.utils.misc import qd_to_numpy
+from genesis.utils.misc import qd_to_numpy, tensor_to_array
 
 
 CONTACTS = Size("readback_contacts")
@@ -154,12 +154,11 @@ class RigidFEMContactReadback:
         with torch.cuda.stream(stream):
             buffers = self._cuda_buffers
             if buffers is None or buffers.indices.shape[0] < n_contacts:
-                capacity = 1 << (n_contacts - 1).bit_length()
                 buffers = _RigidFEMReadbackBuffers(
-                    torch.empty((capacity, 5), device=gs.device, dtype=torch.int64),
-                    torch.empty((capacity, 14), device=gs.device, dtype=gs.tc_float),
-                    torch.empty((capacity, 5), device="cpu", dtype=torch.int64, pin_memory=True),
-                    torch.empty((capacity, 14), device="cpu", dtype=gs.tc_float, pin_memory=True),
+                    torch.empty((n_contacts, 5), device=gs.device, dtype=torch.int64),
+                    torch.empty((n_contacts, 14), device=gs.device, dtype=gs.tc_float),
+                    torch.empty((n_contacts, 5), device="cpu", dtype=torch.int64, pin_memory=True),
+                    torch.empty((n_contacts, 14), device="cpu", dtype=gs.tc_float, pin_memory=True),
                 )
                 self._cuda_buffers = buffers
 
@@ -184,7 +183,7 @@ class RigidFEMContactReadback:
             host_indices.copy_(indices, non_blocking=True)
             host_values.copy_(values, non_blocking=True)
         stream.synchronize()
-        return host_indices.numpy(), host_values.numpy()
+        return tensor_to_array(host_indices), tensor_to_array(host_values, dtype=np.float64)
 
     def read(self, pairs) -> RigidFEMContactBatch:
         """Materialize an immutable batch in stable contact order."""
@@ -197,12 +196,12 @@ class RigidFEMContactReadback:
             if gs.backend == gs.cuda and gs.device.type == "cuda" and gs.device.index == 0:
                 indices, values = self._read_cuda_prefix(pairs, n_contacts)
                 env_idx, rigid_link_idx, elem_idx, faces_idx, mode_values = indices.T
-                positions = values[:, :3].astype(np.float64)
-                normal = values[:, 3:6].astype(np.float64)
-                signed_gap = values[:, 6].astype(np.float64)
-                normal_impulse = values[:, 7].astype(np.float64)
-                tangential_impulse = values[:, 8:11].astype(np.float64)
-                tangential_velocity = values[:, 11:14].astype(np.float64)
+                positions = values[:, :3]
+                normal = values[:, 3:6]
+                signed_gap = values[:, 6]
+                normal_impulse = values[:, 7]
+                tangential_impulse = values[:, 8:11]
+                tangential_velocity = values[:, 11:14]
             else:
                 env_idx = qd_to_numpy(pairs.batch_idx, row_mask=prefix, transpose=True).astype(np.int64)
                 rigid_link_idx = qd_to_numpy(pairs.link_idx, row_mask=prefix, transpose=True).astype(np.int64)
