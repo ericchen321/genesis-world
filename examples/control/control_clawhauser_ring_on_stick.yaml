@@ -44,7 +44,7 @@ scene:
   fem_n_newton_iterations: 1
   fem_n_pcg_iterations: 500
   fem_n_linesearch_iterations: 0
-  sap_n_sap_iterations: 5
+  sap_n_sap_iterations: 100
   sap_n_pcg_iterations: 100
   sap_n_linesearch_iterations: 10
   support_fixture:

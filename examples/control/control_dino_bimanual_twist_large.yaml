@@ -14,6 +14,7 @@ ik:
 scene:
   fem_linear_solver: pcg
   sap_linear_solver: pcg
+  sap_n_sap_iterations: 100
   enable_fem_rigid_mode_deflation: true
   enable_fem_material_coarse_preconditioner: true
   enable_rigid_fem_snap_coarse_preconditioner: true
