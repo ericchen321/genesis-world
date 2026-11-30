@@ -2847,6 +2847,7 @@ def func_update_pcg_env(
     fem_state: FEMState,
     fem_info: FEMInfo,
     vertex_constraints: FEMVertexConstraints,
+    fem_config: qd.template(),
     n_threads: qd.template(),
     update_loop_flag: qd.template(),
 ):
@@ -2927,7 +2928,7 @@ def func_pcg_iter(
         i_b = i_flat // n_threads
         i_t = i_flat % n_threads
         func_update_pcg_env(
-            i_b, i_t, pcg_counter, fem_state, fem_info, vertex_constraints, n_threads, update_loop_flag=True
+            i_b, i_t, pcg_counter, fem_state, fem_info, vertex_constraints, fem_config, n_threads, update_loop_flag=True
         )
 
 
@@ -2994,6 +2995,7 @@ def func_pcg_solve_per_env_block(
                 fem_state,
                 fem_info,
                 vertex_constraints,
+                fem_config,
                 n_threads=BLOCK_DIM,
                 update_loop_flag=False,
             )
