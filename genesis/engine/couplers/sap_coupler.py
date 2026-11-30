@@ -111,6 +111,7 @@ from genesis.utils.data import (
     eoa,
     field,
     iter_data,
+    opt_in,
 )
 from genesis.utils.misc import (
     BatchedMixin,
@@ -392,7 +393,7 @@ class SAPFEMVertices(Data, kind=DataKind.SCRATCH, shape=(VERTICES, ENVS)):
     # Product of the Hessian of the free motion with the Newton step
     dp: qd.Tensor = field((float, 3))
     # Optional uncoupled FEM velocity, retained across the start-of-step contact regularization.
-    predictor_velocity: qd.Tensor = field((float, 3), labels="fem_predictor")
+    predictor_velocity: qd.Tensor = field((float, 3), opt_in=True)
 
 
 class SAPRigidDofs(Data, kind=DataKind.SCRATCH, shape=(DOFS, ENVS)):
@@ -1856,6 +1857,8 @@ class SAPCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
             chain_slots=qd.cfg.cpu_max_num_threads * 2 * n_chain_dofs_max,
         )
         precision = np.finfo(gs.np_float).eps
+        if self.fem_solver.is_active and self.fem_solver.options.enable_sap_free_motion_predictor:
+            opt_in(SAPData.sap_state.fem_vertices.predictor_velocity)
         self.sap_data = SAPData(
             sizes=sizes,
             values=dict(
@@ -1925,7 +1928,6 @@ class SAPCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
                 lagged_friction=not self._enable_lagged_friction,
                 chain_scratch=chain_storage != ChainStorage.SCRATCH,
                 solver_health=not options.enable_completed_solver_health,
-                fem_predictor=not self.fem_solver.options.enable_sap_free_motion_predictor,
                 material_coarse=not use_material_coarse,
             ),
         )
