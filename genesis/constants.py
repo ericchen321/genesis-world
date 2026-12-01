@@ -13,6 +13,10 @@ USD_FORMATS = (".usd", ".usda", ".usdc", ".usdz")
 ACTIVE = 1
 INACTIVE = 0
 
+# The norm the curvature binormal of a rod joint saturates at, 2 * tan(theta / 2) at a bend angle theta of about 168.6
+# degrees, the cap of the discrete Cosserat rod of Newton. A rod bends no further between two links than that angle.
+ROD_CURVATURE_MAX = 20.0
+
 
 class IntEnum(enum.IntEnum):
     def __repr__(self):

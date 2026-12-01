@@ -152,6 +152,7 @@ from .abd.misc import (
     kernel_update_heterogeneous_link_info,
     kernel_wakeup_coupled_links,
 )
+from .abd.rod import kernel_init_rod_rest_strains, kernel_update_rod_strains
 from .collider.collider import Collider
 
 # Importing the decomposed solve registers it with func_solve_body (see solver_breakdown.py)
@@ -390,6 +391,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         self.n_free_verts_ = max(1, self.n_free_verts)
         self.n_fixed_verts_ = max(1, self.n_fixed_verts)
         self.n_candidate_equalities_ = max(1, self.n_equalities + self._options.max_dynamic_constraints)
+        self._rod_joints = [joint for joint in self.joints if joint.desc.rod_stiffness is not None]
 
         # Resolve precision-dependent tolerance default. The convergence thresholds reference the scene's free-motion
         # cost (see func_exit_decision in linesearch.py), which stands an order of magnitude above the bare inertia
@@ -419,6 +421,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             force_update_all_geoms=True,
             is_backward=False,
         )
+        self._init_rod_joint_fields()
 
         self.collider = Collider(self)
         self.constraint_solver = ConstraintSolver(self)
@@ -682,6 +685,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     enable_level_sweep &= bool(n_lane_steps <= groups_n_links.max() * get_gpu_core_count())
 
         rigid_config = dict(
+            has_rod_joints=bool(self._rod_joints),
             backend=gs.backend,
             para_level=self.sim.para_level,
             requires_grad=self.sim.options.requires_grad,
@@ -874,6 +878,14 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         self._committed_substep_status = int(
             FORWARD_STATUS.POS_UPDATED | FORWARD_STATUS.VEL_UPDATED | FORWARD_STATUS.FIXED_POSES_UPDATED
         )
+
+        # The elastic force of a rod joint is integrated implicitly through the term it adds to the mass matrix, which
+        # the other integrators factor apart (see func_rod_mass_mat_add)
+        if self.rigid_config.has_rod_joints:
+            if self.rigid_config.integrator != gs.integrator.approximate_implicitfast:
+                gs.raise_exception("Rods are only supported by the approximate_implicitfast integrator.")
+            if self.rigid_config.requires_grad:
+                gs.raise_exception("Rods are not supported yet when requires_grad is True.")
 
         if self.rigid_config.requires_grad:
             if self.rigid_config.use_hibernation:
@@ -1364,6 +1376,24 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.dyn_info,
                 self.rigid_config,
             )
+
+    def _init_rod_joint_fields(self):
+        """Write the model of every rod joint, and store its rest strains.
+
+        The rest strains are those of the neutral configuration, which the links must stand at when this runs.
+        """
+        rod_joints = self._rod_joints
+        self._rod_dofs_idx = torch.tensor(
+            [joint.dofs_idx for joint in rod_joints], dtype=gs.tc_int, device=gs.device
+        ).reshape(-1, 3)
+        if rod_joints:
+            rod_joints_link_idx = np.array([joint.link.idx for joint in rod_joints], dtype=gs.np_int)
+            rod_joints_stiffness = np.array([joint.desc.rod_stiffness for joint in rod_joints], dtype=gs.np_float)
+            rod_joints_damping = np.array([joint.desc.rod_damping for joint in rod_joints], dtype=gs.np_float)
+            self.dyn_info.rod_joints.link_idx.from_numpy(rod_joints_link_idx)
+            self.dyn_info.rod_joints.stiffness.from_numpy(rod_joints_stiffness)
+            self.dyn_info.rod_joints.damping.from_numpy(rod_joints_damping)
+            kernel_init_rod_rest_strains(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config)
 
     # Its launches compute the derived arrays the next ones read, so they go untracked, the substep recording what it
     # wrote at once (see 'untracked_launches').
@@ -3072,8 +3102,10 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         Gravity contributes ``-sum_i(m_i * g^T * p_i)`` over the links free to move, where ``p_i`` is the center of
         mass (COM) position of link *i*. A link fixed to the world is left out, as it is of the mass of an entity: its
         potential is a constant of the scene. Joint springs contribute ``0.5 * sum_d(stiffness_d * (q_d - q0_d)^2)``,
-        the elastic energy stored by holding each DOF away from its neutral position. Both are state functions, so
-        their sum with the kinetic energy is conserved by a passive, frictionless, contact-free model.
+        the elastic energy stored by holding each DOF away from its neutral position, and the joints of a rod
+        ``0.5 * sum_s(stiffness_s * (s - s0)^2)`` over their bend and twist strains s and rest strains s0, counted with
+        their DOFs. Both are state functions, so their sum with the kinetic energy is conserved by a passive,
+        frictionless, contact-free model.
 
         Contacts contribute nothing: they are resolved by the constraint solver, which stabilizes a penetration
         rather than storing it as an elastic potential.
@@ -3110,6 +3142,18 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         dofs_pos = qd_to_torch(self.dyn_state.dofs.pos, envs_idx, dofs_idx, transpose=True)
         stiffness = self.get_dofs_stiffness(dofs_idx, envs_idx if self._options.batch_dofs_info else None)
         spring_energy = 0.5 * torch.sum(stiffness * dofs_pos * dofs_pos, dim=-1)
+
+        # A rod joint stores 0.5 * k * s^2 per strain deviation s (see func_rod_strain), counted with its dofs
+        if self._rod_joints:
+            kernel_update_rod_strains(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config)
+            rod_strain = qd_to_torch(self.dyn_state.rod_joints.strain, envs_idx, transpose=True)
+            rod_stiffness = qd_to_torch(self.dyn_info.rod_joints.stiffness, transpose=True)
+            dofs_rod_energy = torch.zeros((*rod_strain.shape[:-2], self.n_dofs), dtype=gs.tc_float, device=gs.device)
+            dofs_rod_energy[..., self._rod_dofs_idx] = 0.5 * rod_stiffness * rod_strain * rod_strain
+            if dofs_idx is not None:
+                dofs_rod_energy = dofs_rod_energy[..., indices_to_mask(dofs_idx)[0]]
+            spring_energy = spring_energy + torch.sum(dofs_rod_energy, dim=-1)
+
         if self.n_envs == 0:
             spring_energy = spring_energy[0]
 

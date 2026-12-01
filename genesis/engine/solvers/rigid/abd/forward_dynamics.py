@@ -40,6 +40,7 @@ from .misc import (
     func_wakeup_island,
     linear_to_lower_tri,
 )
+from .rod import func_rod_mass_mat_add, func_rod_passive_force, func_update_rod_strains
 
 
 @qd.kernel(fastcache=True)
@@ -445,6 +446,9 @@ def func_compute_mass_matrix_and_link_force(
             func_mass_mat_add_diag(
                 i_d, i_b, dyn_state, dyn_info, rigid_info, rigid_config, implicit_damping, is_backward
             )
+
+        if qd.static(rigid_config.has_rod_joints and implicit_damping):
+            func_rod_mass_mat_add(dyn_state, dyn_info, rigid_info, rigid_config)
 
 
 @qd.func
@@ -1817,6 +1821,10 @@ def func_torque_and_passive_force(
                             dyn_state.dofs.qf_passive,
                             BW,
                         )
+
+    if qd.static(rigid_config.has_rod_joints):
+        func_update_rod_strains(dyn_state, dyn_info, rigid_info, rigid_config)
+        func_rod_passive_force(dyn_state, dyn_info, rigid_info, rigid_config, is_backward)
 
 
 @qd.func

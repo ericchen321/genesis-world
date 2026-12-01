@@ -2982,7 +2982,8 @@ class RigidEntity(KinematicEntity):
         Gravity contributes ``-sum_i(m_i * g^T * p_i)`` over the links of the entity free to move, where ``p_i`` is the
         center-of-mass position of link *i* and ``g`` is the gravity vector obtained from the solver. Its joint springs
         contribute ``0.5 * sum_d(stiffness_d * (q_d - q0_d)^2)``, the elastic energy stored by holding each DOF away
-        from its neutral position.
+        from its neutral position, and the joints of a rod ``0.5 * sum_s(stiffness_s * (s - s0)^2)`` over their bend
+        and twist strains s and rest strains s0.
 
         Parameters
         ----------

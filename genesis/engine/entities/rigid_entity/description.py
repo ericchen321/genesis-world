@@ -202,6 +202,11 @@ class RigidJointDescription:
     dofs_act_gain: np.ndarray | None = None
     dofs_act_bias: np.ndarray | None = None
     dofs_force_range: np.ndarray | None = None
+    rod_stiffness: np.ndarray | None = None
+    """The stiffness of the bend and twist strains of the joint of a rod, a spherical joint (see 'RodJointsInfo'), None
+    for any other joint."""
+    rod_damping: np.ndarray | None = None
+    """The damping of the bend and twist strains of the joint of a rod, None for any other joint."""
 
     def __post_init__(self):
         if self.init_qpos is None:
@@ -476,12 +481,16 @@ class KinematicEntityDescription(EntityDescription):
 
     def _load_morph(self, morph: Morph, resolution: Resolution):
         """Load a single morph into the description."""
+        if isinstance(self.spec.material, gs.materials.Rod) and not isinstance(morph, gs.morphs.Rod):
+            gs.raise_exception("A 'gs.materials.Rod' material takes a rod morph ('gs.morphs.Rod').")
         if isinstance(morph, gs.morphs.Mesh):
             self._load_mesh(morph, resolution)
         elif isinstance(morph, (gs.morphs.MJCF, gs.morphs.URDF, gs.morphs.Drone, gs.morphs.USD)):
             self._load_scene(morph, resolution)
         elif isinstance(morph, gs.morphs.Primitive):
             self._load_primitive(morph, resolution)
+        elif isinstance(morph, gs.morphs.Rod):
+            self._load_rod(morph, resolution)
         else:
             gs.raise_exception(f"Unsupported morph: {morph}.")
 
@@ -918,6 +927,133 @@ class KinematicEntityDescription(EntityDescription):
             resolution=resolution,
         )
         return g_infos
+
+    def _load_rod(self, morph, resolution: Resolution):
+        """Describe a rod: one link per segment, each joined to the previous one at the point they share.
+
+        A link is a capsule along its local z-axis, and its joint to the previous link is spherical (see
+        'gs.morphs.Rod'). The frame of each segment is the one of the previous segment carried onto its tangent by the
+        rotation of least angle (parallel transport), so the rest shape holds no twist, and the first one is the
+        rotation of least angle from the z-axis. Each link stands at its rest pose in the frame of its parent, the
+        strains of its joint being measured from there (see 'func_rod_strain').
+        """
+        material = self.spec.material
+        if not isinstance(material, gs.materials.Rod):
+            gs.raise_exception("A rod morph takes a 'gs.materials.Rod' material.")
+
+        points = np.array(morph.points, dtype=gs.np_float)
+        segments_tangent = np.diff(points, axis=0)
+        segments_length = np.linalg.norm(segments_tangent, axis=-1)
+        segments_tangent /= segments_length[:, None]
+        n_segments = len(segments_length)
+
+        # The stiffness of a joint is the rigidity of the section over the length its strain spreads over, half of each
+        # segment it joins, so that the rod bends alike whatever its segmentation
+        if material.youngs_modulus is not None:
+            shear_modulus = material.shear_modulus
+            if shear_modulus is None:
+                shear_modulus = material.youngs_modulus / (2.0 * (1.0 + material.poissons_ratio))
+            joints_length = 0.5 * (segments_length[:-1] + segments_length[1:])
+            joints_bend_stiffness = material.youngs_modulus * (0.25 * np.pi * morph.radius**4) / joints_length
+            joints_twist_stiffness = shear_modulus * (0.5 * np.pi * morph.radius**4) / joints_length
+        else:
+            joints_bend_stiffness = np.full(n_segments - 1, material.bend_stiffness)
+            joints_twist_stiffness = np.full(n_segments - 1, material.twist_stiffness)
+        joints_stiffness = np.stack([joints_bend_stiffness, joints_bend_stiffness, joints_twist_stiffness], axis=-1)
+        joint_damping = np.array([material.bend_damping, material.bend_damping, material.twist_damping])
+
+        # A segment weighs the cylinder its section sweeps, the rounded ends of the capsules of two neighbors
+        # overlapping at their joint, so that the mass of the rod is that of its length whatever its segmentation
+        section_area = np.pi * morph.radius**2
+        segments_mass = material.rho * section_area * segments_length
+        segments_inertia_axial = 0.5 * segments_mass * morph.radius**2
+        segments_inertia_radial = segments_mass * (0.25 * morph.radius**2 + segments_length**2 / 12.0)
+        segments_inertia_diag = np.stack(
+            [segments_inertia_radial, segments_inertia_radial, segments_inertia_axial], axis=-1
+        )
+        segments_inertia = segments_inertia_diag[..., None] * np.eye(3)
+
+        if morph.fixed:
+            root_joint_type, root_n_qs, root_n_dofs = gs.JOINT_TYPE.FIXED, 0, 0
+        else:
+            root_joint_type, root_n_qs, root_n_dofs = gs.JOINT_TYPE.FREE, 7, 6
+
+        links_name = [f"rod_link_{i}" for i in range(n_segments)]
+        l_infos, links_j_infos, links_g_infos = [], [], []
+        frame_quat = gu.identity_quat()
+        for i_s in range(n_segments):
+            length = segments_length[i_s]
+            # The rotation of the segment in the frame of the previous one, of least angle onto its tangent
+            quat = gu.z_to_quat(gu.inv_transform_by_quat(segments_tangent[i_s], frame_quat))
+            frame_quat = gu.transform_quat_by_quat(quat, frame_quat)
+            if i_s == 0:
+                center = 0.5 * (points[0] + points[1])
+                pos, quat = gu.transform_pos_quat_by_trans_quat(center, quat, np.array(morph.pos), np.array(morph.quat))
+                j_info = dict(
+                    name="rod_joint_0",
+                    type=root_joint_type,
+                    n_qs=root_n_qs,
+                    n_dofs=root_n_dofs,
+                    init_qpos=np.concatenate([pos, quat]) if not morph.fixed else np.array([]),
+                )
+            else:
+                # The center of the segment past the point it shares with its parent, in the frame of the parent
+                center_offset = gu.transform_by_quat(np.array([0.0, 0.0, 0.5 * length]), quat)
+                pos = np.array([0.0, 0.0, 0.5 * segments_length[i_s - 1]]) + center_offset
+                j_info = dict(
+                    name=f"rod_joint_{i_s}",
+                    type=gs.JOINT_TYPE.SPHERICAL,
+                    n_qs=4,
+                    n_dofs=3,
+                    pos=np.array([0.0, 0.0, -0.5 * length]),
+                    init_qpos=gu.identity_quat(),
+                    dofs_motion_ang=np.eye(3),
+                    dofs_motion_vel=np.zeros((3, 3)),
+                    rod_stiffness=joints_stiffness[i_s - 1],
+                    rod_damping=joint_damping,
+                )
+            l_infos.append(
+                dict(
+                    name=links_name[i_s],
+                    parent_idx=i_s - 1,
+                    root_idx=None,
+                    pos=pos,
+                    quat=quat,
+                    is_robot=True,
+                    inertial_pos=gu.zero_pos(),
+                    inertial_quat=gu.identity_quat(),
+                    inertial_i=segments_inertia[i_s],
+                    inertial_mass=segments_mass[i_s],
+                    invweight=None,
+                    # A segment overlaps the one beyond its neighbor wherever the rod is finer than it is thick
+                    contact_exclusions=[links_name[i_s - 2]] if i_s >= 2 else [],
+                )
+            )
+            links_j_infos.append([j_info])
+
+            g_infos = []
+            if morph.visualization:
+                tmesh = trimesh.creation.capsule(radius=morph.radius, height=length)
+                vmesh = gs.Mesh.from_trimesh(tmesh, surface=self.surface, metadata={"texture_path": None})
+                g_infos.append(dict(contype=0, conaffinity=0, vmesh=vmesh))
+            if (morph.contype or morph.conaffinity) and morph.collision:
+                tmesh = trimesh.creation.capsule(radius=morph.radius, height=length, count=(8, 12))
+                g_infos.append(
+                    dict(
+                        contype=morph.contype,
+                        conaffinity=morph.conaffinity,
+                        mesh=gs.Mesh.from_trimesh(tmesh, surface=gs.surfaces.Collision()),
+                        type=gs.GEOM_TYPE.CAPSULE,
+                        data=np.array([morph.radius, length]),
+                        sol_params=gu.default_solver_params(),
+                    )
+                )
+            links_g_infos.append(g_infos)
+
+        links_path = [tuple(links_name[: i_s + 1]) for i_s in range(n_segments)]
+        self._resolve_geoms_values(morph, links_path, links_g_infos, resolution)
+        for l_info, link_j_infos, link_g_infos in zip(l_infos, links_j_infos, links_g_infos):
+            self._resolve_link(l_info, link_j_infos, link_g_infos, morph, resolution)
 
     def _parse_scene(self, morph, resolution: Resolution):
         # Whether the parsed inverse weight has been invalidated, either because the inertia it derives from was

@@ -7,6 +7,7 @@ import numpy as np
 import quadrants as qd
 
 import genesis as gs
+from genesis.constants import ROD_CURVATURE_MAX
 from genesis.engine.solvers.base_solver import ErrorCode
 from genesis.engine.state_change import StateChange
 from genesis.utils.data import ENVS, Config, Data, DataKind, Size, field, is_opted_in
@@ -455,6 +456,37 @@ class EntitiesState(Data, kind=DataKind.STATE, shape=(ENTITIES, ENVS)):
     is_hibernated: qd.Tensor = field(int)
 
 
+# The rod joints of the solver, and the arrays only a scene holding one reads (see RodJointsInfo)
+ROD_JOINTS = Size("rod_joints")
+ROD = "rod"
+
+
+class RodJointsInfo(Data, kind=DataKind.INFO, shape=(ROD_JOINTS,)):
+    """The model of each rod joint: the spherical joint between two consecutive segments of a rod, whose bend and twist
+    strains carry an elastic energy and a viscous damping (see func_rod_strain)."""
+
+    # The child link of the joint, the segment it moves
+    link_idx: qd.Tensor = field(int)
+    # The stiffness and the damping of the strains (bend x, bend y, twist), per joint
+    stiffness: qd.Tensor = field((float, 3))
+    damping: qd.Tensor = field((float, 3))
+    # The strains of the rest shape, which the elastic energy pulls back to
+    rest_strain: qd.Tensor = field((float, 3))
+    # The norm the curvature binormal saturates at, so that the bending force stays bounded as a joint folds (see
+    # ROD_CURVATURE_MAX in genesis/constants.py)
+    curvature_max: qd.Tensor = field(float, shape=())
+
+
+class RodJointsState(Data, kind=DataKind.DERIVED, shape=(ROD_JOINTS, ENVS)):
+    """The strain of each rod joint in each environment, and its Jacobian, which the passive force and the implicit
+    mass matrix term of a substep share."""
+
+    # The deviation of the strains from their rest values (bend x, bend y, twist)
+    strain: qd.Tensor = field((float, 3))
+    # The derivative of the strains with respect to the velocities of the dofs of the joint
+    strain_jac: qd.Tensor = field((float, (3, 3)))
+
+
 class DynInfo(Data):
     """The model of the kinematics and dynamics, one struct per element type."""
 
@@ -467,6 +499,7 @@ class DynInfo(Data):
     faces: FacesInfo = field(labels=DYNAMICS)
     edges: EdgesInfo = field(labels=DYNAMICS)
     equalities: EqualitiesInfo = field(labels=DYNAMICS)
+    rod_joints: RodJointsInfo = field(labels=ROD)
 
 
 class DynState(Data):
@@ -480,6 +513,7 @@ class DynState(Data):
     free_verts: VertsState = field(shape=(FREE_VERTS, ENVS), labels=DYNAMICS)
     fixed_verts: VertsState = field(shape=(FIXED_VERTS,), labels=DYNAMICS)
     fixed_roots: FixedRootsState
+    rod_joints: RodJointsState = field(labels=ROD)
 
 
 class RigidConfig(Config):
@@ -570,6 +604,8 @@ class RigidConfig(Config):
     island_tile_cap_last: int = 0
     # Whether an island can hold more dofs than the last cap, which compiles the factor paths above it
     has_island_above_tile_cap: bool = False
+    # Whether the scene holds a rod joint, which compiles the elastic rod passes (see RodJointsInfo)
+    has_rod_joints: bool = False
 
     @property
     def rows_per_contact(self) -> int:
@@ -649,6 +685,7 @@ class RigidData(Data):
                 candidate_equalities=solver.n_candidate_equalities_,
                 trees_levels_links=np.count_nonzero(solver._links_tree_root_idx >= 0),
                 child_links=np.count_nonzero(solver._links_parent_idx >= 0),
+                rod_joints=len(solver._rod_joints),
             )
             values.update(
                 substep_dt=solver._substep_dt,
@@ -668,7 +705,7 @@ class RigidData(Data):
             sizes.update(exact_sum_slots=6 * solver.n_links_, exact_sum_bins=8)
         super().__init__(
             sizes=sizes,
-            values=dict(rigid_info=values),
+            values=dict(rigid_info=values, dyn_info=dict(rod_joints=dict(curvature_max=ROD_CURVATURE_MAX))),
             layout={
                 RigidData.rigid_info.mass_mat: (2, 1, 0)
                 if is_dynamic and config.enable_cooperative_constraint_kernels
@@ -681,6 +718,7 @@ class RigidData(Data):
                 midpoint=not (is_dynamic and config.integrator != gs.integrator.Euler),
                 backward=not solver._requires_grad,
                 kinematics=entity_dofs == 0,
+                rod=not (is_dynamic and config.has_rod_joints),
             ),
             requires_grad=solver._requires_grad,
         )

@@ -23,6 +23,7 @@ import genesis.utils.urdf as uu
 from genesis.constants import (
     GLTF_FORMATS,
     MJCF_FORMAT,
+    ROD_CURVATURE_MAX,
     URDF_FORMAT,
     USD_FORMATS,
     XACRO_FORMAT,
@@ -39,6 +40,7 @@ from genesis.typing import (
     UnitVec3FType,
     UnitVec4FType,
     Vec2IType,
+    Vec3FArrayType,
     Vec3FType,
 )
 from genesis.utils import serialization
@@ -494,6 +496,75 @@ class Plane(Primitive):
         if not fixed:
             gs.raise_exception("Plane `fixed` must be True.")
         super().__init__(fixed=True, **data)
+
+
+############################ Rod ############################
+
+
+class Rod(Morph):
+    """
+    Morph defined by the centerline of a rod, such as a cable or a wire: a chain of capsule segments joined end to end.
+
+    Each pair of consecutive points spans one segment, a capsule of the given radius along the segment, which turns
+    against its neighbors through a spherical joint at the point they share. The rod keeps the length of its segments,
+    and the material of the entity (``gs.materials.Rod``) sets how it resists bending and twisting away from the shape
+    the points describe, its rest shape. **This is only used for RigidEntity.**
+
+    Parameters
+    ----------
+    pos : tuple, shape (3,), optional
+        The position of the frame the points are given in, in meters. Defaults to (0.0, 0.0, 0.0).
+    euler : tuple, shape (3,), optional
+        The euler angle of the frame the points are given in, in degrees. This follows scipy's extrinsic x-y-z rotation
+        convention. Defaults to (0.0, 0.0, 0.0).
+    quat : tuple, shape (4,), optional
+        The quaternion (w-x-y-z convention) of the frame the points are given in. If specified, `euler` will be ignored.
+        Defaults to None.
+    points : array_like, shape (n_points, 3)
+        The points of the centerline in meters, at least two, no two consecutive ones equal, and two consecutive
+        segments turning by less than 168.6 degrees, the most a joint of a rod bends. A rod of finer segments follows a
+        curved shape more closely and bends more smoothly, at the cost of more links to simulate.
+    radius : float
+        The radius of the segments in meters.
+    visualization : bool, optional
+        Whether the entity needs to be visualized. Set it to False if you need a invisible object only for collision
+        purposes. Defaults to True. `visualization` and `collision` cannot both be False.
+    collision : bool, optional
+        Whether the entity needs to be considered for collision checking. Defaults to True.
+        `visualization` and `collision` cannot both be False.
+    fixed : bool, optional
+        Whether the first segment is welded to the world, the rest of the rod hanging from it. Defaults to False.
+    batch_fixed_verts : bool, optional
+        Whether to batch fixed vertices. This will allow setting env-specific poses to fixed geometries, at the cost of
+        significantly increasing memory usage. Default to true.
+    contype : int, optional
+        The 32-bit integer bitmasks used for contact filtering of contact pairs. When the contype of one geom and the
+        conaffinity of the other geom share a common bit set to 1, two geoms can collide. Defaults to 0xFFFF.
+    conaffinity : int, optional
+        The 32-bit integer bitmasks used for contact filtering of contact pairs. When the conaffinity of one geom and
+        the contype of the other geom share a common bit set to 1, two geoms can collide. Defaults to 0xFFFF.
+    """
+
+    points: Vec3FArrayType
+    radius: PositiveFloat
+    fixed: StrictBool = False
+    batch_fixed_verts: StrictBool = True
+    contype: StrictInt = Field(default=0xFFFF, ge=0, le=0xFFFFFFFF)
+    conaffinity: StrictInt = Field(default=0xFFFF, ge=0, le=0xFFFFFFFF)
+
+    def model_post_init(self, context: Any) -> None:
+        super().model_post_init(context)
+        if len(self.points) < 2:
+            gs.raise_exception("A rod needs at least two points.")
+        segments = np.diff(self.points, axis=0)
+        segments_length = np.linalg.norm(segments, axis=-1)
+        if not np.all(segments_length > gs.EPS):
+            gs.raise_exception("Two consecutive points of a rod must differ.")
+        # The cosine of the bend angle 2 * atan(c / 2) at which the curvature binormal reaches its cap c
+        cos_bend_max = (4.0 - ROD_CURVATURE_MAX**2) / (4.0 + ROD_CURVATURE_MAX**2)
+        segments_tangent = segments / segments_length[:, None]
+        if np.any(np.sum(segments_tangent[:-1] * segments_tangent[1:], axis=-1) <= cos_bend_max):
+            gs.raise_exception("Two consecutive segments of a rod must turn by less than 168.6 degrees.")
 
 
 ############################ Mesh ############################
