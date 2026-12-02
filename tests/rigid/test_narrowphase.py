@@ -455,6 +455,7 @@ class AnalyticalVsGJKSceneCreator:
 
 
 @pytest.mark.required
+@pytest.mark.precision("32")
 @pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
 def test_capsule_analytical_accuracy(tmp_path: Path, show_viewer: bool, tol: float):
     # Simple test case: two vertical capsules offset horizontally
@@ -464,6 +465,9 @@ def test_capsule_analytical_accuracy(tmp_path: Path, show_viewer: bool, tol: flo
     # Distance between segments: 0.15
     # Sum of radii: 0.2
     # Expected penetration: 0.2 - 0.15 = 0.05
+    # A second pair of short capsules crosses at a right angle far from the first one, 1 mm deep. The product of the
+    # squared lengths of their axes (5e-8 m^4) lies below the single-precision epsilon, which the parallel test of their
+    # closest points must be scaled by for the crossing to be found.
 
     scene = gs.Scene(
         vis_options=gs.options.VisOptions(
@@ -472,22 +476,36 @@ def test_capsule_analytical_accuracy(tmp_path: Path, show_viewer: bool, tol: flo
         show_viewer=show_viewer,
     )
 
-    _cap1 = scene_add_capsule(tmp_path=tmp_path, scene=scene, half_length=0.25, radius=0.1)
+    cap1 = scene_add_capsule(tmp_path=tmp_path, scene=scene, half_length=0.25, radius=0.1)
     cap2 = scene_add_capsule(tmp_path=tmp_path, scene=scene, half_length=0.25, radius=0.1)
+    short_cap1 = scene_add_capsule(tmp_path=tmp_path, scene=scene, half_length=0.0075, radius=0.005)
+    short_cap2 = scene_add_capsule(tmp_path=tmp_path, scene=scene, half_length=0.0075, radius=0.005)
     scene.build()
     assert scene.rigid_solver.collider is not None
 
     cap2.set_pos((0.15, 0, 0))
+    short_cap1.set_pos((1.0, 0.0, 0.0))
+    short_cap1.set_quat(gu.axis_angle_to_quat(np.array(0.5 * np.pi), np.array([0.0, 1.0, 0.0])))
+    short_cap2.set_pos((1.0, 0.0, 0.009))
+    short_cap2.set_quat(gu.axis_angle_to_quat(np.array(-0.5 * np.pi), np.array([1.0, 0.0, 0.0])))
     scene.step()
 
     contacts = scene.rigid_solver.collider.get_contacts(as_tensor=False, to_torch=False)
-    assert len(contacts["geom_a"]) > 0
+    geoms_pair = np.sort(np.stack((contacts["geom_a"], contacts["geom_b"]), axis=-1), axis=-1)
+    is_long_pair = (geoms_pair == sorted((cap1.geoms[0].idx, cap2.geoms[0].idx))).all(axis=-1)
+    is_short_pair = (geoms_pair == sorted((short_cap1.geoms[0].idx, short_cap2.geoms[0].idx))).all(axis=-1)
+    assert is_long_pair.any() and is_short_pair.any()
 
-    penetration = contacts["penetration"][0]
+    penetration = contacts["penetration"][is_long_pair][0]
     expected_pen = 0.05
     assert_allclose(penetration, expected_pen, tol=POS_TOL, err_msg="Analytical solution not exact!")
 
-    assert_allclose(contacts["normal"][0], (-1.0, 0.0, 0.0), tol=tol)
+    assert_allclose(contacts["normal"][is_long_pair][0], (-1.0, 0.0, 0.0), tol=tol)
+
+    # The short pair touches at the crossing of the axes, halfway through its overlap, along the vertical
+    assert_allclose(contacts["position"][is_short_pair], (1.0, 0.0, 0.0045), atol=1e-4)
+    assert_allclose(np.abs(contacts["normal"][is_short_pair][..., 2]), 1.0, tol=tol)
+    assert_allclose(contacts["penetration"][is_short_pair], 1e-3, atol=1e-4)
 
 
 def create_sphere_mjcf(name, pos, radius):

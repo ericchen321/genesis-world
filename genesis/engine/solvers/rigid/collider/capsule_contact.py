@@ -56,7 +56,12 @@ def func_capsule_capsule_contact(
     Q1 = pos_b - halflength_b * axis_b_unit
     Q2 = pos_b + halflength_b * axis_b_unit
 
-    Pa, Pb = utils.func_closest_points_on_segments(P1, P2, Q1, Q2, EPS)
+    # The parallel test of the helper compares the squared sine of the angle between both axes, times the product of
+    # their squared lengths, to its tolerance (see the edge-edge test of the narrowphase). An unscaled tolerance takes
+    # every pair of short capsules for parallel in single precision. The floor sends a zero-length capsule to the
+    # parallel branch, whose denominator vanishes.
+    segments_len_sqr_prod = 16.0 * halflength_a * halflength_a * halflength_b * halflength_b
+    Pa, Pb = utils.func_closest_points_on_segments(P1, P2, Q1, Q2, EPS * qd.max(segments_len_sqr_prod, EPS))
 
     # from B to A
     diff = Pa - Pb
