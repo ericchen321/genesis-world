@@ -37,9 +37,7 @@ def main():
     args = parser.parse_args()
     horizon = 5 if "PYTEST_VERSION" in os.environ else round(args.seconds / DT)
 
-    # The mass matrix of a cable spans the inertia of the whole cable down to that of a single segment, beyond what
-    # single precision resolves once the cable rests on the ground
-    gs.init(backend=gs.gpu if args.gpu else gs.cpu, precision="64")
+    gs.init(backend=gs.gpu if args.gpu else gs.cpu)
 
     camera_pos = (10.0, 0.0, 2.0)
     camera_lookat = (0.0, 0.0, 2.0)
@@ -53,6 +51,10 @@ def main():
             substeps=20,
         ),
         rigid_options=gs.options.RigidOptions(
+            # The mass matrix of a long bent cable spans the inertia of the whole cable down to the spin of a single
+            # segment, a condition number past what a single-precision Cholesky factor resolves, so the Newton solver
+            # breaks down where the conjugate gradient, which never factors it, converges
+            constraint_solver=gs.constraint_solver.CG,
             # Every segment touches the ground, and a coiling cable touches itself all along the coil
             max_collision_pairs=4096,
             # As stiff as the substep allows, so that a fast impact rebounds before sinking into the ground

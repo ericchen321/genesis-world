@@ -40,9 +40,12 @@ HOLD_TIME = 3.0
 # Out-of-plane offset of the middle segment, which breaks the symmetry of the arc about its plane
 SEED_OFFSET = 1e-3
 # Mass in kg and rotational inertia in kg*m^2 of each driven end, which dwarf those of the cable, so that the end
-# follows its target under any load the cable puts on it, standing in for a body whose motion is prescribed
-ENDS_MASS = 1.0
-ENDS_INERTIA = 0.1
+# follows its target under any load the cable puts on it, standing in for a body whose motion is prescribed. Heavier
+# ends hold no better, and widen the span of the mass matrix past what single precision resolves.
+ENDS_MASS = 0.1
+ENDS_INERTIA = 0.01
+# Rotor inertia in kg*m^2 of the hinge driving each end
+ANCHOR_ARMATURE = 0.1
 
 
 def anchor_mjcf(axis, radius):
@@ -51,7 +54,7 @@ def anchor_mjcf(axis, radius):
     mjcf = ET.Element("mujoco", model="anchor")
     body = ET.SubElement(ET.SubElement(mjcf, "worldbody"), "body", name="anchor")
     axis_str = " ".join(f"{x:.6g}" for x in axis)
-    ET.SubElement(body, "joint", name="twist", type="hinge", axis=axis_str, armature=f"{ENDS_INERTIA}")
+    ET.SubElement(body, "joint", name="twist", type="hinge", axis=axis_str, armature=f"{ANCHOR_ARMATURE}")
     ET.SubElement(body, "geom", type="sphere", size=f"{0.5 * radius}", contype="0", conaffinity="0")
     return ET.tostring(mjcf, encoding="unicode")
 
@@ -64,9 +67,7 @@ def main():
     args = parser.parse_args()
     horizon = 5 if "PYTEST_VERSION" in os.environ else round((SETTLE_TIME + TWIST_TIME + HOLD_TIME) * FPS)
 
-    # Single-precision rounding, accumulated along the long chain of segments, drives a slow sideways drift of the
-    # plectoneme, which double precision removes at little cost on CPU
-    gs.init(backend=gs.gpu if args.gpu else gs.cpu, precision="64")
+    gs.init(backend=gs.gpu if args.gpu else gs.cpu)
 
     camera_pos = (0.0, -4.0, 1.3)
     camera_lookat = (0.0, 0.0, 1.4)
