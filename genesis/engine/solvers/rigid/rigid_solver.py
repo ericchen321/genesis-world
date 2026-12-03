@@ -1,4 +1,5 @@
 import functools
+import math
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from operator import attrgetter
@@ -152,6 +153,7 @@ from .abd.misc import (
     kernel_update_heterogeneous_link_info,
     kernel_wakeup_coupled_links,
 )
+from .abd.link_spring import func_link_springs, kernel_add_link_spring, kernel_delete_link_spring
 from .abd.rod import kernel_init_rod_rest_strains, kernel_update_rod_strains
 from .collider.collider import Collider
 
@@ -422,6 +424,9 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             is_backward=False,
         )
         self._init_rod_joint_fields()
+        # The slots holding a spring in some env, mirrored on the host so that adding one never reads the device. None
+        # until rebuilt from the device after a restore (see '_restart').
+        self._link_springs_claimed = np.zeros(self._options.max_link_springs, dtype=bool)
 
         self.collider = Collider(self)
         self.constraint_solver = ConstraintSolver(self)
@@ -686,6 +691,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
 
         rigid_config = dict(
             has_rod_joints=bool(self._rod_joints),
+            has_link_springs=self._options.max_link_springs > 0,
             backend=gs.backend,
             para_level=self.sim.para_level,
             requires_grad=self.sim.options.requires_grad,
@@ -886,6 +892,10 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 gs.raise_exception("Rods are only supported by the approximate_implicitfast integrator.")
             if self.rigid_config.requires_grad:
                 gs.raise_exception("Rods are not supported yet when requires_grad is True.")
+
+        # The recorded substep of a differentiable step launches its stages apart, without the link springs
+        if self.rigid_config.has_link_springs and self.rigid_config.requires_grad:
+            gs.raise_exception("Link springs are not supported yet when requires_grad is True.")
 
         if self.rigid_config.requires_grad:
             if self.rigid_config.use_hibernation:
@@ -1871,10 +1881,12 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             yield from self.constraint_solver.data
 
     def _restart(self):
-        """Re-arm the once-per-step propeller guard of each drone (see 'set_propellers_rpm')."""
+        """Re-arm the once-per-step propeller guard of each drone (see 'set_propellers_rpm'), and drop the host mirror
+        of the link spring slots, which the restored state may not match (see 'add_link_spring')."""
         for entity in self.entities:
             if isinstance(entity, DroneEntity):
                 entity._prev_prop_t = -1
+        self._link_springs_claimed = None
 
     @mutates
     def __setstate__(self, state: SolverCheckpoint) -> None:
@@ -3261,6 +3273,141 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
     def delete_weld_constraint(self, link1_idx, link2_idx, envs_idx=None):
         self.constraint_solver.delete_dynamic_constraint(gs.EQUALITY_TYPE.WELD, link1_idx, link2_idx, envs_idx)
 
+    def _require_link_springs(self) -> None:
+        if self._options.max_link_springs <= 0:
+            gs.raise_exception(
+                f"Link springs are disabled. Please set {type(self).__name__}'s option 'max_link_springs' above 0."
+            )
+
+    @mutates(differentiable=False)
+    def add_link_spring(
+        self,
+        link_a_idx: int,
+        link_b_idx: int,
+        pos_a,
+        pos_b=None,
+        *,
+        stiffness,
+        damping=0.0,
+        force_cap=math.inf,
+        failure_separation=math.inf,
+        envs_idx=None,
+    ) -> int:
+        """Add a capped spring-damper between a point of one link and a point of another, evaluated at every substep.
+
+        The force on link_a is k * d + c * (v_b - v_a), d going from its point to the point of link_b and v being the
+        velocities of the two points, its norm capped at 'force_cap', and link_b takes its opposite. Once the points are
+        further apart than 'failure_separation', the spring lets go for good, applying no force until it is deleted.
+
+        Parameters
+        ----------
+        link_a_idx, link_b_idx : int
+            The solver indices of the two links, distinct.
+        pos_a : array_like, shape (3,) or (n_envs, 3)
+            The point of link_a in world frame, stored in the frame of the link as it stands.
+        pos_b : array_like, shape (3,) or (n_envs, 3), optional
+            The point of link_b in world frame. Defaults to 'pos_a', the spring then starting at rest.
+        stiffness, damping, force_cap, failure_separation : float or array_like of shape (n_envs,)
+            In N/m, N.s/m, N and m.
+        envs_idx : array_like, optional
+            The envs to add the spring to. Defaults to all of them.
+
+        Returns
+        -------
+        slot : int
+            The slot of the spring, the same in every env holding it (see 'get_link_springs').
+        """
+        self._require_link_springs()
+        link_a_idx, link_b_idx = int(link_a_idx), int(link_b_idx)
+        if not (0 <= link_a_idx < self.n_links and 0 <= link_b_idx < self.n_links) or link_a_idx == link_b_idx:
+            gs.raise_exception("A link spring requires two distinct links of the solver.")
+        envs_idx = self._sim.sanitize_envs_idx(envs_idx)
+        n_envs = len(envs_idx)
+        pos_a = broadcast_tensor(pos_a, gs.tc_float, (n_envs, 3)).contiguous()
+        pos_b = pos_a if pos_b is None else broadcast_tensor(pos_b, gs.tc_float, (n_envs, 3)).contiguous()
+        params = torch.stack(
+            [
+                broadcast_tensor(value, gs.tc_float, (n_envs,))
+                for value in (stiffness, damping, force_cap, failure_separation)
+            ],
+            dim=-1,
+        ).contiguous()
+        if (params[:, :2] < 0.0).any() or (params[:, 2:] <= 0.0).any():
+            gs.raise_exception(
+                "A link spring requires a non-negative stiffness and damping, and a positive force cap and failure "
+                "separation."
+            )
+
+        slot = self._claim_link_spring_slot()
+        kernel_add_link_spring(
+            slot,
+            link_a_idx,
+            link_b_idx,
+            envs_idx,
+            pos_a,
+            pos_b,
+            params,
+            self.dyn_state,
+            self.constraint_solver.constraint_state,
+            self.dyn_info,
+            self.rigid_info,
+            self.rigid_config,
+        )
+        return slot
+
+    @mutates(differentiable=False)
+    def delete_link_spring(self, slot: int, envs_idx=None) -> None:
+        """Empty a slot of the link springs in the selected envs, all of them by default (see 'add_link_spring')."""
+        self._require_link_springs()
+        slot = int(slot)
+        if not 0 <= slot < self._options.max_link_springs:
+            gs.raise_exception(f"No link spring slot {slot}.")
+        is_all_envs = envs_idx is None
+        envs_idx = self._sim.sanitize_envs_idx(envs_idx)
+        kernel_delete_link_spring(
+            slot,
+            envs_idx,
+            self.dyn_state,
+            self.constraint_solver.constraint_state,
+            self.dyn_info,
+            self.rigid_info,
+            self.rigid_config,
+        )
+        if self._link_springs_claimed is not None and is_all_envs:
+            self._link_springs_claimed[slot] = False
+
+    def get_link_springs(self) -> dict[str, torch.Tensor]:
+        """The link springs of every slot and env, as of the last substep.
+
+        Returns a dict of tensors with a leading env dimension (dropped for an unbatched scene) and a slot dimension:
+        'active' and 'released' (bool), 'link_a' and 'link_b' (int), 'force' (the force on link_a, in world frame, N)
+        and 'separation' (the distance between the attachment points, m). Nothing is read back to the host.
+        """
+        self._require_link_springs()
+        springs = self.dyn_state.link_springs
+        out = {}
+        for name in ("active", "released", "link_a", "link_b", "force", "separation", "pos_a", "pos_b"):
+            # Arrays are (slots, envs[, 3]): put the envs first
+            value = qd_to_torch(getattr(springs, name), copy=True).movedim(1, 0)
+            if name in ("active", "released"):
+                value = value != 0
+            out[name] = value if self.n_envs > 0 else value[0]
+        return out
+
+    def _claim_link_spring_slot(self) -> int:
+        if self._link_springs_claimed is None:
+            active = qd_to_torch(self.dyn_state.link_springs.active, copy=True)
+            self._link_springs_claimed = (active != 0).any(dim=1).cpu().numpy()
+        free = np.flatnonzero(~self._link_springs_claimed)
+        if len(free) == 0:
+            gs.raise_exception(
+                "No room left for another link spring. Please increase the value of "
+                f"{type(self).__name__}'s option 'max_link_springs' ({self._options.max_link_springs})."
+            )
+        slot = int(free[0])
+        self._link_springs_claimed[slot] = True
+        return slot
+
     @mutates
     def add_screw_constraint(
         self,
@@ -3464,6 +3611,11 @@ def func_step_1(
         func_update_cartesian_space(dyn_state, dyn_info, rigid_info, rigid_config, force_update_all_geoms, is_backward)
     if qd.static(not (substep_status & FORWARD_STATUS.VEL_UPDATED)):
         func_forward_velocity(dyn_state, dyn_info, rigid_info, rigid_config, is_backward)
+
+    # The link springs read the poses and velocities of this substep and load the external wrench its forward dynamics
+    # reads, which the end of the substep clears (see func_link_springs)
+    if qd.static(rigid_config.has_link_springs):
+        func_link_springs(dyn_state, constraint_state, dyn_info, rigid_info, rigid_config)
 
     func_forward_dynamics(dyn_state, constraint_state, dyn_info, rigid_info, rigid_config, assembly, is_backward)
 

@@ -792,6 +792,10 @@ class RigidOptions(GravityMixin, TimeBasedMixin):
     max_dynamic_constraints : int, optional
         Maximum number of dynamic constraints (like suction cup) per environment. Adding one past it raises. Defaults
         to 8.
+    max_link_springs : int, optional
+        Maximum number of link springs (see `RigidSolver.add_link_spring`) per environment: capped spring-dampers
+        between points of two links, evaluated at every substep, that let go for good past a separation. Adding one
+        past it raises. 0 compiles them out of the kernels. Defaults to 0.
     use_gjk_collision: bool, optional
         Whether to use GJK for collision detection instead of MPR. More stable but much slower. Defaults to
         `sim_options.requires_grad`.
@@ -855,6 +859,7 @@ class RigidOptions(GravityMixin, TimeBasedMixin):
 
     # for dynamic properties
     max_dynamic_constraints: NonNegativeInt = 8
+    max_link_springs: NonNegativeInt = 0
 
     # Experimental options mainly intended for debug purpose and unit tests
     enable_multi_contact: StrictBool = True

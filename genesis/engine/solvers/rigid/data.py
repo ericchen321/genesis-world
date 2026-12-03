@@ -487,6 +487,42 @@ class RodJointsState(Data, kind=DataKind.DERIVED, shape=(ROD_JOINTS, ENVS)):
     strain_jac: qd.Tensor = field((float, (3, 3)))
 
 
+# The link springs of the solver, and the arrays only a solver allowing some reads (see LinkSpringsState)
+LINK_SPRINGS = Size("link_springs")
+LINK_SPRING = "link_spring"
+
+
+class LinkSpringsState(Data, kind=DataKind.STATE, shape=(LINK_SPRINGS, ENVS)):
+    """The link springs of each environment: capped spring-dampers between a point of one link and a point of another,
+    evaluated at every substep, which let go for good once the points are further apart than a failure separation (see
+    func_link_springs). A slot is the same spring in every environment holding it.
+
+    No array tracks a change: adding, deleting or releasing a spring leaves the cartesian space and every derived array
+    as fresh as it was, while the arrays still follow the state through checkpoints.
+    """
+
+    # Whether the slot holds a spring, from its addition to its deletion
+    active: qd.Tensor = field(int)
+    # Whether the spring has let go, its separation having exceeded its failure separation, until it is deleted
+    released: qd.Tensor = field(int)
+    link_a: qd.Tensor = field(int)
+    link_b: qd.Tensor = field(int)
+    # The attachment points, in the frame of the origin of their link
+    anchor_a: qd.Tensor = field((float, 3))
+    anchor_b: qd.Tensor = field((float, 3))
+    stiffness: qd.Tensor = field(float)
+    damping: qd.Tensor = field(float)
+    force_cap: qd.Tensor = field(float)
+    failure_separation: qd.Tensor = field(float)
+    # The force the last substep applied on link_a, in world frame, link_b taking its opposite. Zero once released.
+    force: qd.Tensor = field((float, 3))
+    # The distance between the attachment points at the last substep
+    separation: qd.Tensor = field(float)
+    # The attachment points in world frame at the last substep, where the forces apply
+    pos_a: qd.Tensor = field((float, 3))
+    pos_b: qd.Tensor = field((float, 3))
+
+
 class DynInfo(Data):
     """The model of the kinematics and dynamics, one struct per element type."""
 
@@ -514,6 +550,7 @@ class DynState(Data):
     fixed_verts: VertsState = field(shape=(FIXED_VERTS,), labels=DYNAMICS)
     fixed_roots: FixedRootsState
     rod_joints: RodJointsState = field(labels=ROD)
+    link_springs: LinkSpringsState = field(labels=LINK_SPRING)
 
 
 class RigidConfig(Config):
@@ -606,6 +643,8 @@ class RigidConfig(Config):
     has_island_above_tile_cap: bool = False
     # Whether the scene holds a rod joint, which compiles the elastic rod passes (see RodJointsInfo)
     has_rod_joints: bool = False
+    # Whether the solver allows link springs, which compiles their evaluation into every substep (see LinkSpringsState)
+    has_link_springs: bool = False
 
     @property
     def rows_per_contact(self) -> int:
@@ -686,6 +725,7 @@ class RigidData(Data):
                 trees_levels_links=np.count_nonzero(solver._links_tree_root_idx >= 0),
                 child_links=np.count_nonzero(solver._links_parent_idx >= 0),
                 rod_joints=len(solver._rod_joints),
+                link_springs=options.max_link_springs,
             )
             values.update(
                 substep_dt=solver._substep_dt,
@@ -719,6 +759,7 @@ class RigidData(Data):
                 backward=not solver._requires_grad,
                 kinematics=entity_dofs == 0,
                 rod=not (is_dynamic and config.has_rod_joints),
+                link_spring=not (is_dynamic and config.has_link_springs),
             ),
             requires_grad=solver._requires_grad,
         )
