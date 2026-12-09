@@ -434,7 +434,7 @@ class ConstraintSolver:
             iout = iout.reshape((n_envs, n_eqs_max, 3))
             eq_type, obj_a, obj_b = (iout[..., i] for i in range(3))
             efc_force = fout.reshape((n_envs, n_eqs_max, 6))
-            values = (eq_type, obj_a, obj_b, fout)
+            values = (eq_type, obj_a, obj_b, efc_force)
         else:
             if to_torch:
                 iout_chunks = torch.split(iout, n_eqs)
@@ -2225,10 +2225,11 @@ def kernel_add_dynamic_constraint(
 
     The anchor of each selected env is its row of anchor_pos, a point given in the frame of link anchor_link_idx, and
     its type-specific entries are its row of eq_data_tail. The constraint data holds:
-    [0:3]   the anchor, in the frame of link2
-    [3:6]   the anchor, in the frame of link1
+    [0:3]   the anchor, in the frame of link2 (link1 for connect)
+    [3:6]   the anchor, in the frame of link1 (link2 for connect)
     [6:10]  the orientation of link2 relative to link1
-    [10:18] the type-specific entries (see func_equality_links and func_screw_frame)
+    [10:18] the weld or screw parameters (see func_equality_links and func_screw_frame)
+    For connect, the tail may instead supply an explicit anchor in the second link frame and an enable flag.
     Every selected env has an equality slot left (see ConstraintSolver.add_dynamic_constraint).
     """
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
@@ -2253,13 +2254,20 @@ def kernel_add_dynamic_constraint(
         dyn_info.equalities.eq_type[i_e, i_b] = eq_type
         dyn_info.equalities.eq_obj1id[i_e, i_b] = link1_idx
         dyn_info.equalities.eq_obj2id[i_e, i_b] = link2_idx
-        for i_3 in qd.static(range(3)):
-            dyn_info.equalities.eq_data[i_e, i_b][i_3] = pos2[i_3]
-            dyn_info.equalities.eq_data[i_e, i_b][i_3 + 3] = pos1[i_3]
-        for i_4 in qd.static(range(4)):
-            dyn_info.equalities.eq_data[i_e, i_b][i_4 + 6] = relpose[i_4]
-        for i_t in qd.static(range(8)):
-            dyn_info.equalities.eq_data[i_e, i_b][i_t + 10] = eq_data_tail[i_b_, i_t]
+        if eq_type == gs.EQUALITY_TYPE.CONNECT:
+            for i_3 in qd.static(range(3)):
+                dyn_info.equalities.eq_data[i_e, i_b][i_3] = pos1[i_3]
+                dyn_info.equalities.eq_data[i_e, i_b][i_3 + 3] = (
+                    eq_data_tail[i_b_, i_3] if eq_data_tail[i_b_, 3] != 0.0 else pos2[i_3]
+                )
+        else:
+            for i_3 in qd.static(range(3)):
+                dyn_info.equalities.eq_data[i_e, i_b][i_3] = pos2[i_3]
+                dyn_info.equalities.eq_data[i_e, i_b][i_3 + 3] = pos1[i_3]
+            for i_4 in qd.static(range(4)):
+                dyn_info.equalities.eq_data[i_e, i_b][i_4 + 6] = relpose[i_4]
+            for i_t in qd.static(range(8)):
+                dyn_info.equalities.eq_data[i_e, i_b][i_t + 10] = eq_data_tail[i_b_, i_t]
 
         dyn_info.equalities.sol_params[i_e, i_b] = qd.Vector(
             [2 * rigid_info.substep_dt[None], 1.0, 0.9, 0.95, 0.001, 0.5, 2.0]

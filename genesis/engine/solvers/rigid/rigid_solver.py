@@ -3245,6 +3245,51 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         kernel_set_geoms_friction_rolling(geoms_idx, friction_rolling, self.dyn_info, self.rigid_config)
 
     @mutates
+    def add_connect_constraint(
+        self, link1_idx: int, link2_idx: int, pos: Vec3FType, envs_idx=None, *, other_pos: Vec3FType | None = None
+    ):
+        """Join two links at a point in the authored frame of the first link.
+
+        The links remain free to rotate about the point and can still collide.
+        By default the second anchor corresponds to the same world point.
+        Pass `other_pos` to supply an anchor in the authored frame of the second link.
+        """
+        anchor = np.asarray(pos, dtype=gs.np_float)
+        if anchor.shape != (3,) or not np.isfinite(anchor).all():
+            gs.raise_exception("The connect anchor must be a finite 3D position.")
+        envs_idx = torch.unique(self._sim.sanitize_envs_idx(envs_idx))
+        offset_pos = _select_links_offset(self._links_offset_pos, link1_idx, envs_idx)[..., 0, :]
+        offset_quat = _select_links_offset(self._links_offset_quat, link1_idx, envs_idx)[..., 0, :]
+        anchor = gu.inv_transform_by_trans_quat(
+            torch.as_tensor(anchor, dtype=gs.tc_float, device=gs.device), offset_pos, offset_quat
+        )
+        other_anchor = torch.empty(0, dtype=gs.tc_float, device=gs.device)
+        if other_pos is not None:
+            other_pos = np.asarray(other_pos, dtype=gs.np_float)
+            if other_pos.shape != (3,) or not np.isfinite(other_pos).all():
+                gs.raise_exception("The second connect anchor must be a finite 3D position.")
+            other_offset_pos = _select_links_offset(self._links_offset_pos, link2_idx, envs_idx)[..., 0, :]
+            other_offset_quat = _select_links_offset(self._links_offset_quat, link2_idx, envs_idx)[..., 0, :]
+            other_anchor = gu.inv_transform_by_trans_quat(
+                torch.as_tensor(other_pos, dtype=gs.tc_float, device=gs.device), other_offset_pos, other_offset_quat
+            )
+            other_anchor = torch.cat((other_anchor, torch.ones_like(other_anchor[..., :1])), dim=-1)
+        self.constraint_solver.add_dynamic_constraint(
+            gs.EQUALITY_TYPE.CONNECT,
+            link1_idx,
+            link2_idx,
+            anchor_link_idx=link1_idx,
+            anchor_pos=anchor,
+            eq_data_tail=other_anchor,
+            envs_idx=envs_idx,
+        )
+
+    @mutates
+    def delete_connect_constraint(self, link1_idx: int, link2_idx: int, envs_idx=None):
+        """Release a runtime point connection between the two links."""
+        self.constraint_solver.delete_dynamic_constraint(gs.EQUALITY_TYPE.CONNECT, link1_idx, link2_idx, envs_idx)
+
+    @mutates
     def add_weld_constraint(self, link1_idx, link2_idx, envs_idx=None):
         # The only type-specific entry is the torque scale of the rotation rows.
         self.constraint_solver.add_dynamic_constraint(
