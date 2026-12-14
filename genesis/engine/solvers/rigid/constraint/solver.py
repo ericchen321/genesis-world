@@ -483,7 +483,8 @@ class ConstraintSolver:
         return weld_const_info
 
     def add_dynamic_constraint(
-        self, eq_type, link1_idx, link2_idx, anchor_link_idx, anchor_pos, eq_data_tail, envs_idx=None
+        self, eq_type, link1_idx, link2_idx, anchor_link_idx, anchor_pos, eq_data_tail, envs_idx=None,
+        *, extend_patch=False
     ):
         """Register a dynamic constraint between two links in the selected envs (see kernel_add_dynamic_constraint)."""
         # An env selected twice would pass the checks below twice against the same count, then be written twice.
@@ -495,7 +496,11 @@ class ConstraintSolver:
         eq_const_info = self.get_equality_constraints(as_tensor=True, to_torch=True)
         link_a, link_b = eq_const_info["obj_a"], eq_const_info["obj_b"]
         is_pair = ((link_a == link1_idx) & (link_b == link2_idx)) | ((link_a == link2_idx) & (link_b == link1_idx))
-        if (is_pair & (eq_const_info["type"] == eq_type))[envs_idx].any():
+        count = (is_pair & (eq_const_info["type"] == eq_type))[envs_idx].sum(dim=-1)
+        if extend_patch:
+            if eq_type != gs.EQUALITY_TYPE.CONNECT or (count != 1).any():
+                gs.raise_exception("A second patch witness requires exactly one existing point connection.")
+        elif count.any():
             gs.raise_exception(
                 f"Links {link1_idx} and {link2_idx} are already coupled by a {eq_type.name.lower()} constraint."
             )
@@ -2269,8 +2274,13 @@ def kernel_add_dynamic_constraint(
             for i_t in qd.static(range(8)):
                 dyn_info.equalities.eq_data[i_e, i_b][i_t + 10] = eq_data_tail[i_b_, i_t]
 
+        imp_min = gs.qd_float(0.9)
+        imp_max = gs.qd_float(0.95)
+        if eq_type == gs.EQUALITY_TYPE.CONNECT and eq_data_tail[i_b_, 4] > 0.0:
+            imp_min = eq_data_tail[i_b_, 4]
+            imp_max = imp_min
         dyn_info.equalities.sol_params[i_e, i_b] = qd.Vector(
-            [2 * rigid_info.substep_dt[None], 1.0, 0.9, 0.95, 0.001, 0.5, 2.0]
+            [2 * rigid_info.substep_dt[None], 1.0, imp_min, imp_max, 0.001, 0.5, 2.0]
         )
 
         constraint_state.qd_n_equalities[i_b] = constraint_state.qd_n_equalities[i_b] + 1
@@ -2291,7 +2301,10 @@ def kernel_delete_dynamic_constraint(
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
     for i_b_ in range(envs_idx.shape[0]):
         i_b = envs_idx[i_b_]
-        for i_e in range(rigid_info.n_equalities[None], constraint_state.qd_n_equalities[i_b]):
+        # Walk backwards so swap-removal never skips a second witness on the same patch.
+        end = constraint_state.qd_n_equalities[i_b]
+        for offset in range(end - rigid_info.n_equalities[None]):
+            i_e = end - 1 - offset
             link_a = dyn_info.equalities.eq_obj1id[i_e, i_b]
             link_b = dyn_info.equalities.eq_obj2id[i_e, i_b]
             if dyn_info.equalities.eq_type[i_e, i_b] == eq_type and (

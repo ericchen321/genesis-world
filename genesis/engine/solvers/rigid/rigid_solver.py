@@ -3246,13 +3246,17 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
 
     @mutates
     def add_connect_constraint(
-        self, link1_idx: int, link2_idx: int, pos: Vec3FType, envs_idx=None, *, other_pos: Vec3FType | None = None
+        self, link1_idx: int, link2_idx: int, pos: Vec3FType, envs_idx=None, *,
+        other_pos: Vec3FType | None = None, extend_patch: bool = False, impedance: float | None = None
     ):
         """Join two links at a point in the authored frame of the first link.
 
         The links remain free to rotate about the point and can still collide.
         By default the second anchor corresponds to the same world point.
         Pass `other_pos` to supply an anchor in the authored frame of the second link.
+        Use extend_patch for a second, separated witness. Both are removed together.
+        Optional impedance sets the constant constraint impedance for this point.
+        Values closer to one allow less drift under sustained load.
         """
         anchor = np.asarray(pos, dtype=gs.np_float)
         if anchor.shape != (3,) or not np.isfinite(anchor).all():
@@ -3263,7 +3267,11 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         anchor = gu.inv_transform_by_trans_quat(
             torch.as_tensor(anchor, dtype=gs.tc_float, device=gs.device), offset_pos, offset_quat
         )
-        other_anchor = torch.empty(0, dtype=gs.tc_float, device=gs.device)
+        tail = torch.zeros((len(envs_idx), 5), dtype=gs.tc_float, device=gs.device)
+        if impedance is not None:
+            if not 0.0 < impedance < 1.0:
+                gs.raise_exception("Point connection impedance must lie strictly between zero and one.")
+            tail[:, 4] = impedance
         if other_pos is not None:
             other_pos = np.asarray(other_pos, dtype=gs.np_float)
             if other_pos.shape != (3,) or not np.isfinite(other_pos).all():
@@ -3273,15 +3281,17 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             other_anchor = gu.inv_transform_by_trans_quat(
                 torch.as_tensor(other_pos, dtype=gs.tc_float, device=gs.device), other_offset_pos, other_offset_quat
             )
-            other_anchor = torch.cat((other_anchor, torch.ones_like(other_anchor[..., :1])), dim=-1)
+            tail[:, :3] = other_anchor
+            tail[:, 3] = 1.0
         self.constraint_solver.add_dynamic_constraint(
             gs.EQUALITY_TYPE.CONNECT,
             link1_idx,
             link2_idx,
             anchor_link_idx=link1_idx,
             anchor_pos=anchor,
-            eq_data_tail=other_anchor,
+            eq_data_tail=tail,
             envs_idx=envs_idx,
+            extend_patch=extend_patch,
         )
 
     @mutates
